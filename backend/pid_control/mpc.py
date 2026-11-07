@@ -15,12 +15,40 @@ from .nonlinear_calibration import features
 from ..pump_hardware.invariants import effective_q1_q2_gap
 
 
+def output_bias_update(
+    measured: float, nominal: float, offset: float, posterior_variance: float, *,
+    measured_std: float, validation_error: float, noise_floor: float,
+    process_variance: float,
+) -> tuple[float, float, float, float]:
+    """Scalar output-disturbance update in explicitly consistent output units.
+
+    Extracted for causal historical forecast tests; this mathematical kernel
+    does not create a qualified physical model or perform any pump action.
+    """
+    values = (measured, nominal, offset, posterior_variance, measured_std,
+              validation_error, noise_floor, process_variance)
+    if (not all(math.isfinite(v) for v in values) or noise_floor <= 0
+            or min(posterior_variance, measured_std, validation_error, process_variance) < 0):
+        raise ValueError("invalid output observer evidence")
+    variance = posterior_variance + process_variance
+    noise = max(noise_floor, validation_error, measured_std) ** 2
+    gain = variance / (variance + noise)
+    residual = measured - nominal - offset
+    return offset + gain * residual, (1 - gain) * variance, gain, residual
+
+
 @dataclass(frozen=True)
 class MPCSettings:
     horizon: int = 10
     move_weight: float = 0.1
     local_span_fraction: float = 0.2
     max_iterations: int = 100
+    observer_noise_floor_um: float = 0.25
+    observer_process_variance_um2: float = 0.1
+    linearization_tolerance_um: float = 0.5
+    trust_region_attempts: int = 3
+    warm_start: bool = True
+    use_measurement_cv: bool = False
 
     def __post_init__(self) -> None:
         if isinstance(self.horizon, bool) or not isinstance(self.horizon, int) or not 2 <= self.horizon <= 30:
@@ -31,6 +59,17 @@ class MPCSettings:
             raise ValueError("MPC local span must be in (0, 0.2]")
         if isinstance(self.max_iterations, bool) or not isinstance(self.max_iterations, int) or not 1 <= self.max_iterations <= 500:
             raise ValueError("MPC iteration budget must be in [1, 500]")
+        for name in ("observer_noise_floor_um", "linearization_tolerance_um"):
+            if not math.isfinite(getattr(self, name)) or getattr(self, name) <= 0:
+                raise ValueError(f"{name} must be finite and positive")
+        if not math.isfinite(self.observer_process_variance_um2) or self.observer_process_variance_um2 < 0:
+            raise ValueError("observer_process_variance_um2 must be finite and nonnegative")
+        if type(self.trust_region_attempts) is not int or not 1 <= self.trust_region_attempts <= 5:
+            raise ValueError("trust_region_attempts must be an integer in [1, 5]")
+        if not isinstance(self.warm_start, bool):
+            raise ValueError("warm_start must be boolean")
+        if not isinstance(self.use_measurement_cv, bool):
+            raise ValueError("use_measurement_cv must be boolean")
 
 
 class DiameterMPCController(DiameterPIDController):
@@ -54,7 +93,9 @@ class DiameterMPCController(DiameterPIDController):
         # Commands are gated until a post-response window exists. Predict at
         # this conservative decision spacing, never at the paper's 100 ms rate.
         self.sample_period_s = max(sample_period_s, (
-            record.conservative_response_delay_ms + 3 * (
+            max(record.conservative_response_delay_ms,
+                record.q1_response_delay_ms + record.response_delay_uncertainty_ms,
+                record.q2_response_delay_ms + record.response_delay_uncertainty_ms) + 3 * (
                 record.response_time_constant_ms + record.response_time_constant_uncertainty_ms
             )
         ) / 1000)
@@ -123,6 +164,8 @@ class DiameterMPCController(DiameterPIDController):
         step = float(cfg.max_flow_change_per_cycle)
         if not math.isfinite(step) or step <= 0:
             return self._frozen(pid_input, "invalid MPC flow step limit")
+        if not math.isfinite(pid_input.measurement_noise_est) or pid_input.measurement_noise_est < 0:
+            return self._frozen(pid_input, "invalid MPC measurement CV estimate")
         current, target = float(pid_input.current_diameter_um), float(pid_input.target_diameter_um)
         try:
             nominal = self.steady_diameter(flows)
@@ -133,14 +176,30 @@ class DiameterMPCController(DiameterPIDController):
                 return self._frozen(pid_input, "MPC local model has no control authority")
             # Scalar random-walk disturbance observer, corrected only with an
             # eligible post-response measurement. Not a flow sensor estimate.
-            variance = self.offset_variance + 0.1
-            noise = max(0.25, self.record.validation_mae_um) ** 2
-            gain = variance / (variance + noise)
-            offset = self.offset_um + gain * (current - nominal - self.offset_um)
+            # The orchestrator supplies CV in percent, NOT micrometres or
+            # standard error. Do not divide by repeated frame/drop counts.
+            measured_std = (abs(current) * pid_input.measurement_noise_est / 100.
+                            if self.settings.use_measurement_cv else 0.)
+            offset, variance, gain, residual = output_bias_update(
+                current, nominal, self.offset_um, self.offset_variance,
+                measured_std=measured_std, validation_error=self.record.validation_mae_um,
+                noise_floor=self.settings.observer_noise_floor_um,
+                process_variance=self.settings.observer_process_variance_um2,
+            )
             if abs(offset) > 0.25 * self.record.baseline_diameter_um:
                 return self._frozen(pid_input, "MPC model mismatch exceeds local diameter range; recalibrate")
-            return self._optimize(pid_input, flows, lower, upper, gap, total, step,
-                                  current, target, nominal, gradient, offset, (1 - gain) * variance)
+            for attempt in range(self.settings.trust_region_attempts):
+                radius = .5 ** attempt
+                local_lower = flows + radius * (lower - flows)
+                local_upper = flows + radius * (upper - flows)
+                output = self._optimize(pid_input, flows, local_lower, local_upper, gap, total, step,
+                                        current, target, nominal, gradient, offset, variance)
+                if "MPC linearization error" not in output.reason:
+                    if not output.freeze_feedback:
+                        output.mpc_observer_gain = gain
+                        output.mpc_model_residual_um = residual
+                    return output
+            return output
         except (ValueError, FloatingPointError, OverflowError, np.linalg.LinAlgError) as exc:
             return self._frozen(pid_input, f"MPC numerical failure: {exc}")
 
@@ -150,8 +209,11 @@ class DiameterMPCController(DiameterPIDController):
         nominal: float, gradient: np.ndarray, offset: float, variance: float,
     ) -> PIDCommand:
         n, period = self.settings.horizon, self.sample_period_s
-        tau = self.record.response_time_constant_ms / 1000
-        delay = self.record.conservative_response_delay_ms / 1000
+        tau = (self.record.response_time_constant_ms + self.record.response_time_constant_uncertainty_ms) / 1000
+        shared_delay = self.record.conservative_response_delay_ms
+        delays = np.maximum(shared_delay, np.array([
+            self.record.q1_response_delay_ms, self.record.q2_response_delay_ms,
+        ]) + self.record.response_delay_uncertainty_ms) / 1000
         times = np.arange(1, n + 1) * period
         free = nominal + offset + (current - nominal - offset) * np.exp(-times / tau)
         scales = np.maximum(upper - lower, 1e-6)
@@ -159,8 +221,8 @@ class DiameterMPCController(DiameterPIDController):
         response = np.zeros((n, 2 * n))
         for i, future in enumerate(times):
             for j in range(i + 1):
-                elapsed = max(0.0, future - j * period - delay)
-                response[i, 2*j:2*j+2] = (1 - math.exp(-elapsed / tau)) * gradient * scales
+                elapsed = np.maximum(0.0, future - j * period - delays)
+                response[i, 2*j:2*j+2] = (1 - np.exp(-elapsed / tau)) * gradient * scales
         output_scale = max(1.0, 0.05 * self.record.baseline_diameter_um)
         matrix, error = response / output_scale, (free - target) / output_scale
         hessian = matrix.T @ matrix + self.settings.move_weight * np.eye(2 * n)
@@ -174,8 +236,18 @@ class DiameterMPCController(DiameterPIDController):
             np.concatenate([np.tile(upper - flows, n), np.full(n, np.inf), np.full(n, total - sum(flows))]),
         )
         limits = np.tile(step / scales, n)
+        initial = np.zeros(2 * n)
+        if self.settings.warm_start and len(self.last_plan) == n:
+            old = np.asarray(self.last_plan)
+            if np.allclose(flows, old[0], rtol=0, atol=1e-6):
+                shifted = np.vstack([old[1:], old[-1]])
+                trial = (np.diff(np.vstack([flows, shifted]), axis=0) / scales).ravel()
+                projected = constraints.A @ trial
+                if (np.all(np.abs(trial) <= limits) and np.all(projected >= constraints.lb - 1e-9)
+                        and np.all(projected <= constraints.ub + 1e-9)):
+                    initial = trial
         result = minimize(
-            lambda x: float(x @ hessian @ x + 2 * linear @ x), np.zeros(2 * n),
+            lambda x: float(x @ hessian @ x + 2 * linear @ x), initial,
             jac=lambda x: 2 * (hessian @ x + linear), method="SLSQP",
             bounds=Bounds(-limits, limits), constraints=[constraints],
             options={"maxiter": self.settings.max_iterations, "ftol": 1e-9},
@@ -188,6 +260,13 @@ class DiameterMPCController(DiameterPIDController):
                 or np.any(plan[:, 0] - plan[:, 1] < gap - 1e-7)
                 or np.any(plan.sum(axis=1) > total + 1e-7) or np.any(abs(moves) > step + 1e-7)):
             return self._frozen(item, "MPC solver returned an infeasible plan")
+        exact = np.array([self.steady_diameter(q) for q in plan])
+        approximation = nominal + (plan - flows) @ gradient
+        linearization_error = float(np.max(np.abs(exact - approximation)))
+        if not np.isfinite(linearization_error) or np.any(exact <= 0):
+            return self._frozen(item, "MPC invalid nonlinear steady prediction")
+        if linearization_error > self.settings.linearization_tolerance_um:
+            return self._frozen(item, f"MPC linearization error {linearization_error:.6f} um exceeds tolerance")
         # Scale a tiny solver tolerance violation toward the feasible hold point;
         # this preserves direction and all convex constraints without pump clipping.
         first = plan[0] - flows
@@ -214,4 +293,6 @@ class DiameterMPCController(DiameterPIDController):
             frame_id=item.frame_id, actuator_saturated=saturated,
             mpc_prediction_um=tuple(float(v) for v in prediction), mpc_horizon_s=n * period,
             mpc_offset_um=offset,
+            mpc_linearization_error_um=linearization_error,
+            mpc_solver_iterations=int(getattr(result, "nit", 0)),
         )

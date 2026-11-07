@@ -154,6 +154,37 @@ def test_prediction_uses_frozen_parameters_and_baseline_not_any_post_outcome(tmp
     assert reverse['curves']['first_order'][-1]>80
 
 
+def test_automatic_timing_keeps_prediction_gate_and_records_amendment(tmp_path):
+    s,calls,_=gated_session(tmp_path,True)
+    s.plan['stage_gates']['readiness']['mode']='automatic_after_verified_start'
+    assert validate_gates(s.plan)
+    s.plan['protocol_amendment']=dict(source='Explicit user direct-start instruction',
+        first_stage_start='immediately_after_verified_pump_start')
+    assert validate_gates(s.plan)==[]
+    s._launch_prediction_worker=lambda:worker_result(s)
+    s._run_segments()
+    assert calls==[(70.,25.)]
+    assert s.segment_records[0]['observation_started_monotonic']==0
+    assert (tmp_path/'automatic_timing_amendment.json').exists()
+    assert not (tmp_path/'readiness_accepted.json').exists()
+    assert (tmp_path/'prediction_seal.json').exists()
+
+
+def test_profile_binding_rejects_plan_mismatch_and_modified_factory(tmp_path):
+    s,_,bundle=gated_session(tmp_path,True)
+    profile={'phase_intensity_scale':2.}
+    bundle.update(measurement_profile=profile,pipeline_factory_sha256=sha256(ROOT/'tools/analyze_q2_v2.py'))
+    atomic_json(tmp_path/'bundle.json',bundle)
+    s.plan['stage_gates']['prediction']['bundle_sha256']=sha256(tmp_path/'bundle.json')
+    assert validate_gates(s.plan)
+    s.plan['measurement_profile']=profile
+    assert validate_gates(s.plan)==[]
+    bundle['pipeline_factory_sha256']='0'*64
+    atomic_json(tmp_path/'bundle.json',bundle)
+    s.plan['stage_gates']['prediction']['bundle_sha256']=sha256(tmp_path/'bundle.json')
+    assert validate_gates(s.plan)
+
+
 def test_worker_selects_first_raw_in_each_cell_and_never_reads_post_stage(tmp_path,monkeypatch):
     import cv2
     image=tmp_path/'image.png';cv2.imwrite(str(image),np.zeros((32,300),np.uint8))

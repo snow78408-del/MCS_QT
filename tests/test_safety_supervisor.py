@@ -44,3 +44,44 @@ def test_latched_fault_requires_verified_stop_before_reset() -> None:
             raise AssertionError("unverified fault latch was reset")
     finally:
         supervisor.shutdown()
+
+
+def test_three_failed_stop_attempts_keep_fault_latched_until_verified() -> None:
+    fourth_attempt = threading.Event()
+    allow_confirmation = threading.Event()
+    verified = threading.Event()
+    attempts = []
+
+    def stop_pump() -> bool:
+        attempts.append(len(attempts) + 1)
+        if len(attempts) == 1:
+            raise OSError("simulated serial disconnect")
+        if len(attempts) <= 3:
+            return False
+        fourth_attempt.set()
+        return allow_confirmation.wait(2.0)
+
+    def log(message: str) -> None:
+        if message == "[SAFETY][STOP][VERIFIED]":
+            verified.set()
+
+    supervisor = SafetySupervisor(stop_pump, retry_interval_s=0.01, logger=log)
+    try:
+        token = supervisor.begin_session()
+        supervisor.arm(token, heartbeat_timeout_s=10.0)
+        supervisor.trip("device failure")
+        assert fourth_attempt.wait(2.0)
+        assert not supervisor.permits(token)
+        assert supervisor.snapshot().state == SafetyState.FAULT_LATCHED
+        assert not supervisor.snapshot().stop_verified
+        allow_confirmation.set()
+        assert verified.wait(2.0)
+        assert supervisor.snapshot().stop_verified
+        assert supervisor.snapshot().state == SafetyState.FAULT_LATCHED
+        assert not supervisor.permits(token)
+        supervisor.reset_latch()
+        assert supervisor.snapshot().state == SafetyState.DISARMED
+        assert not supervisor.permits(token)
+    finally:
+        allow_confirmation.set()
+        supervisor.shutdown()

@@ -10,13 +10,12 @@ import pytest
 
 from tools.plant_flow_transient_capture import CaptureLifecycleError, ChannelWriteError
 from tools.run_r1_front4_live import R1FrontFourSession, validate_r1_plan
+from campaign_fixtures import write_campaign_plans
 
 
-PLAN = Path(__file__).resolve().parents[1] / "output/step-50-100-20260926/session_plan.json"
-Q2_PLAN = Path(__file__).resolve().parents[1] / "output/step-q2-100-10-30-40-20260926/session_plan.json"
-Q2_FIRST_PLAN = Path(__file__).resolve().parents[1] / "output/step-q2-100-10-20260926/session_plan.json"
-Q2_REPEAT_PLAN = Path(__file__).resolve().parents[1] / "output/step-q2-repeat-100-10-30-20260926/session_plan.json"
-Q1_FOUR_PLAN = Path(__file__).resolve().parents[1] / "output/step-q1-60-70-80-90-20260926/session_plan.json"
+@pytest.fixture
+def synthetic_plans(tmp_path):
+    return write_campaign_plans(tmp_path)
 
 
 class PumpStub:
@@ -61,22 +60,22 @@ class PumpStub:
 def make_session(pump: PumpStub, plan: dict) -> R1FrontFourSession:
     session = R1FrontFourSession(
         plan=plan, pump=pump, camera=object(), locks=[], sink=object(),
-        output_dir=PLAN.parent, log=lambda _: None, clock=lambda: 1.0,
+        output_dir=Path(plan["capture_plan"]["output_directory"]), log=lambda _: None, clock=lambda: 1.0,
     )
     session.baseline = {"channels": {"available": True, "q1": 20.0, "q2": 20.0}}
     return session
 
 
-def test_requested_two_stage_plan_is_frozen_and_budgeted():
-    plan = json.loads(PLAN.read_text(encoding="utf-8"))
+def test_requested_two_stage_plan_is_frozen_and_budgeted(synthetic_plans):
+    plan = json.loads(synthetic_plans["PLAN"].read_text(encoding="utf-8"))
     assert validate_r1_plan(plan) == []
     broken = copy.deepcopy(plan)
     broken["flow_plan"]["steps"][1]["q1_ul_min"] = 120.0
     assert any("does not match frozen" in issue for issue in validate_r1_plan(broken))
 
 
-def test_new_q2_three_stage_plan_is_frozen_and_budgeted():
-    plan = json.loads(Q2_PLAN.read_text(encoding="utf-8"))
+def test_new_q2_three_stage_plan_is_frozen_and_budgeted(synthetic_plans):
+    plan = json.loads(synthetic_plans["Q2_PLAN"].read_text(encoding="utf-8"))
     assert validate_r1_plan(plan) == []
     broken = copy.deepcopy(plan)
     broken["flow_plan"]["steps"][2]["q2_ul_min"] = 30.0
@@ -87,8 +86,8 @@ def test_new_q2_three_stage_plan_is_frozen_and_budgeted():
                for issue in validate_r1_plan(short_budget))
 
 
-def test_q2_first_stage_plan_is_bounded_for_refilled_one_ml_syringe():
-    plan = json.loads(Q2_FIRST_PLAN.read_text(encoding="utf-8"))
+def test_q2_first_stage_plan_is_bounded_for_refilled_one_ml_syringe(synthetic_plans):
+    plan = json.loads(synthetic_plans["Q2_FIRST_PLAN"].read_text(encoding="utf-8"))
     assert validate_r1_plan(plan) == []
     assert plan["flow_plan"]["max_cumulative_delivery_each_ul"] == 550.0
     assert plan["flow_plan"]["steps"] == [
@@ -96,8 +95,8 @@ def test_q2_first_stage_plan_is_bounded_for_refilled_one_ml_syringe():
          "duration_s": 300.0}]
 
 
-def test_q2_repeat_plan_is_frozen_and_covers_two_stage_budget():
-    plan = json.loads(Q2_REPEAT_PLAN.read_text(encoding="utf-8"))
+def test_q2_repeat_plan_is_frozen_and_covers_two_stage_budget(synthetic_plans):
+    plan = json.loads(synthetic_plans["Q2_REPEAT_PLAN"].read_text(encoding="utf-8"))
     assert validate_r1_plan(plan) == []
     assert [step["label"] for step in plan["flow_plan"]["steps"]] == ["Q2_10", "Q2_30"]
     assert plan["flow_plan"]["max_cumulative_delivery_each_ul"] >= 1000.0
@@ -107,8 +106,8 @@ def test_q2_repeat_plan_is_frozen_and_covers_two_stage_budget():
                for issue in validate_r1_plan(shortened))
 
 
-def test_q1_four_stage_plan_is_frozen_and_covers_delivery_budget():
-    plan = json.loads(Q1_FOUR_PLAN.read_text(encoding="utf-8"))
+def test_q1_four_stage_plan_is_frozen_and_covers_delivery_budget(synthetic_plans):
+    plan = json.loads(synthetic_plans["Q1_FOUR_PLAN"].read_text(encoding="utf-8"))
     assert validate_r1_plan(plan) == []
     assert [step["q1_ul_min"] for step in plan["flow_plan"]["steps"]] == [60, 70, 80, 90]
     short = copy.deepcopy(plan)
@@ -124,8 +123,8 @@ def test_q1_four_stage_plan_is_frozen_and_covers_delivery_budget():
     ("requested_q1_70_80_20261002", [70, 80]),
     ("requested_q1_90_100_20261002", [90, 100]),
 ])
-def test_split_q1_profiles_enforce_order_and_budget(profile, flows):
-    plan = json.loads(Q1_FOUR_PLAN.read_text(encoding="utf-8"))
+def test_split_q1_profiles_enforce_order_and_budget(synthetic_plans, profile, flows):
+    plan = json.loads(synthetic_plans["Q1_FOUR_PLAN"].read_text(encoding="utf-8"))
     plan["flow_plan"]["campaign_profile"] = profile
     plan["flow_plan"]["steps"] = [
         {"label": ("C_baseline" if index == 0 else "S70_R2_5")
@@ -157,12 +156,12 @@ def test_split_q1_profiles_enforce_order_and_budget(profile, flows):
     ("requested_model_validation_group8_20261013",
      ("S90_R2_5", 450.0 / 7.0, 180.0 / 7.0, True), 2.5, 90.0, 670.0),
 ])
-def test_model_validation_profiles_preserve_ratio_total_and_delivery_budget(
+def test_model_validation_profiles_preserve_ratio_total_and_delivery_budget(synthetic_plans,
     profile, validation, ratio, total, short_budget,
 ):
     from tools.run_r1_front4_live import CAMPAIGN_PROFILES
 
-    plan = json.loads(Q1_FOUR_PLAN.read_text(encoding="utf-8"))
+    plan = json.loads(synthetic_plans["Q1_FOUR_PLAN"].read_text(encoding="utf-8"))
     expected = CAMPAIGN_PROFILES[profile]
     assert expected == [("C_baseline", 70.0, 20.0, False), validation]
     plan["flow_plan"].update(
@@ -180,10 +179,10 @@ def test_model_validation_profiles_preserve_ratio_total_and_delivery_budget(
     assert any("does not match frozen" in issue for issue in validate_r1_plan(plan))
 
 
-def test_total70_campaign_preserves_ratios_budget_and_verified_transitions():
+def test_total70_campaign_preserves_ratios_budget_and_verified_transitions(synthetic_plans):
     from tools.run_r1_front4_live import CAMPAIGN_PROFILES
 
-    plan = json.loads(Q1_FOUR_PLAN.read_text(encoding="utf-8"))
+    plan = json.loads(synthetic_plans["Q1_FOUR_PLAN"].read_text(encoding="utf-8"))
     profile = "requested_total70_ratios_20261008"
     expected = CAMPAIGN_PROFILES[profile]
     plan["flow_plan"]["campaign_profile"] = profile
@@ -224,8 +223,8 @@ def test_total70_campaign_preserves_ratios_budget_and_verified_transitions():
         session._run_segments()
 
 
-def test_stopped_20_20_is_preconditioned_q1_first_before_normal_write():
-    plan = json.loads(PLAN.read_text(encoding="utf-8"))
+def test_stopped_20_20_is_preconditioned_q1_first_before_normal_write(synthetic_plans):
+    plan = json.loads(synthetic_plans["PLAN"].read_text(encoding="utf-8"))
     pump = PumpStub()
     session = make_session(pump, plan)
     session._write_pump_parameters()
@@ -236,8 +235,8 @@ def test_stopped_20_20_is_preconditioned_q1_first_before_normal_write():
                for row in session.commands)
 
 
-def test_precondition_refuses_any_write_if_pump_is_running():
-    plan = json.loads(PLAN.read_text(encoding="utf-8"))
+def test_precondition_refuses_any_write_if_pump_is_running(synthetic_plans):
+    plan = json.loads(synthetic_plans["PLAN"].read_text(encoding="utf-8"))
     pump = PumpStub(running=True)
     session = make_session(pump, plan)
     with pytest.raises(ChannelWriteError, match="停止"):
@@ -245,8 +244,8 @@ def test_precondition_refuses_any_write_if_pump_is_running():
     assert pump.writes == []
 
 
-def test_precondition_requires_explicit_plan_flag():
-    plan = json.loads(PLAN.read_text(encoding="utf-8"))
+def test_precondition_requires_explicit_plan_flag(synthetic_plans):
+    plan = json.loads(synthetic_plans["PLAN"].read_text(encoding="utf-8"))
     plan["flow_plan"]["allow_stopped_safe_initialization"] = False
     pump = PumpStub()
     session = make_session(pump, plan)
@@ -255,8 +254,8 @@ def test_precondition_requires_explicit_plan_flag():
     assert pump.writes == []
 
 
-def test_q2_campaign_requires_verified_stop_and_restart_before_next_stage():
-    plan = json.loads(Q2_PLAN.read_text(encoding="utf-8"))
+def test_q2_campaign_requires_verified_stop_and_restart_before_next_stage(synthetic_plans):
+    plan = json.loads(synthetic_plans["Q2_PLAN"].read_text(encoding="utf-8"))
     pump = PumpStub()
     pump.update_flow_while_running = lambda *_: SimpleNamespace(
         ok=True, still_running=True, stop_verified_before_write=False,
@@ -271,8 +270,8 @@ def test_q2_campaign_requires_verified_stop_and_restart_before_next_stage():
     assert not session.commands[-1]["ok"]
 
 
-def test_q2_repeat_requires_verified_stop_and_restart_before_second_stage():
-    plan = json.loads(Q2_REPEAT_PLAN.read_text(encoding="utf-8"))
+def test_q2_repeat_requires_verified_stop_and_restart_before_second_stage(synthetic_plans):
+    plan = json.loads(synthetic_plans["Q2_REPEAT_PLAN"].read_text(encoding="utf-8"))
     pump = PumpStub()
     pump.update_flow_while_running = lambda *_: SimpleNamespace(
         ok=True, still_running=True, stop_verified_before_write=False,

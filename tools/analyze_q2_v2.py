@@ -181,11 +181,12 @@ def timeline(summary: dict, segments: list[dict]) -> dict:
     return result
 
 
-def make_pipeline() -> VisionPipeline:
+def make_pipeline(*, intensity_scale: float = 1.0) -> VisionPipeline:
     config = default_config()
     config.detector.measurement_mode = "generation_plug"
     config.detector.generation_phase_mode = "transverse_bounded"
     config.detector.generation_phase_support_fraction = .02
+    config.detector.generation_phase_intensity_scale = intensity_scale
     return VisionPipeline(config, phase_refiner=None)
 
 

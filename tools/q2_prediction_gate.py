@@ -19,6 +19,16 @@ BASELINE_METHOD = 'tail60_fresh_pipeline_5hz_v1'
 TIMES = np.arange(5., 300., 10.)
 
 
+def measurement_scale(profile: dict | None) -> float:
+    if profile is None:
+        return 1.0
+    if (not isinstance(profile, dict) or set(profile) != {'phase_intensity_scale'}
+            or not finite_number(profile['phase_intensity_scale'])
+            or not 1 <= profile['phase_intensity_scale'] <= 4):
+        raise ValueError('Invalid frozen measurement profile')
+    return float(profile['phase_intensity_scale'])
+
+
 def json_bytes(value: object) -> bytes:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, indent=2, allow_nan=False).encode('utf-8')
 
@@ -39,6 +49,9 @@ def finite_number(value: object) -> bool:
 
 
 def validate_bundle(bundle: dict) -> None:
+    measurement_scale(bundle.get('measurement_profile'))
+    if bundle.get('measurement_profile') is not None and bundle.get('pipeline_factory_sha256') != sha256(ROOT/'tools/analyze_q2_v2.py'):
+        raise ValueError('Frozen pipeline factory source mismatch')
     if bundle.get('schema_version') != 1 or bundle.get('baseline_method') != BASELINE_METHOD:
         raise ValueError('Unsupported frozen prediction / baseline schema')
     for key in ('study_id', 'chip_id'):
@@ -89,6 +102,8 @@ def load_bundle_for_plan(plan: dict) -> tuple[bytes, dict]:
                     gain=plan['capture_plan']['requested_gain'])
     if bundle.get('camera_settings') != expected:
         raise ValueError('Frozen camera settings mismatch')
+    if bundle.get('measurement_profile') != plan.get('measurement_profile'):
+        raise ValueError('Frozen measurement profile mismatch')
     # Exercise both supported directions before hardware, without inspecting experimental outcomes.
     predict(bundle, [1.]*6, [70,20], [70,25])
     predict(bundle, [1.]*6, [70,25], [70,20])
@@ -140,7 +155,9 @@ def baseline_from_snapshot(directory: Path, request: dict) -> tuple[list, list]:
             slot = min(299, int((stamp-(end-60))*5))
             if cells[slot] is None:
                 cells[slot] = record
-    pipeline = make_pipeline(); values = []
+    scale = measurement_scale(request.get('measurement_profile'))
+    pipeline = make_pipeline() if scale == 1.0 else make_pipeline(intensity_scale=scale)
+    values = []
     for slot, record in enumerate(cells):
         value = None
         if record is not None:
@@ -168,7 +185,8 @@ def run(request_path: Path) -> dict:
     if hashlib.sha256(bundle_blob).hexdigest() != request['bundle_sha256']:
         raise ValueError('Frozen bundle changed during capture')
     bundle = json.loads(bundle_blob); validate_bundle(bundle)
-    bins, rows = baseline_from_snapshot(directory, request)
+    baseline_request = dict(request, measurement_profile=bundle.get('measurement_profile'))
+    bins, rows = baseline_from_snapshot(directory, baseline_request)
     result = predict(bundle, bins, request['q0'], request['q1'])
     result.update(request_sha256=hashlib.sha256(request_blob).hexdigest(), bundle_sha256=request['bundle_sha256'],
                   session_id=request['session_id'], baseline_images=rows,

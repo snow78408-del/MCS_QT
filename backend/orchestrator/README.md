@@ -2,6 +2,10 @@
 
 本目录用于耦合主系统，是后端主流程调度入口。
 
+2026-11-07：`recovery.py`提供只读恢复决策，停止/执行器故障优先，测量异常不推断为
+物理不可达；持久失配仅建议准备BO，不直接启动或自动重启。
+见[离线验收与边界](../../docs/offline_completion_20261107.md)。
+
 `SystemConfig.feedback_controller` 可选 `PID`（默认）或 `MPC`。MPC 必须加载
 通过独立 MPC 验证的 schema-v3 正式模型，沿用响应后采样窗口、双通道事务和
 候选状态提交规则。停止请求优先于冻结。详见 [液滴尺寸 MPC](../../docs/diameter_mpc.md)。
@@ -78,7 +82,10 @@
 - `models.py`：系统配置与快照数据模型。
 - `state.py`：系统状态枚举。
 - `config.py`：耦合层运行参数配置。
+- `calibration_windows.py`：无设备访问的标定窗口、漂移和响应判定；服务保留兼容入口。
 - `vision_adapter.py`：视觉适配器协议与通用封装。
+
+源码基线、离线安全回归及当前设备现场验收记录见[软件基线与验收](../../docs/software_acceptance.md)。
 
 ## 8. 注射泵事务后的反馈等待
 

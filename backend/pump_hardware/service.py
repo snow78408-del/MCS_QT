@@ -8,7 +8,7 @@ from . import protocol
 from .client import CommandMismatchError, FrameParseError, NoReplyError, PumpClient
 from .config import PumpHardwareConfig, SerialConfig
 from ..device_lock import DeviceLockError
-from .invariants import effective_q1_q2_gap, q1_is_strictly_more_than_twice_q2
+from .invariants import effective_q1_q2_gap, q1_is_at_least_twice_q2
 from .models import (
     ChannelParams,
     FlowUpdateResult,
@@ -902,9 +902,9 @@ class PumpHardwareService:
                 reason=reason,
             )
         min_gap = effective_q1_q2_gap(self.runtime_config.min_q1_q2_gap)
-        if not q1_is_strictly_more_than_twice_q2(q1, q2):
+        if not q1_is_at_least_twice_q2(q1, q2):
             reason = (
-                "拒绝泵流量更新：油相 Q1 必须严格大于水相 Q2 的 2 倍；"
+                "拒绝泵流量更新：油相 Q1 必须大于等于水相 Q2 的 2 倍；"
                 f"当前 q1={float(q1):.6f}, q2={float(q2):.6f}"
             )
             self.log(f"[PUMP][UPDATE][REJECT] {reason}")
@@ -949,10 +949,10 @@ class PumpHardwareService:
         if (
             encoded_q1 is None
             or encoded_q2 is None
-            or not q1_is_strictly_more_than_twice_q2(encoded_q1, encoded_q2)
+            or not q1_is_at_least_twice_q2(encoded_q1, encoded_q2)
         ):
             reason = (
-                "拒绝泵流量更新：编码后的泵参数不能保持油相 Q1 严格大于水相 Q2 的 2 倍；"
+                "拒绝泵流量更新：编码后的泵参数不能保持油相 Q1 大于等于水相 Q2 的 2 倍；"
                 f"encoded_q1={encoded_q1}, encoded_q2={encoded_q2}, min_gap={min_gap:.6f}"
             )
             self.log(f"[PUMP][UPDATE][REJECT] {reason}")

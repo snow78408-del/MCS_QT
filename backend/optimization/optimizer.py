@@ -3,6 +3,8 @@ from __future__ import annotations
 import math
 
 import numpy as np
+from scipy.stats import t as student_t
+from dataclasses import asdict
 
 from .config import BayesianOptimizationConfig
 from ..pump_hardware.invariants import q1_is_strictly_above_q2
@@ -80,6 +82,10 @@ class SafeBayesianOptimizer:
             return
         self._invalid_for_current += 1
         self._invalid_total += 1
+        # A bad window breaks consecutive confirmation even when the same
+        # candidate remains active for a measurement retry.
+        self._confirmations = 0
+        self._confirmation_point = None
         self._reason = str(reason or "invalid experimental observation")
         if self._invalid_for_current > int(self.config.invalid_retry_limit):
             self._phase = OptimizationPhase.FAILED
@@ -95,6 +101,12 @@ class SafeBayesianOptimizer:
             raise RuntimeError("tell() requires a current candidate from ask()")
         if int(observation.candidate_id) != int(current.candidate_id):
             raise ValueError("observation does not belong to the active candidate")
+        # Match the orchestrator's verified-flow readback tolerance. An ID
+        # alone cannot bind measurements to a pump setting.
+        if any(not math.isfinite(actual) or abs(actual - requested) > max(.05, abs(requested) * .005)
+               for actual, requested in ((observation.q1, current.q1), (observation.q2, current.q2))):
+            self.reject_current("observation flows do not match active candidate")
+            return
         if not self._observation_is_usable(observation):
             self.reject_current(observation.invalid_reason or "measurement quality gate failed")
             return
@@ -104,8 +116,8 @@ class SafeBayesianOptimizer:
         self._x.append((float(observation.q1), float(observation.q2)))
         self._y.append(float(objective))
         point = OperatingPoint(
-            q1=float(observation.q1),
-            q2=float(observation.q2),
+            q1=float(current.q1),
+            q2=float(current.q2),
             diameter_um=float(observation.diameter_um),
             frequency_hz=(None if observation.frequency_hz is None else float(observation.frequency_hz)),
             diameter_cv_percent=(
@@ -113,6 +125,8 @@ class SafeBayesianOptimizer:
             ),
             objective=float(objective),
             observation_count=len(self._observations),
+            verified_q1=float(observation.q1),
+            verified_q2=float(observation.q2),
         )
         if self._best is None or point.objective < self._best.objective:
             self._best = point
@@ -145,12 +159,14 @@ class SafeBayesianOptimizer:
             self._failure_kind = "target_not_found"
             self._reason = "maximum valid observations reached before target confirmation"
             return
-        self._reason = "target met; confirming" if success else "search continues"
+        self._reason = "target met; confirming" if success else (
+            "search continues: " + self.target_rejection_reason(observation)
+        )
 
     def objective(self, observation: OptimizationObservation) -> float:
         diameter = float(observation.diameter_um)
         size_error = abs(diameter - float(self.config.target_diameter_um)) / float(self.config.target_diameter_um)
-        value = max(0.0, size_error - float(self.config.diameter_relative_tolerance))
+        value = max(0.0, size_error - self.config.diameter_tolerance_um / self.config.target_diameter_um)
         if self.config.target_frequency_hz is not None:
             frequency = max(0.0, float(observation.frequency_hz or 0.0))
             frequency_error = abs(frequency - float(self.config.target_frequency_hz)) / float(
@@ -183,7 +199,29 @@ class SafeBayesianOptimizer:
             reason=self._reason,
             failure_kind=self._failure_kind,
             objective_history=list(self._y),
+            target_diameter_um=self.config.target_diameter_um,
+            diameter_tolerance_um=self.config.diameter_tolerance_um,
+            last_observation=asdict(self._observations[-1]) if self._observations else None,
+            confirmation_interval_um=self.confirmation_interval(self._observations[-1]) if self._observations else None,
         )
+
+    def confirmation_interval(self, observation: OptimizationObservation) -> tuple[float, float] | None:
+        """Approximate t interval across period means, plus declared systematic bound.
+
+        Periods, not duplicate droplet frames, are the statistical units. This
+        assumes representative, approximately independent periods; it cannot
+        certify optical scale or correct a phase-identification bias.
+        """
+        sem = observation.diameter_standard_error_um
+        center = observation.mean_period_diameter_um
+        center = observation.diameter_um if center is None else center
+        if (sem is None or not math.isfinite(sem) or sem < 0 or center is None
+                or not math.isfinite(center) or observation.period_count < 2):
+            return None
+        radius = float(student_t.ppf((1 + self.config.confirmation_confidence) / 2,
+                                   observation.period_count - 1)) * sem
+        radius += self.config.measurement_uncertainty_um
+        return float(center - radius), float(center + radius)
 
     def is_feasible(self, q1: float, q2: float) -> bool:
         cfg = self.config
@@ -202,19 +240,60 @@ class SafeBayesianOptimizer:
             and float(observation.diameter_um) > 0.0
             and int(observation.valid_droplets) >= int(self.config.minimum_valid_droplets)
             and self.is_feasible(float(observation.q1), float(observation.q2))
+            and math.isfinite(float(observation.invalid_fraction))
+            and 0 <= observation.invalid_fraction <= 1
+            and (observation.diameter_cv_percent is None or (
+                math.isfinite(float(observation.diameter_cv_percent))
+                and observation.diameter_cv_percent >= 0
+            ))
+            and (observation.frequency_hz is None or (
+                math.isfinite(float(observation.frequency_hz)) and observation.frequency_hz >= 0
+            ))
         )
 
     def _meets_target(self, observation: OptimizationObservation) -> bool:
-        size_error = abs(float(observation.diameter_um) - self.config.target_diameter_um) / self.config.target_diameter_um
-        if size_error > self.config.diameter_relative_tolerance:
-            return False
+        return not self.target_rejection_reason(observation)
+
+    def target_rejection_reason(
+        self, observation: OptimizationObservation, *, require_periods: bool = True,
+    ) -> str:
+        """Hard qualification, independent of the soft acquisition objective."""
+        if not self._observation_is_usable(observation):
+            return "invalid measurement or insufficient droplets"
+        if require_periods and observation.period_count < self.config.evaluation_window_periods:
+            return "insufficient consecutive evaluation periods"
+        if require_periods:
+            interval = self.confirmation_interval(observation)
+            if interval is None:
+                return "measurement uncertainty unavailable"
+            if max(abs(v - self.config.target_diameter_um) for v in interval) > self.config.diameter_tolerance_um + 1e-12:
+                return "uncertainty interval outside target tolerance"
+        diameters = [observation.diameter_um]
+        diameters.extend(value for value in (
+            observation.minimum_period_diameter_um, observation.maximum_period_diameter_um,
+        ) if value is not None)
+        if any(not math.isfinite(float(d)) or abs(float(d) - self.config.target_diameter_um)
+               + self.config.measurement_uncertainty_um > self.config.diameter_tolerance_um + 1e-12 for d in diameters):
+            return "diameter outside target tolerance"
+        cvs = [observation.diameter_cv_percent]
+        if observation.maximum_period_cv_percent is not None:
+            cvs.append(observation.maximum_period_cv_percent)
+        if any(v is None or not math.isfinite(float(v)) or float(v) < 0
+               or float(v) > self.config.maximum_diameter_cv_percent for v in cvs):
+            return "diameter CV missing or above limit"
+        fractions = [observation.invalid_fraction]
+        if observation.maximum_period_invalid_fraction is not None:
+            fractions.append(observation.maximum_period_invalid_fraction)
+        if any(not math.isfinite(float(v)) or not 0 <= float(v) <= self.config.maximum_invalid_fraction + 1e-12
+               for v in fractions):
+            return "invalid measurement fraction above limit"
         if self.config.target_frequency_hz is not None:
-            if observation.frequency_hz is None:
-                return False
+            if observation.frequency_hz is None or not math.isfinite(float(observation.frequency_hz)):
+                return "frequency missing or invalid"
             frequency_error = abs(float(observation.frequency_hz) - self.config.target_frequency_hz) / self.config.target_frequency_hz
             if frequency_error > self.config.frequency_relative_tolerance:
-                return False
-        return True
+                return "frequency outside target tolerance"
+        return ""
 
     def _latin_hypercube_candidates(self, count: int) -> list[tuple[float, float]]:
         for _ in range(200):

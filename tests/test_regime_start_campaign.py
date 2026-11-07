@@ -10,13 +10,13 @@ import pytest
 
 from tools.plant_flow_transient_capture import CaptureLifecycleError
 from tools.run_r1_front4_live import R1FrontFourSession, validate_r1_plan
+from campaign_fixtures import write_campaign_plans
 
 
 @pytest.fixture(params=[(50, 70), (90, 70), (60, 50)])
-def plan(request):
-    root = Path(__file__).resolve().parents[1]
+def plan(request, tmp_path):
     flows = request.param
-    result = json.loads((root / "output/step-50-100-20260926/session_plan.json").read_text(encoding="utf-8"))
+    result = json.loads(write_campaign_plans(tmp_path)["PLAN"].read_text(encoding="utf-8"))
     result["flow_plan"].update(
         campaign_profile=f"requested_q1_{flows[0]}_{flows[1]}_20261008",
         baseline_q1_ul_min=float(flows[0]),

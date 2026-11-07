@@ -38,6 +38,12 @@ class OptimizationObservation:
     measurement_valid: bool = True
     invalid_reason: str = ""
     period_count: int = 1
+    minimum_period_diameter_um: float | None = None
+    maximum_period_diameter_um: float | None = None
+    maximum_period_cv_percent: float | None = None
+    maximum_period_invalid_fraction: float | None = None
+    mean_period_diameter_um: float | None = None
+    diameter_standard_error_um: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -49,6 +55,8 @@ class OperatingPoint:
     diameter_cv_percent: float | None
     objective: float
     observation_count: int
+    verified_q1: float | None = None
+    verified_q2: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -68,6 +76,10 @@ class OptimizationStatus:
     reason: str = ""
     failure_kind: str = ""
     objective_history: list[float] = field(default_factory=list)
+    target_diameter_um: float | None = None
+    diameter_tolerance_um: float | None = None
+    last_observation: dict[str, Any] | None = None
+    confirmation_interval_um: tuple[float, float] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)

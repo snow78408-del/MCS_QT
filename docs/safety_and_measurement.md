@@ -82,7 +82,7 @@
 
 ## 7. 数据目录、迁移和保留
 
-配置、日志、模型和内部数据库默认位于操作系统用户数据目录；Windows 为 `%LOCALAPPDATA%/MicrofluidicControlSystem`。测试或受控部署可用 `MCS_DATA_DIR` 覆盖。程序不在源码目录写运行数据，也不会在运行时改写 `TEMP`、`TMP` 或 GenTL/SDK 环境变量。
+配置、日志、模型和内部数据库在 Windows 默认位于 `E:/MCS_QT_Data`；其他平台使用操作系统用户数据目录。测试或受控部署可用 `MCS_DATA_DIR` 覆盖。设备互斥锁独立使用用户级目录，不随数据目录切换。程序不在源码目录写运行数据，也不会在运行时改写 `TEMP`、`TMP` 或 GenTL/SDK 环境变量。
 
 前端配置使用带 `schema_version` 的 JSON 包装，原来的根对象格式会自动迁移；每次覆盖前保留 `.bak`。扰动数据库使用 SQLite `user_version`，迁移前生成 `.pre_migration.bak`，缺失列通过显式迁移补齐。日志单文件上限 5 MiB、每次运行最多 5 个轮转分片；跨运行只保留最新 50 个文件且总量不超过 250 MiB。
 

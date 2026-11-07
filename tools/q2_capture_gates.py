@@ -21,9 +21,16 @@ def validate_gates(plan: dict) -> list[str]:
         if gates.get('schema_version') != 1:
             raise ValueError('Unsupported stage gate schema')
         ready = gates['readiness']; prediction = gates['prediction']
-        if ready.get('mode') != 'operator':
-            raise ValueError('Readiness requires explicit operator confirmation')
+        if ready.get('mode') not in ('operator', 'automatic_after_verified_start', 'fixed_startup_30s'):
+            raise ValueError('Readiness requires explicit operator confirmation or recorded timing amendment')
+        if ready['mode'] == 'automatic_after_verified_start':
+            amendment = plan.get('protocol_amendment', {})
+            if (amendment.get('first_stage_start') != 'immediately_after_verified_pump_start'
+                    or not isinstance(amendment.get('source'), str) or not amendment['source'].strip()):
+                raise ValueError('Automatic timing requires a recorded user amendment')
         remind, limit = ready['remind_after_s'], ready['maximum_wait_s']
+        if ready['mode'] == 'fixed_startup_30s' and (remind != 30 or limit != 45):
+            raise ValueError('Fixed startup requires 30s startup and 45s maximum delay')
         if not all(finite_number(v) for v in (remind, limit)) or not 0 < remind <= limit <= 90:
             raise ValueError('Readiness wait must be bounded: 0 < reminder <= maximum <= 90s')
         if gates.get('role') not in ('training', 'sham', 'validation'):
@@ -33,6 +40,12 @@ def validate_gates(plan: dict) -> list[str]:
         if gates['role'] == 'validation' and not prediction['required']:
             raise ValueError('Validation cannot bypass prediction saving')
         if prediction['required']:
+            if prediction.get('protocol') == 'q1_static':
+                if gates['role'] != 'validation' or plan.get('capture_plan',{}).get('raw_only'):
+                    raise ValueError('Static validation requires registered geometry')
+                from tools.q1_static_prediction import load
+                load(plan)
+                return []
             timeout = prediction['timeout_s']
             if not finite_number(timeout) or not 0 < timeout <= 30:
                 raise ValueError('Prediction timeout must be in (0,30] seconds')
@@ -61,7 +74,13 @@ class Q2GateMixin:
         probe = self.output_dir/'gate_write_probe.json'
         atomic_json(probe, dict(probe=True)); probe.unlink()
         if self.plan['stage_gates']['prediction']['required']:
-            blob, self._frozen_bundle = load_bundle_for_plan(self.plan)
+            if self.plan['stage_gates']['prediction'].get('protocol') == 'q1_static':
+                from tools.q1_static_prediction import load
+                blob, self._frozen_bundle = load(self.plan)
+                atomic_json(self.output_dir/'prospective_static_predictions.json',self._frozen_bundle['predictions'])
+                self._static_prediction_hash = hashlib.sha256((self.output_dir/'prospective_static_predictions.json').read_bytes()).hexdigest()
+            else:
+                blob, self._frozen_bundle = load_bundle_for_plan(self.plan)
             # Pin exact bytes before pump connection. Later edits to the source cannot refit this session.
             with (self.output_dir/'frozen_prediction_bundle.json').open('xb') as stream:
                 stream.write(blob); stream.flush(); os.fsync(stream.fileno())
@@ -83,7 +102,7 @@ class Q2GateMixin:
             raise CaptureLifecycleError('Total transition preparation/transaction exceeds 60s reserve')
         for i, key in enumerate(('q1_ul_min', 'q2_ul_min')):
             old, new = before[key]+.5, after[key]+.5
-            future = (old*5 if before_first else 0)+new*5+max(old,new)*remaining_transition/60+10
+            future = (old*before["duration_s"]/60 if before_first else 0)+new*after["duration_s"]/60+max(old,new)*remaining_transition/60+10
             if self._delivery_ul[i]+future > self._delivery_limit_ul:
                 raise CaptureLifecycleError('Insufficient whole-block reserve while waiting; no counter reset')
 
@@ -92,6 +111,35 @@ class Q2GateMixin:
             return
         self._prepare_stage_gates()
         config = self.plan['stage_gates']['readiness']; started = self._clock()
+        if config['mode'] == 'fixed_startup_30s':
+            anchor = getattr(self, '_verified_start_monotonic', None)
+            if not finite_number(anchor) or anchor > started:
+                raise CaptureLifecycleError('Missing verified pump start timestamp')
+            self.sink.set_phase('fixed_startup', anchor)
+            self._record('fixed_startup_started')
+            while True:
+                self._gate_poll(0.)
+                self._gate_reserve(before_first=True)
+                elapsed = self._clock() - anchor
+                if elapsed > 45:
+                    raise CaptureLifecycleError('Fixed startup exceeds 45s maximum delay')
+                if elapsed >= 30:
+                    break
+                self._gate_poll(min(.25, 30. - elapsed))
+            atomic_json(self.output_dir/'fixed_startup_timing.json', dict(
+                session_id=self.plan['session_id'], verified_start_monotonic=anchor,
+                startup_finished_monotonic=self._clock(), planned_startup_s=30.,
+                operator_readiness_confirmed=False))
+            self._record('fixed_startup_finished')
+            return
+        if config['mode'] == 'automatic_after_verified_start':
+            self._gate_poll(0.)
+            self._gate_reserve(before_first=True)
+            atomic_json(self.output_dir/'automatic_timing_amendment.json', dict(
+                session_id=self.plan['session_id'], started_monotonic=started,
+                amendment=self.plan['protocol_amendment'], operator_readiness_confirmed=False))
+            self._record('automatic_timing_per_user_amendment')
+            return
         self.sink.set_phase('awaiting_operator_ready', started)
         request = dict(session_id=self.plan['session_id'], nonce=secrets.token_hex(16),
             started_monotonic=started, deadline_monotonic=started+config['maximum_wait_s'],
@@ -139,6 +187,9 @@ class Q2GateMixin:
 
     def _save_prediction_before_switch(self, baseline: dict, transition_started: float) -> None:
         config = self.plan.get('stage_gates', {}).get('prediction', {})
+        if config.get('protocol') == 'q1_static':
+            self._verify_prediction_seal()
+            return
         if not config.get('required'):
             return
         self._prepare_stage_gates()
@@ -194,6 +245,11 @@ class Q2GateMixin:
             self._update_delivery()
 
     def _verify_prediction_seal(self) -> None:
+        if self.plan.get('stage_gates',{}).get('prediction',{}).get('protocol') == 'q1_static':
+            if (hashlib.sha256((self.output_dir/'prospective_static_predictions.json').read_bytes()).hexdigest()!=self._static_prediction_hash
+                    or hashlib.sha256((self.output_dir/'frozen_prediction_bundle.json').read_bytes()).hexdigest()!=self._bundle_hash):
+                raise CaptureLifecycleError('Static predictions changed before switch')
+            return
         if not self.plan.get('stage_gates',{}).get('prediction',{}).get('required'):
             return
         blob = (self.output_dir/'prospective_prediction.json').read_bytes()

@@ -46,9 +46,14 @@ class DropletDetector:
         if not np.isfinite(config.generation_min_raw_outline_contrast) or not 0 < config.generation_min_raw_outline_contrast <= 255:
             raise ValueError("generation_min_raw_outline_contrast must be in (0, 255]")
         self._config = config
+        scale = config.generation_phase_intensity_scale
+        if isinstance(scale, bool) or not np.isfinite(scale) or not 1 <= scale <= 4:
+            raise ValueError("phase intensity scale must be finite and in [1, 4]")
         self._phase_refiner = phase_refiner
         if config.generation_phase_mode not in {"auto", "transverse_bounded"}:
             raise ValueError("unknown generation phase mode")
+        if config.generation_phase_polarity not in {"normal", "inverted"}:
+            raise ValueError("unknown generation phase polarity")
         if (not np.isfinite(config.generation_phase_support_fraction)
                 or not 0 < config.generation_phase_support_fraction < .5):
             raise ValueError("phase support fraction must be finite and in (0, .5)")
@@ -477,21 +482,24 @@ class DropletDetector:
             # User-reviewed water/carrier ordering is authoritative. Never
             # let centre brightness join two water bodies across a carrier gap,
             # or let the generic contour fallback measure an unbroken thread.
+            phase_image = 255 - working if self._config.generation_phase_polarity == "inverted" else working
+            phase_diagnostics['polarity'] = self._config.generation_phase_polarity
             transverse_selected = (calibrated_phase_intervals(
-                working, reference_width_px,
+                phase_image, reference_width_px,
                 support_fraction=self._config.generation_phase_support_fraction,
+                intensity_scale=self._config.generation_phase_intensity_scale,
                 diagnostics=phase_diagnostics)
                 if flow_axis_source == "explicit" and channel_width_px is not None else [])
             if transverse_selected and self._phase_refiner is not None:
                 original_phase = list(transverse_selected)
-                suggestions = self._phase_refiner.refine(working.copy(), list(original_phase), reference_width_px)
+                suggestions = self._phase_refiner.refine(phase_image.copy(), list(original_phase), reference_width_px)
                 # Recheck proposals for diagnostics only; preserve the rule
                 # measurements and history even when a correction is bounded.
                 try:
                     from .learned_phase import refine_existing_intervals
                 except ImportError:
                     from learned_phase import refine_existing_intervals
-                shadow_refined = refine_existing_intervals(working, original_phase, suggestions, reference_width_px)
+                shadow_refined = refine_existing_intervals(phase_image, original_phase, suggestions, reference_width_px)
                 phase_diagnostics['learned_endpoint_refinement'] = {
                     'mode': 'shadow', 'original': original_phase, 'proposed': suggestions,
                     'refined': shadow_refined,

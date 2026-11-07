@@ -27,6 +27,10 @@ SHAM_LOW_PROFILE='sham_70_20_20261023'
 SHAM_HIGH_PROFILE='sham_70_25_20261023'
 REVERSE_Q2_PROFILE='q2_reverse_70_25_to70_20_20261023'
 BLOCKS={PROFILE:STAGES,
+    'flow_scan_80_90_q2_20_20261102':[dict(label='S80',q1_ul_min=80.,q2_ul_min=20.,duration_s=300.),dict(label='S90',q1_ul_min=90.,q2_ul_min=20.,duration_s=180.)],
+    'flow_scan_40_50_q2_20_20261102':[
+        dict(label='S40',q1_ul_min=40.,q2_ul_min=20.,duration_s=300.),
+        dict(label='S50',q1_ul_min=50.,q2_ul_min=20.,duration_s=300.)],
     LOW_Q1_PROFILE:[dict(label='C1_60_20',q1_ul_min=60.,q2_ul_min=20.,duration_s=300.),
                     dict(label='C2_50_20',q1_ul_min=50.,q2_ul_min=20.,duration_s=300.)],
     HOLDOUT_PROFILE:[dict(label='D1_60_20',q1_ul_min=60.,q2_ul_min=20.,duration_s=300.),
@@ -40,11 +44,31 @@ BLOCKS={PROFILE:STAGES,
     SHAM_HIGH_PROFILE:[dict(label='SB_pre',q1_ul_min=70.,q2_ul_min=25.,duration_s=300.),
                        dict(label='SB_post',q1_ul_min=70.,q2_ul_min=25.,duration_s=300.)],
     REVERSE_Q2_PROFILE:[dict(label='RQ2_pre',q1_ul_min=70.,q2_ul_min=25.,duration_s=300.),
-                        dict(label='RQ2_post',q1_ul_min=70.,q2_ul_min=20.,duration_s=300.)]}
+                       dict(label='RQ2_post',q1_ul_min=70.,q2_ul_min=20.,duration_s=300.)]}
+
+# Validation rounds remain unavailable until the static-distribution freeze
+# protocol is implemented; the older Q2 dynamic gate is not interchangeable.
+Q1_DESIGN_ROUNDS = {
+    'C0': ((67.5, 22.5), (67.5, 22.5)),
+    'X20_up': ((60., 20.), (75., 20.)),
+    'X25_down': ((75., 25.), (60., 25.)),
+    'X25_up': ((60., 25.), (75., 25.)),
+    'X20_down': ((75., 20.), (60., 20.)),
+    'C1': ((67.5, 22.5), (67.5, 22.5)),
+}
+Q1_DESIGN_PROFILES = {f'q1_design_{name}_20261030' for name in Q1_DESIGN_ROUNDS}
+STATIC_VALIDATION_PROFILES = {'q1_validation_V_up_20261030','q1_validation_V_down_20261030'}
+for _name, _points in {'V_up':((65.,22.5),(70.,22.5)), 'V_down':((70.,22.5),(65.,22.5))}.items():
+    BLOCKS[f'q1_validation_{_name}_20261030'] = [dict(label=f'{_name}_{i}',q1_ul_min=q1,q2_ul_min=q2,duration_s=300.) for i,(q1,q2) in enumerate(_points,1)]
+for _name, _points in Q1_DESIGN_ROUNDS.items():
+    BLOCKS[f'q1_design_{_name}_20261030'] = [
+        dict(label=f'{_name}_{index}', q1_ul_min=q1, q2_ul_min=q2, duration_s=300.)
+        for index, (q1, q2) in enumerate(_points, 1)
+    ]
 
 
-def target_reserve(used:list[float],cap:float,current=(70.,20.),target=(70.,25.))->bool:
-    return all(u+(max(old,new)+.5)*.5+(new+.5)*5+10<=cap
+def target_reserve(used:list[float],cap:float,current=(70.,20.),target=(70.,25.),target_duration_s:float=300.)->bool:
+    return all(u+(max(old,new)+.5)*.5+(new+.5)*target_duration_s/60+10<=cap
         for u,old,new in zip(used,current,target))
 
 
@@ -56,6 +80,10 @@ class LabRecorder(ResponseRecorder):
 
 
 class Q2LabSession(Q2GateMixin, ResponseSession):
+    def _start_infusion(self) -> None:
+        super()._start_infusion()
+        self._verified_start_monotonic = self._clock()
+
     @property
     def raw_only(self)->bool:
         return self.plan.get('capture_plan',{}).get('raw_only') is True
@@ -86,7 +114,7 @@ class Q2LabSession(Q2GateMixin, ResponseSession):
                 for key in ('q1_ul_min', 'q2_ul_min'))),
             command_started_monotonic=getattr(command,'command_started_monotonic',None),
             command_readback_monotonic=getattr(command,'readback_completed_monotonic',None),
-            observation_started_monotonic=self._clock(),planned_duration_s=300.,observation_finished_monotonic=None)
+            observation_started_monotonic=self._clock(),planned_duration_s=self.stages[index]["duration_s"],observation_finished_monotonic=None)
         self.segment_records.append(row)
         self._record(f"segment_{index+1}_{row['label']}_started")
         return row
@@ -95,12 +123,12 @@ class Q2LabSession(Q2GateMixin, ResponseSession):
         if not self.raw_only and not self._geometry_registered:raise CaptureLifecycleError('No current geometry registration')
         self._await_operator_ready()
         baseline=self._begin_lab_stage(0)
-        self._wait_segment(300.);self._end_segment(baseline)
+        self._wait_segment(self.stages[0]["duration_s"]);self._end_segment(baseline)
         transition_started=self._clock()
         self._update_delivery();self._check_geometry()
         current=tuple(self.stages[0][key] for key in ['q1_ul_min','q2_ul_min'])
         target_q=tuple(self.stages[1][key] for key in ['q1_ul_min','q2_ul_min'])
-        if not target_reserve(self._delivery_ul,self._delivery_limit_ul,current,target_q):
+        if not target_reserve(self._delivery_ul,self._delivery_limit_ul,current,target_q,self.stages[1]["duration_s"]):
             raise CaptureLifecycleError('Insufficient same-stroke target reserve')
         self._save_prediction_before_switch(baseline,transition_started)
         if 'stage_gates' in self.plan:
@@ -128,7 +156,7 @@ class Q2LabSession(Q2GateMixin, ResponseSession):
         if 'stage_gates' in self.plan:
             self._gate_poll(0.)
             self._gate_reserve(transition_started=transition_started)
-        if any(u+rate*5+10>self._delivery_limit_ul for u,rate in zip(self._delivery_ul,self._upper_rates)):
+        if any(u+rate*self.stages[1]["duration_s"]/60+10>self._delivery_limit_ul for u,rate in zip(self._delivery_ul,self._upper_rates)):
             raise CaptureLifecycleError('Target reserve invalid after transaction')
         target=self._begin_lab_stage(1,command)
         if getattr(self,'_prediction_hash',None):
@@ -136,7 +164,7 @@ class Q2LabSession(Q2GateMixin, ResponseSession):
                 prediction_sha256=self._prediction_hash,
                 observation_started_monotonic=target['observation_started_monotonic'],
                 command_readback_monotonic=target['command_readback_monotonic']))
-        self._wait_segment(300.);self._end_segment(target);self.run_finished=True
+        self._wait_segment(self.stages[1]["duration_s"]);self._end_segment(target);self.run_finished=True
 
 
 def validate(plan:dict)->list[str]:
@@ -151,11 +179,31 @@ def validate(plan:dict)->list[str]:
     cap=flow.get('max_cumulative_delivery_each_ul',0)
     if not isinstance(cap,(int,float)) or isinstance(cap,bool) or not math.isfinite(cap) or not 0<cap<=900:
         errors.append('Invalid delivery cap')
-    elif not target_reserve([(q+.5)*5 for q in current],cap,current,target):errors.append('Cap cannot cover whole block')
+    elif not target_reserve([(q+.5)*5 for q in current],cap,current,target,block[1]["duration_s"]):errors.append('Cap cannot cover whole block')
     usable=flow.get('usable_confirmed_ul',{})
     if any(not isinstance(usable.get(k),(int,float)) or isinstance(usable[k],bool) or not math.isfinite(usable[k]) or usable[k]<cap+10 for k in ['oil','water']):
         errors.append('Fresh refill bounds insufficient')
     raw_only=plan.get('capture_plan',{}).get('raw_only') is True
+    if flow.get('campaign_profile') in STATIC_VALIDATION_PROFILES:
+        gates=plan.get('stage_gates',{})
+        if (raw_only or gates.get('role')!='validation'
+                or gates.get('readiness',{}).get('mode')!='fixed_startup_30s'
+                or gates.get('prediction',{}).get('protocol')!='q1_static'
+                or gates.get('prediction',{}).get('required') is not True):
+            errors.append('Static validation requires frozen static predictions and current geometry')
+        if cap!=900 or any(usable.get(k)!=1000 for k in ('oil','water')):
+            errors.append('Static validation requires fresh1000uL per channel and900uL cap')
+    if flow.get('campaign_profile') in Q1_DESIGN_PROFILES:
+        gates = plan.get('stage_gates', {})
+        expected_role = 'sham' if current == target else 'training'
+        if (gates.get('role') != expected_role
+                or gates.get('readiness', {}).get('mode') != 'fixed_startup_30s'
+                or gates.get('prediction', {}).get('required') is not False):
+            errors.append('Q1 design requires fixed startup and explicit training/sham gates')
+        if raw_only:
+            errors.append('Formal Q1 design requires current registered geometry')
+        if cap != 900 or any(usable.get(k) != 1000 for k in ('oil', 'water')):
+            errors.append('Q1 design requires fresh 1000uL per channel and 900uL cap')
     if raw_only and plan.get('capture_plan',{}).get('detector_executed') is not False:
         errors.append('Raw-only capture must explicitly disable measurement')
     if not raw_only and (not Path(str(plan.get('geometry_reference_image',''))).is_file() or len(plan.get('reference_walls',[]))!=2):

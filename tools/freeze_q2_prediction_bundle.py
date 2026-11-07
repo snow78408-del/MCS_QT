@@ -9,7 +9,7 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from tools.q2_prediction_gate import (BASELINE_METHOD, SOURCE_FILES, ROOT, atomic_json,
-                                     object_hash, predict, sha256, validate_bundle)
+                                     object_hash, predict, sha256, validate_bundle, measurement_scale)
 
 
 def freeze(plan_path: Path, candidate_path: Path, output: Path) -> str:
@@ -21,6 +21,9 @@ def freeze(plan_path: Path, candidate_path: Path, output: Path) -> str:
         raise ValueError('Fit must explicitly use the same fresh-pipeline tail baseline method')
     if plan['session_id'] in candidate['training_block_ids']:
         raise ValueError('Validation session is listed as training')
+    if candidate.get('measurement_profile') != plan.get('measurement_profile'):
+        raise ValueError('Fit and validation measurement profiles differ')
+    measurement_scale(candidate.get('measurement_profile'))
     bundle=dict(schema_version=1,study_id=plan['study_id'],chip_id=plan['apparatus']['chip_id'],
         baseline_method=BASELINE_METHOD,q1_fixed=70,q2_range=[20,25],
         models=candidate['models'],primary_model=candidate['primary_model'],training_block_ids=candidate['training_block_ids'],
@@ -32,6 +35,9 @@ def freeze(plan_path: Path, candidate_path: Path, output: Path) -> str:
             exposure_us=plan['capture_plan']['requested_exposure_us'],gain=plan['capture_plan']['requested_gain']),
         candidate_sha256=sha256(candidate_path),created_utc=datetime.now(timezone.utc).isoformat(),
         control_authorized=False,measurement_accepted=False)
+    if 'measurement_profile' in candidate:
+        bundle['measurement_profile'] = candidate['measurement_profile']
+        bundle['pipeline_factory_sha256'] = sha256(ROOT/'tools/analyze_q2_v2.py')
     validate_bundle(bundle)
     predict(bundle,[1.]*6,[70,20],[70,25]);predict(bundle,[1.]*6,[70,25],[70,20])
     atomic_json(output,bundle)

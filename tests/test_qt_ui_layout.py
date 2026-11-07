@@ -394,3 +394,69 @@ def test_initialization_page_does_not_treat_saved_hardware_as_verified() -> None
     assert page.pump_card.badge.text() == "仅保存配置"
     assert "尚缺" in page.readiness.text()
     page.close()
+
+
+def test_bo_dialog_passes_operator_hard_limits_to_orchestrator(monkeypatch) -> None:
+    from PySide6.QtWidgets import QDialog, QFormLayout
+    _application()
+    app = _PageApp()
+    captured = []
+    app.orchestrator = SimpleNamespace(
+        get_snapshot=lambda: SimpleNamespace(
+            config=SimpleNamespace(target_diameter=72.),
+            plant_calibration={'response_delay_median_ms':1200., 'response_delay_uncertainty_ms':100.,
+                               'measurement_source':'visual step experiment'},
+        ), start_optimization=captured.append,
+    )
+    app.task = lambda fn, **kwargs: fn()
+    def accept(dialog):
+        form = dialog.findChild(QFormLayout)
+        edits = {'允许尺寸误差 ± (μm)':'.4', '尺寸 CV 上限 (%)':'3',
+                 '有效测量比例下限 (%)':'95', '同一工作点连续确认次数':'4'}
+        for row in range(form.rowCount()):
+            label = form.itemAt(row, QFormLayout.ItemRole.LabelRole).widget().text()
+            if label in edits:
+                form.itemAt(row, QFormLayout.ItemRole.FieldRole).widget().setText(edits[label])
+        return QDialog.DialogCode.Accepted
+    monkeypatch.setattr(QDialog, 'exec', accept)
+    page = MonitorPage(app)
+    page._start_bo()
+    assert len(captured) == 1
+    cfg = captured[0]
+    assert cfg.target_diameter_um == 72.
+    assert cfg.diameter_tolerance_um == .4
+    assert cfg.maximum_diameter_cv_percent == 3.
+    assert abs(cfg.maximum_invalid_fraction - .05) < 1e-12
+    assert cfg.confirmation_count == 4
+    assert cfg.handoff_to_identification is True
+    page.close()
+
+
+def test_bo_identification_button_stops_before_preserving_confirmed_point():
+    _application()
+    app=_PageApp();events=[]
+    app.orchestrator=SimpleNamespace(get_target_workflow_status=lambda:dict(stage='identification_required',
+        baseline_q1=55.,baseline_q2=21.,target_diameter_um=72.),prepare_bo_identification=lambda:(events.append('stop') or dict(
+            baseline_q1=55.,baseline_q2=21.,target_diameter_um=72.,stop_verified=True)))
+    def task(fn,done=None,**kw):
+        result=fn()
+        if done:done(result)
+    app.task=task
+    page=MonitorPage(app);page._open_plant_calibration=lambda:events.append('dialog')
+    page._prepare_bo_identification()
+    assert events==['stop','dialog']
+    assert app.saved['initial_q1']==55. and app.saved['initial_q2']==21.
+    assert app.saved['bo_identification_for_mpc'] is True
+    assert app.saved['feedback_controller']=='PID'
+    page.close()
+
+
+def test_uncertainty_and_target_progress_are_visible_without_claiming_success():
+    snap=SimpleNamespace(system_state=SystemState.OPTIMIZING,optimization=dict(
+        phase='CONFIRMING',target_diameter_um=72.,diameter_tolerance_um=1.,confirmation_count=1,
+        observation_count=5,last_observation=dict(diameter_um=72.2,diameter_cv_percent=2.3),
+        confirmation_interval_um=(71.8,72.6),best_operating_point=dict(q1=50.,q2=20.),
+        reason='uncertainty interval outside target tolerance'))
+    text=MonitorPage._system_text(snap)
+    assert '72.2' in text and '71.8' in text and '2.3' in text
+    assert '未确认' in text

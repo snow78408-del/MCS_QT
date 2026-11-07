@@ -75,3 +75,18 @@ def test_invalid_endpoint_support(value) -> None:
     with pytest.raises(ValueError, match='endpoint support'):
         calibrated_phase_intervals(np.zeros((32, 360), np.uint8), 31,
                                    endpoint_support_fraction=value)
+
+
+def test_explicit_inverted_phase_matches_reviewed_image_without_global_flip():
+    from dataclasses import replace
+    from pathlib import Path
+    import cv2
+    image=cv2.imread(str(Path(__file__).parent/'fixtures/user_phase_calibration/50_02.png'),0)
+    config=DetectorConfig(measurement_mode='generation_plug',generation_phase_mode='transverse_bounded')
+    normal=DropletDetector(config,DebugConfig())
+    inverted=DropletDetector(replace(config,generation_phase_polarity='inverted'),DebugConfig())
+    from backend.vision.rectified_measurement import detect_rectified_generation_plugs
+    _,a=detect_rectified_generation_plugs(image,detector=normal)
+    _,b=detect_rectified_generation_plugs(255-image,detector=inverted)
+    assert a['selected_intervals']==b['selected_intervals']
+    assert len(b['selected_intervals'])==3

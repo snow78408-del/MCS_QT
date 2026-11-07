@@ -17,8 +17,18 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+research-optimization = [
+    "botorch==0.18.1",
+]
 offline-analysis = [
     "matplotlib>=3.7",
+]
+research-models = [
+    "torch>=2.14,<3",
+    "torchvision>=0.29,<0.30",
+    "transformers==5.20.2",
+    "chronos-forecasting==2.3.2",
+    "pillow>=12,<13",
 ]
 industrial-camera = [
     "harvesters>=1.4",

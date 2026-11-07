@@ -17,6 +17,8 @@ from tools import run_r1_front4_live as live
 from tools.plant_flow_transient_capture import CaptureLifecycleError, live_effective_config, declared
 
 PROFILE = 'constant_70_20_20261016'
+CENTER_TRIAL_PROFILE = 'center_trial_67p5_22p5_20261030'
+FIXED_FLOWS = {PROFILE: (70., 20.), CENTER_TRIAL_PROFILE: (67.5, 22.5)}
 
 
 def sampling(elapsed: float) -> tuple[int, bool]:
@@ -80,7 +82,9 @@ class ConstantSession(AFirstThreeSession):
     def _run_segments(self) -> None:
         duration=float(self.plan['observation_s'])
         start=self._clock()
-        record=dict(index=1,label='H',q1_ul_min=70.,q2_ul_min=20.,same_value_write=False,
+        flow = self.plan['flow_plan']
+        record=dict(index=1,label='H',q1_ul_min=flow.get('baseline_q1_ul_min', 70.),
+                    q2_ul_min=flow.get('baseline_q2_ul_min', 20.),same_value_write=False,
                     command_started_monotonic=None,command_readback_monotonic=None,
                     observation_started_monotonic=start,planned_duration_s=duration,
                     observation_finished_monotonic=None)
@@ -95,22 +99,29 @@ class ConstantSession(AFirstThreeSession):
 def validate(plan: dict) -> list[str]:
     unmet=live.validate_session_plan(plan)
     flow=plan.get('flow_plan',{})
-    if flow.get('campaign_profile')!=PROFILE or (flow.get('baseline_q1_ul_min'),flow.get('baseline_q2_ul_min'))!=(70.,20.):
-        unmet.append('Only the constant70/20 profile is supported')
+    expected = FIXED_FLOWS.get(flow.get('campaign_profile'))
+    if expected is None or (flow.get('baseline_q1_ul_min'),flow.get('baseline_q2_ul_min')) != expected:
+        unmet.append('Only declared constant70/20 or center trial67.5/22.5 profiles are supported')
+    rates = tuple(q + .5 for q in (expected or (70., 20.)))
     duration=plan.get('observation_s')
     if not isinstance(duration,(int,float)) or isinstance(duration,bool) or not math.isfinite(duration) or not 60<=duration<=720:
         unmet.append('observation_s must be finite within60..720')
         return unmet
     limit=flow.get('max_cumulative_delivery_each_ul',0)
+    if flow.get('campaign_profile') == CENTER_TRIAL_PROFILE:
+        if duration > 120:
+            unmet.append('Center trial is limited to120s and is not a formal round')
+        if any(flow.get('usable_confirmed_ul', {}).get(k) != 1000 for k in ('oil', 'water')):
+            unmet.append('Center trial requires fresh1000uL per channel')
     if not isinstance(limit,(int,float)) or isinstance(limit,bool) or not math.isfinite(limit) or not 0<limit<=900:
         unmet.append('Delivery cap must be within0..900uL')
         return unmet
-    if limit < 70.5*(duration+30)/60:
+    if limit < max(rates)*(duration+30)/60:
         unmet.append('Delivery cap cannot cover observation and30s startup reserve')
     confirmed=flow.get('usable_confirmed_ul',{})
     if not all(isinstance(confirmed.get(k),(float,int)) and not isinstance(confirmed[k],bool)
                and math.isfinite(confirmed[k]) and confirmed[k]>=rate*(duration+30)/60+10
-               for k,rate in [('oil',70.5),('water',20.5)]):
+               for k,rate in zip(('oil', 'water'), rates)):
         unmet.append('Fresh confirmed usable oil/water volume is insufficient')
     if flow.get('steps')!=[]:
         unmet.append('No additional flow steps permitted')

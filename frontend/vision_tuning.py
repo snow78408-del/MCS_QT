@@ -137,6 +137,14 @@ def _validate_tuning_configs(
         raise ValueError("Canny 低阈值必须小于高阈值")
     if detector_config.generation_polarity not in {"brighter", "darker", "either"}:
         raise ValueError("生成区液滴极性必须是 brighter、darker 或 either")
+    if detector_config.generation_phase_polarity not in {"normal", "inverted"}:
+        raise ValueError("相区顺序必须是 normal 或 inverted")
+    if detector_config.generation_phase_mode not in {"auto", "transverse_bounded"}:
+        raise ValueError("未知相区识别方式")
+    if not 0 < detector_config.generation_phase_support_fraction < .5:
+        raise ValueError("相区端点支撑比例必须在 (0, 0.5) 内")
+    if not 1 <= detector_config.generation_phase_intensity_scale <= 4:
+        raise ValueError("固定相区对比增益必须在 [1, 4] 内")
 
 
 class _InspectionSignals(QObject):
@@ -821,6 +829,16 @@ class TuningWindow(QWidget):
                         "原图轮廓对比下限（灰度级）",
                         config.generation_min_raw_outline_contrast,
                     ),
+                    self._choice(
+                        "generation_phase_mode", "相区识别方式", config.generation_phase_mode,
+                        [("通用诊断", "auto"), ("已复核相区", "transverse_bounded")],
+                    ),
+                    self._choice(
+                        "generation_phase_polarity", "本次视野相区顺序", config.generation_phase_polarity,
+                        [("原顺序", "normal"), ("反向顺序", "inverted")],
+                    ),
+                    self._number("generation_phase_support_fraction", "相区端点支撑比例", config.generation_phase_support_fraction),
+                    self._number("generation_phase_intensity_scale", "固定相区对比增益", config.generation_phase_intensity_scale),
                     self._choice(
                         "generation_polarity",
                         "液滴相对连续相亮暗",

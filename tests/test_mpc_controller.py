@@ -172,3 +172,78 @@ def test_speculative_copy_does_not_change_live_observer():
 def test_invalid_tuning_is_rejected(settings):
     with pytest.raises(ValueError):
         MPCSettings(**settings)
+
+
+def test_measurement_cv_reduces_observer_gain_without_frame_count_precision_claim():
+    quiet=controller()
+    noisy=DiameterMPCController(PIDConfig(),record(),7.5,MPCSettings(use_measurement_cv=True))
+    a=quiet.update_input(measurement(current_diameter_um=61.,measurement_noise_est=0.))
+    b=noisy.update_input(measurement(current_diameter_um=61.,measurement_noise_est=5.))
+    assert not a.freeze_feedback and not b.freeze_feedback
+    assert b.mpc_observer_gain<a.mpc_observer_gain
+    assert noisy.offset_um<quiet.offset_um
+    assert a.mpc_model_residual_um==pytest.approx(1.)
+    assert b.mpc_model_residual_um==pytest.approx(1.)
+
+
+@pytest.mark.parametrize('noise',[float('nan'),float('inf'),-1.])
+def test_bad_cv_freezes_without_state_commit(noise):
+    ctrl=controller();cmd=ctrl.update_input(measurement(measurement_noise_est=noise))
+    assert cmd.freeze_feedback and ctrl.offset_um==0 and ctrl.last_plan==()
+
+
+def test_uncertain_lag_and_channel_delays_used_in_prediction():
+    ctrl=DiameterMPCController(PIDConfig(),record(q1_response_delay_ms=9000.,q2_response_delay_ms=12000.,
+        response_time_constant_uncertainty_ms=800.),7.5)
+    cmd=ctrl.update_input(measurement())
+    assert not cmd.freeze_feedback
+    assert ctrl.sample_period_s==pytest.approx(18.1)
+    plan=np.array(ctrl.last_plan);moves=np.diff(np.vstack([[50.,20.],plan]),axis=0)
+    gradient=ctrl._gradient(np.array([50.,20.]))
+    expected=[]
+    for i in range(10):
+        value=60.
+        for j in range(i+1):
+            elapsed=np.maximum(0.,(i-j+1)*ctrl.sample_period_s-np.array([9.1,12.1]))
+            value+=np.sum((1-np.exp(-elapsed/2.))*gradient*moves[j])
+        expected.append(value)
+    assert cmd.mpc_prediction_um==pytest.approx(expected)
+
+
+def test_nonlinear_trust_region_contracts_or_abstains_without_committing_bad_plan():
+    settings=MPCSettings(linearization_tolerance_um=.0001,trust_region_attempts=3)
+    ctrl=DiameterMPCController(PIDConfig(),record(),7.5,settings)
+    cmd=ctrl.update_input(measurement(target_diameter_um=65.))
+    if cmd.freeze_feedback:
+        assert 'linearization error' in cmd.reason
+        assert ctrl.last_plan==() and ctrl.offset_um==0.
+    else:
+        assert cmd.mpc_linearization_error_um<=.0001
+
+
+def test_shifted_plan_warm_start_and_external_flow_change_fallback(monkeypatch):
+    from backend.pid_control import mpc as module
+    original=module.minimize;starts=[]
+    def observe(fun,x0,**kwargs):
+        starts.append(np.array(x0));return original(fun,x0,**kwargs)
+    monkeypatch.setattr(module,'minimize',observe)
+    ctrl=controller();a=ctrl.update_input(measurement(target_diameter_um=61.))
+    assert not a.freeze_feedback
+    b=ctrl.update_input(measurement(frame_id=2,current_q1=a.q1,current_q2=a.q2,target_diameter_um=61.))
+    assert not b.freeze_feedback
+    assert np.any(np.abs(starts[1])>1e-8)
+    ctrl.update_input(measurement(frame_id=3,current_q1=50.,current_q2=20.))
+    assert np.all(starts[-1]==0.)
+
+
+@pytest.mark.parametrize('settings',[{'linearization_tolerance_um':0},{'trust_region_attempts':0},
+    {'observer_process_variance_um2':-1.},{'observer_noise_floor_um':float('nan')},{'warm_start':'yes'}])
+def test_invalid_new_mpc_settings_rejected(settings):
+    with pytest.raises(ValueError):MPCSettings(**settings)
+
+
+def test_cv_mode_requires_explicit_opt_in_after_historical_counterexample():
+    a=controller().update_input(measurement(current_diameter_um=61.,measurement_noise_est=0.))
+    b=controller().update_input(measurement(current_diameter_um=61.,measurement_noise_est=5.))
+    assert a.mpc_observer_gain==b.mpc_observer_gain
+    assert not MPCSettings().use_measurement_cv

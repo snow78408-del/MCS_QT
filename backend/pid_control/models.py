@@ -65,6 +65,10 @@ class PIDCommand:
     mpc_prediction_um: tuple[float, ...] = ()
     mpc_horizon_s: float = 0.0
     mpc_offset_um: float = 0.0
+    mpc_observer_gain: float = 0.0
+    mpc_model_residual_um: float = 0.0
+    mpc_linearization_error_um: float = 0.0
+    mpc_solver_iterations: int = 0
 
 
 @dataclass(slots=True)
@@ -81,6 +85,8 @@ class PIDInput:
     disturbance_prediction: Any | None = None
     system_running: bool = True
     measurement_noise_est: float = 0.0
+    # MPC interprets the existing orchestrator value as diameter CV percent,
+    # not a micrometre standard error or an independent sample count.
     control_jitter_ms: float = 0.0
     pump_response_delay_ms: float = 0.0
     # Optional integration horizon; dt remains the real derivative time base.

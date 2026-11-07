@@ -197,9 +197,9 @@ def validate_session_plan(plan: dict) -> list[str]:
     q1 = flow.get("baseline_q1_ul_min")
     q2 = flow.get("baseline_q2_ul_min")
     if _finite(q1) and _finite(q2):
-        if float(q2) <= 0.0 or float(q1) <= 2.0 * float(q2):
+        if float(q2) <= 0.0 or float(q1) < 2.0 * float(q2):
             unmet.append(
-                f"基线流量必须满足 Q2>0 且 Q1>2×Q2：q1={q1!r}, q2={q2!r}")
+                f"基线流量必须满足 Q2>0 且 Q1>=2×Q2：q1={q1!r}, q2={q2!r}")
 
     address = apparatus.get("pump_address")
     if not _blank(address) and not (
@@ -1110,18 +1110,18 @@ class LiveCaptureSession:
         flow = self.plan["flow_plan"]
         q1_target = float(flow["baseline_q1_ul_min"])
         q2_target = float(flow["baseline_q2_ul_min"])
-        if q2_target <= 0.0 or q1_target <= 2.0 * q2_target:
+        if q2_target <= 0.0 or q1_target < 2.0 * q2_target:
             raise ChannelWriteError(
-                f"拒绝写泵：目标必须满足 Q2>0 且 Q1>2×Q2；q1={q1_target}, q2={q2_target}")
+                f"拒绝写泵：目标必须满足 Q2>0 且 Q1>=2×Q2；q1={q1_target}, q2={q2_target}")
 
         current = (self.baseline or {}).get("channels", {})
         if not current.get("available"):
             raise ChannelWriteError("拒绝写泵：写入前无法取得当前 Q1/Q2，不能验证中间状态")
         q1_current = float(current["q1"])
         q2_current = float(current["q2"])
-        if q2_current <= 0.0 or q1_current <= 2.0 * q2_current:
+        if q2_current <= 0.0 or q1_current < 2.0 * q2_current:
             raise ChannelWriteError(
-                f"拒绝写泵：当前状态不满足 Q1>2×Q2；q1={q1_current}, q2={q2_current}")
+                f"拒绝写泵：当前状态不满足 Q1>=2×Q2；q1={q1_current}, q2={q2_current}")
 
         encoded = {
             1: self.pump.channel_params_for_flow(1, q1_target),
@@ -1129,17 +1129,17 @@ class LiveCaptureSession:
         }
         encoded_q1 = self.pump.flow_from_channel_params(encoded[1])
         encoded_q2 = self.pump.flow_from_channel_params(encoded[2])
-        if encoded_q1 is None or encoded_q2 is None or encoded_q1 <= 2.0 * encoded_q2:
+        if encoded_q1 is None or encoded_q2 is None or encoded_q1 < 2.0 * encoded_q2:
             raise ChannelWriteError(
-                f"拒绝写泵：量化后的目标不能保持 Q1>2×Q2；q1={encoded_q1}, q2={encoded_q2}")
+                f"拒绝写泵：量化后的目标不能保持 Q1>=2×Q2；q1={encoded_q1}, q2={encoded_q2}")
 
-        if encoded_q1 > 2.0 * q2_current:
+        if encoded_q1 >= 2.0 * q2_current:
             order = ((1, encoded[1], encoded_q1), (2, encoded[2], encoded_q2))
-        elif q1_current > 2.0 * encoded_q2:
+        elif q1_current >= 2.0 * encoded_q2:
             order = ((2, encoded[2], encoded_q2), (1, encoded[1], encoded_q1))
         else:
             raise ChannelWriteError(
-                "拒绝写泵：无论先写 CH1 还是 CH2，中间组合都不能保持 Q1>2×Q2")
+                "拒绝写泵：无论先写 CH1 还是 CH2，中间组合都不能保持 Q1>=2×Q2")
 
         for channel, params, target in order:
             sent = self._clock()

@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from backend.optimization import BayesianOptimizationConfig, OperatingPoint, OptimizationStatus
+from backend.optimization import BayesianOptimizationConfig, OperatingPoint, OptimizationStatus, OptimizationObservation
 from backend.orchestrator.models import SystemConfig
 from backend.orchestrator.service import OrchestratorService
 from backend.orchestrator.state import SystemState
@@ -129,3 +129,78 @@ def test_same_invalid_vision_period_is_counted_only_once_by_bo() -> None:
     service._reject_optimization_window_if_due("invalid vision", 11.2, 5)
 
     assert rejected == ["invalid vision", "invalid vision"]
+
+@pytest.mark.parametrize('bad', [
+    {'diameter_um': 100.}, {'diameter_cv_percent': 30.},
+    {'invalid_fraction': .8}, {'diameter_cv_percent': None},
+    {'diameter_cv_percent': float('nan')},
+])
+def test_bo_window_retains_one_bad_period_for_hard_qualification(bad) -> None:
+    from dataclasses import replace
+    from backend.optimization import SafeBayesianOptimizer
+    good = OptimizationObservation(1, 50., 20., 60., 10., 2., 10)
+    bad_period = replace(good, **bad)
+    aggregated = OrchestratorService._aggregate_optimization_window(1, [good, bad_period, good])
+    optimizer = SafeBayesianOptimizer(_bo_config())
+    assert optimizer.target_rejection_reason(aggregated)
+
+
+def test_stable_consecutive_window_qualifies_with_hard_gates() -> None:
+    from backend.optimization import SafeBayesianOptimizer
+    good = OptimizationObservation(1, 50., 20., 60., 10., 2., 10)
+    aggregated = OrchestratorService._aggregate_optimization_window(1, [good, good, good])
+    assert SafeBayesianOptimizer(_bo_config()).target_rejection_reason(aggregated) == ''
+
+@pytest.mark.parametrize('cv,hold,expected', [(30., False, SystemState.STABILIZING), (2., False, SystemState.RUNNING), (2., True, SystemState.STABILIZING)])
+def test_real_bo_rechecks_quality_before_feedback_handoff(cv, hold, expected) -> None:
+    from backend.optimization import SafeBayesianOptimizer
+    optimizer = SafeBayesianOptimizer(_bo_config(confirmation_count=2, handoff_to_identification=hold), initial_point=(50., 20.))
+    for _ in range(2):
+        c = optimizer.ask()
+        optimizer.tell(OptimizationObservation(c.candidate_id, c.q1, c.q2, 60., 10., 2., 10, period_count=3,
+                                              diameter_standard_error_um=0.))
+    assert optimizer.status().completed
+    service = object.__new__(OrchestratorService)
+    service._lock = threading.RLock()
+    service._state = SystemState.STABILIZING
+    service._optimizer = optimizer
+    service._optimization_review_required = False
+    service._stabilizing_until_monotonic = 0.
+    service._pump_state = SimpleNamespace(q1_actual=50., q2_actual=20.)
+    service._pid_controller = DiameterPIDController(PIDConfig())
+    service._cfg = SystemConfig(60., 1., 'file', 'sample.mp4', 50., 20., 10000)
+    service._update_control_snapshot = lambda snapshot: None
+    service._log = lambda message: None
+    rec = SimpleNamespace(valid_for_control=True, frame_diameters=[60.]*10,
+        raw_frame_diameters=[60.]*10, frame_diameter_cv=cv, droplet_generation_rate_hz=10.,
+        frame_id=7, control_period_id=3)
+    service._run_stabilizing_step(rec=rec, now=10., monotonic_now=20.)
+    assert service._state == expected
+
+
+def test_period_gap_restarts_window_and_confirmation_streak() -> None:
+    from backend.optimization import SafeBayesianOptimizer
+    optimizer = SafeBayesianOptimizer(_bo_config(), initial_point=(50., 20.))
+    c = optimizer.ask()
+    good = OptimizationObservation(c.candidate_id, c.q1, c.q2, 60., 10., 2., 10, period_count=3,
+                                   diameter_standard_error_um=0.)
+    optimizer.tell(good)
+    assert optimizer.status().confirmation_count == 1
+    candidate = optimizer.ask()
+    service = object.__new__(OrchestratorService)
+    service._optimizer = optimizer
+    service._optimization_candidate = candidate
+    service._optimization_candidate_applied_monotonic = 0.
+    service._optimization_candidate_period_id = 4
+    service._optimization_window_observations = [good]
+    service._pump_state = SimpleNamespace(q1_actual=candidate.q1, q2_actual=candidate.q2)
+    service._optimization_snapshot = lambda *args: args
+    service._update_control_snapshot = lambda snapshot: None
+    rec = SimpleNamespace(control_period_id=6, raw_frame_diameters=[60.]*10,
+        frame_diameters=[60.]*10, droplet_generation_rate_hz=10., frame_diameter_cv=2.,
+        valid_for_control=True, reason='', control_reason='')
+    service._run_optimization_step(rec=rec, current_diameter_um=60., generation=0,
+        token=None, now=10., monotonic_now=10.)
+    assert len(service._optimization_window_observations) == 1
+    assert optimizer.status().confirmation_count == 0
+    assert not optimizer.status().completed

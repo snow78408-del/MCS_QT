@@ -10,6 +10,7 @@ def calibrated_phase_intervals(
     *,
     support_fraction: float = .02,
     endpoint_support_fraction: float = .03,
+    intensity_scale: float = 1.0,
     diagnostics: dict | None = None,
 ) -> list[tuple[int, int]]:
     """Measure weak outer menisci for the user-calibrated imaging phase.
@@ -24,7 +25,10 @@ def calibrated_phase_intervals(
     illumination or optics require new calibration; it is not phase agnostic.
     """
     if diagnostics is not None:
-        diagnostics.update(status="geometry_unusable", offset_gray=0.0)
+        diagnostics.update(status="geometry_unusable", offset_gray=0.0,
+                           candidate_rejections=[])
+    if isinstance(intensity_scale, bool) or not np.isfinite(intensity_scale) or not 1 <= intensity_scale <= 4:
+        raise ValueError("phase intensity scale must be finite and in [1, 4]")
     if not np.isfinite(support_fraction) or not 0 < support_fraction < .5:
         raise ValueError("phase support fraction must be finite and in (0, .5)")
     if not np.isfinite(endpoint_support_fraction) or not 0 < endpoint_support_fraction < .5:
@@ -39,6 +43,24 @@ def calibrated_phase_intervals(
     upper = np.mean(gray[max(1, int(height * .08)):int(height * .25)], axis=0)
     lower = np.mean(gray[int(height * .76):int(height * .94)], axis=0)
     centre = np.mean(gray[int(height * .35):int(height * .65)], axis=0)
+    if intensity_scale != 1.0:
+        # An explicitly calibrated radiometric scale is constant for a study,
+        # not estimated from each frame's contrast. Reject weak/noisy evidence
+        # before scaling, and retain the original relative endpoint supports.
+        raw_signal = lower - upper
+        smooth = cv2.GaussianBlur(raw_signal.astype(np.float32).reshape(1, -1), (0, 0), 2.0).ravel()
+        residual = raw_signal - smooth
+        noise = float(1.4826 * np.median(np.abs(residual - np.median(residual))))
+        span = float(np.diff(np.percentile(smooth, [10, 90]))[0])
+        snr = span / max(noise, .25)
+        if diagnostics is not None:
+            diagnostics.update(intensity_scale=float(intensity_scale), raw_contrast_span_gray=span,
+                               raw_noise_sigma_gray=noise, raw_contrast_snr=snr)
+        if span < 6.0 or snr < 12.0:
+            if diagnostics is not None:
+                diagnostics['status'] = 'raw_signal_unresolved'
+            return []
+        upper, lower, centre = (v * intensity_scale for v in (upper, lower, centre))
     curvature = centre - (upper + lower) / 2
     signal = cv2.GaussianBlur(
         (lower - upper).astype(np.float32).reshape(1, -1), (0, 0), 2.0
@@ -86,11 +108,22 @@ def calibrated_phase_intervals(
                  (peaks[index + 1] + peak) // 2
                  if index + 1 < len(peaks) else width - 1)
         if lo >= peak or hi <= peak:
+            if diagnostics is not None:
+                diagnostics['candidate_rejections'].append(dict(
+                    reason='empty_search_window', peak=int(peak), lo=int(lo), hi=int(hi)))
             continue
         left_floor = float(np.percentile(signal[lo:peak], 15))
         right_floor = float(np.percentile(signal[peak + 1:hi + 1], 15))
         if (max(left_floor, right_floor) > -5.0
                 or min(signal[peak] - left_floor, signal[peak] - right_floor) < 15.0):
+            if diagnostics is not None:
+                diagnostics['candidate_rejections'].append(dict(
+                    reason='carrier_evidence', peak=int(peak), lo=int(lo), hi=int(hi),
+                    left_floor=left_floor, right_floor=right_floor,
+                    peak_value=float(signal[peak]),
+                    floor_failed=max(left_floor, right_floor) > -5.0,
+                    contrast_failed=bool(min(signal[peak] - left_floor,
+                                            signal[peak] - right_floor) < 15.0)))
             continue
         left, right = peak, peak
         left_level = left_floor + support_fraction * (signal[peak] - left_floor)
@@ -104,9 +137,18 @@ def calibrated_phase_intervals(
         flank_margin = max(3, int(np.ceil(channel * .2)))
         if (left < flank_margin or right >= width - flank_margin
                 or left == lo or right == hi or not channel < right - left < channel * 4):
+            if diagnostics is not None:
+                diagnostics['candidate_rejections'].append(dict(
+                    reason='completeness_or_length', peak=int(peak),
+                    left=int(left), right=int(right), lo=int(lo), hi=int(hi)))
             continue
         if max(abs(float(np.median(curvature[max(0, left - 10):left]))),
                abs(float(np.median(curvature[right:min(width, right + 10)])))) > 12.0:
+            if diagnostics is not None:
+                diagnostics['candidate_rejections'].append(dict(
+                    reason='flank_curvature', peak=int(peak), left=int(left), right=int(right),
+                    left_curvature=float(np.median(curvature[max(0, left - 10):left])),
+                    right_curvature=float(np.median(curvature[right:min(width, right + 10)]))))
             continue
         # Tighten weak optical tails only AFTER the original carrier and
         # completeness gates. Raising the candidate threshold itself creates

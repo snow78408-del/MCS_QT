@@ -98,6 +98,10 @@ class DetectorConfig:
     # Relative to each local carrier plateau; recalibrate after optics change.
     # Preserve the old labelled-data setting until a new image review accepts it.
     generation_phase_support_fraction: float = .02
+    # Fixed study calibration, opt-in; raw SNR is checked before any scaling.
+    generation_phase_intensity_scale: float = 1.0
+    # Optical phase ordering is view-specific, never inferred from target size.
+    generation_phase_polarity: Literal["normal", "inverted"] = "normal"
     generation_min_meniscus_support_ratio: float = 0.12
     # A C-regime plug is not just two axial transitions: its upper and lower
     # capsule edges must persist between the menisci. This rejects the carrier

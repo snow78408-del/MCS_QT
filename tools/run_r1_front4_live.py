@@ -252,14 +252,14 @@ class R1FrontFourSession(LiveCaptureSession):
         current = (self.baseline or {}).get("channels", {})
         q1_current = float(current.get("q1", 0.0)) if current.get("available") else 0.0
         q2_current = float(current.get("q2", 0.0)) if current.get("available") else 0.0
-        if q2_current > 0.0 and q1_current <= 2.0 * q2_current:
+        if q2_current > 0.0 and q1_current < 2.0 * q2_current:
             flow = self.plan["flow_plan"]
             if (flow.get("campaign_profile") != "requested_first_two_20260926"
                     or flow.get("allow_stopped_safe_initialization") is not True):
                 raise ChannelWriteError("当前泵流量比不安全，计划未允许停泵状态下的安全初始化")
             target = float(flow["baseline_q1_ul_min"])
-            if target <= 2.0 * q2_current:
-                raise ChannelWriteError("安全初始化目标仍不满足 Q1>2×当前 Q2")
+            if target < 2.0 * q2_current:
+                raise ChannelWriteError("安全初始化目标仍不满足 Q1>=2×当前 Q2")
             state = self.pump.read_rse()
             parsed = getattr(state, "parsed_reply", None)
             if not getattr(state, "ok", False) or parsed is None or \
@@ -272,8 +272,8 @@ class R1FrontFourSession(LiveCaptureSession):
                 raise ChannelWriteError("无法回读 CH1 原参数，拒绝初始化流量")
             params = self.pump._channel_params_preserving_profile(original, target)
             encoded = self.pump.flow_from_channel_params_strict(params)
-            if encoded is None or encoded <= 2.0 * q2_current:
-                raise ChannelWriteError("量化后的 CH1 初始化值不满足 Q1>2×当前 Q2")
+            if encoded is None or encoded < 2.0 * q2_current:
+                raise ChannelWriteError("量化后的 CH1 初始化值不满足 Q1>=2×当前 Q2")
             # Even a parameter write must leave a verified stopped state.
             self.pump_may_be_running = True
             sent = self._clock()
@@ -294,7 +294,7 @@ class R1FrontFourSession(LiveCaptureSession):
                     any(getattr(parsed_after, "channel_running", [])):
                 raise ChannelWriteError("初始化后未能确认泵仍处于停止状态")
             new_q1, new_q2 = self.pump.get_current_q_state()
-            if new_q2 <= 0.0 or new_q1 <= 2.0 * new_q2:
+            if new_q2 <= 0.0 or new_q1 < 2.0 * new_q2:
                 raise ChannelWriteError("初始化回读未达到安全流量比")
             self.baseline["channels"] = {"available": True, "q1": new_q1, "q2": new_q2}
             self._record("stopped_safe_initialization_verified")

@@ -29,7 +29,7 @@ class BayesianOptimizationConfig:
     frequency_relative_tolerance: float = 0.10
     initial_sample_count: int = 8
     maximum_observations: int = 24
-    confirmation_count: int = 2
+    confirmation_count: int = 3
     evaluation_window_periods: int = 3
     minimum_valid_droplets: int = 5
     candidate_timeout_ms: float = 120_000.0
@@ -42,8 +42,22 @@ class BayesianOptimizationConfig:
     gp_noise: float = 1e-5
     acquisition_candidates: int = 2048
     random_seed: int = 20250827
+    diameter_absolute_tolerance_um: float | None = 1.0
+    maximum_diameter_cv_percent: float = 5.0
+    maximum_invalid_fraction: float = 0.10
+    confirmation_confidence: float = 0.95
+    measurement_uncertainty_um: float = 0.0
+    handoff_to_identification: bool = False
+
+    @property
+    def diameter_tolerance_um(self) -> float:
+        if self.diameter_absolute_tolerance_um is not None:
+            return float(self.diameter_absolute_tolerance_um)
+        return self.target_diameter_um * self.diameter_relative_tolerance
 
     def __post_init__(self) -> None:
+        if not isinstance(self.handoff_to_identification, bool):
+            raise ValueError("handoff_to_identification must be boolean")
         numeric = {
             "target_diameter_um": self.target_diameter_um,
             "q1_min": self.q1_min,
@@ -55,12 +69,33 @@ class BayesianOptimizationConfig:
             "response_delay_uncertainty_ms": self.response_delay_uncertainty_ms,
             "candidate_timeout_ms": self.candidate_timeout_ms,
             "min_q1_q2_gap": self.min_q1_q2_gap,
+            "maximum_diameter_cv_percent": self.maximum_diameter_cv_percent,
+            "maximum_invalid_fraction": self.maximum_invalid_fraction,
+            "diameter_relative_tolerance": self.diameter_relative_tolerance,
+            "confirmation_confidence": self.confirmation_confidence,
+            "measurement_uncertainty_um": self.measurement_uncertainty_um,
         }
         for name, value in numeric.items():
             if not math.isfinite(float(value)):
                 raise ValueError(f"{name} must be finite")
         if self.target_diameter_um <= 0.0:
             raise ValueError("target_diameter_um must be positive")
+        if self.diameter_absolute_tolerance_um is not None and (
+            isinstance(self.diameter_absolute_tolerance_um, bool)
+            or not math.isfinite(self.diameter_absolute_tolerance_um)
+            or self.diameter_absolute_tolerance_um <= 0
+        ):
+            raise ValueError("diameter_absolute_tolerance_um must be finite and positive")
+        if not 0 < self.diameter_relative_tolerance < 1:
+            raise ValueError("diameter_relative_tolerance must be in (0, 1)")
+        if self.maximum_diameter_cv_percent <= 0:
+            raise ValueError("maximum_diameter_cv_percent must be positive")
+        if not 0 <= self.maximum_invalid_fraction < 1:
+            raise ValueError("maximum_invalid_fraction must be in [0, 1)")
+        if not .5 < self.confirmation_confidence < 1:
+            raise ValueError("confirmation_confidence must be in (0.5, 1)")
+        if self.measurement_uncertainty_um < 0:
+            raise ValueError("measurement_uncertainty_um must be nonnegative")
         if self.target_frequency_hz is not None and (
             not math.isfinite(float(self.target_frequency_hz)) or float(self.target_frequency_hz) <= 0.0
         ):
@@ -91,8 +126,8 @@ class BayesianOptimizationConfig:
             raise ValueError("initial_sample_count must be at least 2")
         if self.maximum_observations < self.initial_sample_count:
             raise ValueError("maximum_observations must cover the initial samples")
-        if self.confirmation_count < 1 or self.minimum_valid_droplets < 1:
-            raise ValueError("confirmation_count and minimum_valid_droplets must be positive")
+        if type(self.confirmation_count) is not int or self.confirmation_count < 2 or self.minimum_valid_droplets < 1:
+            raise ValueError("confirmation_count must be at least 2 and minimum_valid_droplets positive")
         if self.evaluation_window_periods < 2:
             raise ValueError("evaluation_window_periods must be at least 2")
         if self.invalid_retry_limit < 0 or self.acquisition_candidates < 32:

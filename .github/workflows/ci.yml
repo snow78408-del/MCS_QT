@@ -7,6 +7,9 @@ on:
 jobs:
   test:
     runs-on: windows-latest
+    env:
+      QT_QPA_PLATFORM: offscreen
+      MCS_DATA_DIR: ${{ runner.temp }}/mcs-test-data
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -19,5 +22,12 @@ jobs:
       - run: python -m ruff check backend frontend run.py --select E9,F63,F7,F82
       # Keep this focused check from recursively type-checking the entire legacy import graph.
       - run: python -m mypy --follow-imports=skip backend/orchestrator/safety.py backend/vision/calibration.py
-      - run: python -m coverage run --source=backend,frontend -m pytest tests -q
+      - run: python -m coverage run --source=backend,frontend -m pytest tests -q --junitxml=test-results/pytest.xml
       - run: python -m coverage report --fail-under=20
+      - run: python -m coverage xml -o test-results/coverage.xml
+        if: always()
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: software-acceptance-${{ github.sha }}
+          path: test-results/

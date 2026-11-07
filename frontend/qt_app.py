@@ -24,7 +24,7 @@ from backend.orchestrator import BayesianOptimizationConfig, OrchestratorService
 from backend.orchestrator.models import SystemConfig, validate_control_batch
 from backend.vision.calibration import load_calibration
 from backend.pid_control import PlantCalibrationExperimentConfig
-from backend.pid_control.calibration import load_plant_calibration
+from backend.pid_control.calibration import load_plant_calibration, PlantCalibrationRecord
 from .config import (
     APP_TITLE,
     DEFAULT_BO_Q1_RANGE,
@@ -971,6 +971,9 @@ class PlantCalibrationExperimentDialog(QDialog):
         self.q2_step=decimal(cfg.get("plant_calibration_q2_step",max(0.2,min(1.0,initial_q2*0.05))),0.01,1000.0,suffix=" μL/min")
         self.repetitions=QSpinBox(); self.repetitions.setRange(1,5); self.repetitions.setValue(int(cfg.get("plant_calibration_repetitions",1)))
         self.validation_repetitions=QSpinBox(); self.validation_repetitions.setRange(1,3); self.validation_repetitions.setValue(int(cfg.get("plant_calibration_validation_repetitions",1)))
+        self.require_mpc=QCheckBox("同时要求MPC独立动态验证")
+        self.require_mpc.setChecked(bool(cfg.get("bo_identification_for_mpc",False)))
+        self.require_mpc.setEnabled(not bool(cfg.get("bo_identification_for_mpc",False)))
         self.baseline_count=QSpinBox(); self.baseline_count.setRange(3,200); self.baseline_count.setValue(int(cfg.get("plant_calibration_baseline_samples",30)))
         self.stable_count=QSpinBox(); self.stable_count.setRange(3,200); self.stable_count.setValue(int(cfg.get("plant_calibration_stable_samples",5)))
         self.response_limit=QSpinBox(); self.response_limit.setRange(5,1000); self.response_limit.setValue(int(cfg.get("plant_calibration_response_observation_limit",30)))
@@ -1003,7 +1006,7 @@ class PlantCalibrationExperimentDialog(QDialog):
         form.addRow("表面活性剂浓度",self.surfactant_concentration); form.addRow("浓度计量方式",self.surfactant_basis)
         form.addRow("水相组成",self.aqueous_phase); form.addRow("标定温度",self.temperature)
         form.addRow("Q1 阶跃幅值",self.q1_step); form.addRow("Q2 阶跃幅值",self.q2_step)
-        form.addRow("建模正负阶跃重复数",self.repetitions); form.addRow("独立验证正负阶跃重复数",self.validation_repetitions); form.addRow("基线有效液滴数",self.baseline_count); form.addRow("响应稳定有效液滴数",self.stable_count); form.addRow("单回合最少观察液滴数",self.response_limit)
+        form.addRow("建模正负阶跃重复数",self.repetitions); form.addRow("独立验证正负阶跃重复数",self.validation_repetitions); form.addRow(self.require_mpc); form.addRow("基线有效液滴数",self.baseline_count); form.addRow("响应稳定有效液滴数",self.stable_count); form.addRow("单回合最少观察液滴数",self.response_limit)
         form.addRow("基线等待时间",self.baseline_wait)
         form.addRow("未确认响应时最短等待",self.response_wait)
         form.addRow("低响应判定前观察等待",self.low_response_wait)
@@ -1024,7 +1027,7 @@ class PlantCalibrationExperimentDialog(QDialog):
         self.config_scroll.setMinimumHeight(240)
         layout.addWidget(self.config_scroll,1)
         self._config_widgets=[*self.metadata.values(),self.continuous_phase_oil,self.surfactant_name,self.surfactant_concentration,self.surfactant_basis,self.aqueous_phase,self.temperature,self.channel_height,self.channel_width,self.volume_correction,self.q1_step,self.q2_step,self.repetitions,self.validation_repetitions,self.baseline_count,self.stable_count,self.response_limit,self.liveness_timeout,self.minimum_response,self.stability]
-        self._config_widgets.extend([self.baseline_wait,self.response_wait,self.low_response_wait,self.stability_duration,self.single_pass_button])
+        self._config_widgets.extend([self.baseline_wait,self.response_wait,self.low_response_wait,self.stability_duration,self.single_pass_button,self.require_mpc])
 
         status_box=QGroupBox("标定运行状态"); status_layout=QVBoxLayout(status_box)
         self.baseline_label=QLabel("当前基准流量：等待读取已验证的 Q1/Q2")
@@ -1074,7 +1077,7 @@ class PlantCalibrationExperimentDialog(QDialog):
 
     def _config(self):
         return PlantCalibrationExperimentConfig(
-            maximum_attempts=1, require_mpc_validation=False,
+            maximum_attempts=1,
             plant_id=self.metadata["plant_id"].text().strip(),chip_id=self.metadata["chip_id"].text().strip(),
             fluid_id=self.metadata["fluid_id"].text().strip(),pump_model=self.metadata["pump_model"].text().strip(),
             syringe_profile=self.metadata["syringe_profile"].text().strip(),q1_step=float(self.q1_step.value()),q2_step=float(self.q2_step.value()),
@@ -1095,6 +1098,7 @@ class PlantCalibrationExperimentDialog(QDialog):
             aqueous_phase=self.aqueous_phase.text().strip(),
             temperature_c=float(self.temperature.value()),
             validation_repetitions=int(self.validation_repetitions.value()),
+            require_mpc_validation=bool(self.require_mpc.isChecked() or self.app.frontend_config.get("bo_identification_for_mpc",False)),
         )
 
     def _start(self):
@@ -1125,7 +1129,7 @@ class PlantCalibrationExperimentDialog(QDialog):
             "generation_channel_height_um":config.channel_height_um,
             "generation_channel_width_um":config.channel_width_um,
             "generation_volume_correction":config.volume_correction_factor,
-            "flow_direction":"negative",
+            "flow_direction":recognition_roi.get("flow_direction","negative"),
         })
         self.app.save(
             **{key:edit.text().strip() for key,edit in self.metadata.items()},
@@ -1233,11 +1237,18 @@ class PlantCalibrationExperimentDialog(QDialog):
         self.app.task(lambda:self.app.orchestrator.save_plant_calibration_experiment(self.result,str(path)),self._saved)
 
     def _saved(self,saved):
+        use_mpc=False
+        if self.app.frontend_config.get("bo_identification_for_mpc",False):
+            record=PlantCalibrationRecord.from_mapping(dict(saved["record"]))
+            use_mpc=record.authorized_for_mpc
         self.app.save(
             plant_calibration_dir=str(Path(saved["path"]).parent),plant_calibration_path=str(saved["path"]),plant_calibration=dict(saved["record"]),
+            **({"feedback_controller":"MPC","bo_identification_for_mpc":False} if use_mpc else {}),
         )
         parameter_page=self.app.pages.get("parameter") if hasattr(self.app,"pages") else None
         if parameter_page is not None and hasattr(parameter_page,"plant_calibration_path"):parameter_page.plant_calibration_path.setText(str(saved["path"]))
+        if use_mpc and parameter_page is not None and hasattr(parameter_page,"feedback_controller"):
+            parameter_page.feedback_controller.setCurrentIndex(parameter_page.feedback_controller.findData("MPC"))
         self.result=None; self.refresh_status()
         QMessageBox.information(
             self,"标定文件已保存",
@@ -1597,6 +1608,7 @@ class MonitorPage(Page):
         self.fps_label=QLabel("视频显示：0.0 / 30 FPS"); self.fps_label.setObjectName("fpsLabel"); lifecycle.addWidget(self.fps_label)
         calibration_tools=QHBoxLayout(); calibration_tools.setSpacing(7); calibration_tools.addWidget(QLabel("泵动力学标定"))
         self.plant_calibration_button=QPushButton("打开标定窗口"); set_button_role(self.plant_calibration_button,"warning"); self.plant_calibration_button.clicked.connect(self._open_plant_calibration); calibration_tools.addWidget(self.plant_calibration_button)
+        self.bo_identification_button=QPushButton("BO后辨识与MPC准备"); set_button_role(self.bo_identification_button,"secondary"); self.bo_identification_button.clicked.connect(self._prepare_bo_identification); calibration_tools.addWidget(self.bo_identification_button)
         self.plant_calibration_button.setToolTip("打开非模态标定窗口；运行监控视频会继续实时刷新")
         self.plant_calibration_summary=QLabel("Q1/Q2 写入回读后可启动；视频将在左侧持续显示"); self.plant_calibration_summary.setObjectName("mutedText"); self.plant_calibration_summary.setWordWrap(True); calibration_tools.addWidget(self.plant_calibration_summary,1)
         tools=QHBoxLayout(); tools.setSpacing(7); tools.addWidget(QLabel("实验工具"))
@@ -1672,6 +1684,21 @@ class MonitorPage(Page):
         state=str(getattr(getattr(snapshot,"system_state",None),"value",getattr(snapshot,"system_state",""))).upper()
         operation=self.app.orchestrator.resume if state=="PAUSED" else self.app.orchestrator.pause
         self.app.task(operation,disable=self.pause_button)
+
+    def _prepare_bo_identification(self):
+        try:
+            plan=self.app.orchestrator.get_target_workflow_status()
+            if plan.get("stage")!="identification_required":
+                QMessageBox.information(self,"目标定位流程",plan.get("reason", "请先完成当前目标的BO确认"))
+                return
+        except Exception as exc:
+            self.app.error("无法准备工作点辨识",str(exc)); return
+        def stopped(verified_plan):
+            self.app.save(initial_q1=verified_plan["baseline_q1"],initial_q2=verified_plan["baseline_q2"],
+                          target_diameter=verified_plan["target_diameter_um"],feedback_controller="PID",
+                          bo_identification_for_mpc=True)
+            self._open_plant_calibration()
+        self.app.task(self.app.orchestrator.prepare_bo_identification,stopped,disable=self.bo_identification_button)
 
     def _open_plant_calibration(self):
         if self._calibration_dialog is None:
@@ -1819,10 +1846,19 @@ class MonitorPage(Page):
             "delay":calibrated_delay, "uncertainty":calibrated_uncertainty,
             "settling":conservative_delay,
             "source":plant_calibration.get("measurement_source","阶跃实验"), "periods":3,
+            "tolerance_um":1.0, "max_cv":5.0, "min_valid_percent":90.0, "confirmations":3,
+            "uncertainty_um":0.0, "confidence":95.0,
         }
+        note.setText(note.text()+f" 当前目标 {target:g} μm；成功需同时满足尺寸误差、波动及有效测量比例，并连续重复确认。")
+        for key,label in (("tolerance_um","允许尺寸误差 ± (μm)"),("max_cv","尺寸 CV 上限 (%)"),("min_valid_percent","有效测量比例下限 (%)"),("confirmations","同一工作点连续确认次数")):
+            edit=QLineEdit(str(defaults[key])); fields[key]=edit; form.addRow(label,edit)
+        for key,label in (("uncertainty_um","已知测量误差界 (μm；0表示未计系统误差)"),("confidence","周期均值置信水平 (%)")):
+            edit=QLineEdit(str(defaults[key])); fields[key]=edit; form.addRow(label,edit)
         for key,label in (("q1_min","Q1 下限 (uL/min)"),("q1_max","Q1 上限 (uL/min)"),("q2_min","Q2 下限 (uL/min)"),("q2_max","Q2 上限 (uL/min)"),("delay","实测响应延迟 (ms)"),("uncertainty","延迟不确定度/安全余量 (ms)"),("settling","候选点稳定时间 (ms)"),("periods","每个候选点评估周期数"),("source","延迟测量来源")):
             edit=QLineEdit(str(defaults[key])); fields[key]=edit; form.addRow(label,edit)
         layout.addLayout(form)
+        prepare_mpc=QCheckBox("BO确认后保持工作点，准备独立辨识与MPC")
+        prepare_mpc.setChecked(True); layout.addWidget(prepare_mpc)
         buttons=QHBoxLayout(); cancel=QPushButton("取消"); start=QPushButton("开始寻优")
         cancel.clicked.connect(dialog.reject); start.clicked.connect(dialog.accept)
         buttons.addStretch(); buttons.addWidget(cancel); buttons.addWidget(start); layout.addLayout(buttons)
@@ -1838,6 +1874,13 @@ class MonitorPage(Page):
                 settling_time_ms=float(fields["settling"].text()),
                 evaluation_window_periods=int(fields["periods"].text()),
                 response_delay_source=fields["source"].text().strip(),
+                diameter_absolute_tolerance_um=float(fields["tolerance_um"].text()),
+                maximum_diameter_cv_percent=float(fields["max_cv"].text()),
+                maximum_invalid_fraction=1.0-float(fields["min_valid_percent"].text())/100.0,
+                confirmation_count=int(fields["confirmations"].text()),
+                measurement_uncertainty_um=float(fields["uncertainty_um"].text()),
+                confirmation_confidence=float(fields["confidence"].text())/100.0,
+                handoff_to_identification=prepare_mpc.isChecked(),
             )
         except Exception as exc:
             QMessageBox.warning(self,"BO 参数无效",str(exc)); return
@@ -2137,8 +2180,30 @@ class MonitorPage(Page):
         plant_experiment=dict(getattr(snap,"plant_calibration_experiment",None) or {})
         bo_text="未启动"
         if optimization:
-            bo_text=(f"{optimization.get('phase','--')}，有效观测 {optimization.get('observation_count',0)}，"
-                     f"确认 {optimization.get('confirmation_count',0)}；{optimization.get('reason','') or '无说明'}")
+            phase=optimization.get('phase','--')
+            phase={"INITIAL_SAMPLING":"初始采样","BAYESIAN_SEARCH":"贝叶斯搜索","CONFIRMING":"重复确认","COMPLETED":"目标点已确认","FAILED":"寻优未完成"}.get(phase,phase)
+            reason=optimization.get('reason','') or '无说明'
+            for original,translated in {
+                "search continues: ":"继续搜索：", "target met; confirming":"目标达标，重复确认中",
+                "uncertainty interval outside target tolerance":"估计区间超出尺寸容差",
+                "measurement uncertainty unavailable":"缺少测量不确定性证据",
+                "diameter outside target tolerance":"尺寸超出容差",
+                "diameter CV missing or above limit":"尺寸CV缺失或超限",
+                "invalid measurement fraction above limit":"无效测量比例超限",
+                "target confirmed in independent settled windows":"同一工作点已通过独立稳定窗口确认",
+            }.items():reason=reason.replace(original,translated)
+            bo_text=(f"{phase}，有效观测 {optimization.get('observation_count',0)}，"
+                     f"确认 {optimization.get('confirmation_count',0)}；{reason}")
+            last=dict(optimization.get("last_observation") or {})
+            point=dict(optimization.get("confirmed_operating_point") or optimization.get("best_operating_point") or {})
+            interval=optimization.get("confirmation_interval_um")
+            interval_text=(f"{_number(interval[0])}–{_number(interval[1])} μm" if interval else "证据不足")
+            failure={"target_not_found":"预算内未找到","measurement_quality":"测量质量不足"}.get(optimization.get('failure_kind'),optimization.get('failure_kind') or '无')
+            bo_text += (f"\n目标 {_number(optimization.get('target_diameter_um'))} ± {_number(optimization.get('diameter_tolerance_um'))} μm；"
+                        f"最近评估窗口 {_number(last.get('diameter_um'))} μm，CV {_number(last.get('diameter_cv_percent'))}%；"
+                        f"估计区间 {interval_text}"
+                        f"\n{'已确认工作点' if optimization.get('confirmed_operating_point') else '最佳已观测点（未确认）'}："
+                        f"Q1={_number(point.get('q1'))}，Q2={_number(point.get('q2'))}；失败类型 {failure}")
         candidate_text=(
             f"{disturbance.get('candidate_model_version','--')}，"
             f"影子对比 {disturbance.get('candidate_comparisons',0)}；"
@@ -2256,6 +2321,10 @@ class MonitorPage(Page):
             f"MPC 预测时域：{number(getattr(ctrl,'mpc_horizon_s',0),1)} s；末端尺寸："
             f"{number((getattr(ctrl,'mpc_prediction_um',()) or [None])[-1],2)} μm；"
             f"模型偏差估计：{number(getattr(ctrl,'mpc_offset_um',0),2)} μm",
+            f"MPC 测量更新权重：{number(getattr(ctrl,'mpc_observer_gain',0),3)}；"
+            f"模型残差：{number(getattr(ctrl,'mpc_model_residual_um',0),3)} μm；"
+            f"线性化误差：{number(getattr(ctrl,'mpc_linearization_error_um',0),3)} μm；"
+            f"优化迭代：{getattr(ctrl,'mpc_solver_iterations',0)}",
             f"自适应状态：{adaptive_status}",
             f"自适应说明：{getattr(ctrl,'adaptive_reason','') or '无'}",
             f"Kp / Ki / Kd：{number(getattr(ctrl,'kp',None),6)} / {number(getattr(ctrl,'ki',None),6)} / {number(getattr(ctrl,'kd',None),6)}",

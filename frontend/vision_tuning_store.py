@@ -122,6 +122,15 @@ class VisionTuningSettingsStore:
         # geometric parameters that rule now reads. Without them the whole
         # profile is rejected and every other tuned value is silently lost.
         if section == "detector":
+            # Pre-phase-profile files retain every saved setting. Only these
+            # known additions receive defaults; unknown/missing old keys fail.
+            for name in (
+                "generation_phase_intensity_scale",
+                "generation_phase_mode",
+                "generation_phase_support_fraction",
+                "generation_phase_polarity",
+            ):
+                values.setdefault(name, getattr(defaults, name))
             for name in (
                 "generation_outline_row_window_ratio",
                 "generation_outline_gap_min_ratio",
@@ -161,4 +170,6 @@ class VisionTuningSettingsStore:
             checked[name] = value
         if section == "detector" and not 0 < checked["generation_min_raw_outline_contrast"] <= 255:
             raise ValueError("原图轮廓对比下限必须在 (0, 255] 内")
+        if section == "detector" and checked["generation_phase_polarity"] not in {"normal", "inverted"}:
+            raise ValueError("相区顺序必须是 normal 或 inverted")
         return checked

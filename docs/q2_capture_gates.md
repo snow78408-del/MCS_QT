@@ -1,5 +1,37 @@
 # Q2正式起点与切换前预测检查点
 
+Q1验证7/8轮使用`q1_validation_V_up_20261030`与`q1_validation_V_down_20261030`。
+固定65/22.5↔70/22.5，各300秒，固定30秒启动段，每轮重新补满1000μL、上限900μL。
+stage_gates.role=validation，prediction.required=true，protocol=q1_static；
+bundle_path和bundle_sha256绑定同一个`tools/q1_static_prediction.py`封存包。
+该包仅从前六组建立常数/线性/双线性候选，整轮留出中心MAE选主模型，预测不输入近期尺寸。
+分布为按轮/段/检出帧/候选平衡的经验加性残差迁移，假设与测量未验收状态明确保留。
+两点中心、目标带概率、经验90%区间在任一验证启泵前封存；第八轮仍使用同包。
+预检绑定源码、新芯片、相机、参考图和壁线，事务前再核验本地预测副本；不使用旧Q2动态基线工作进程。
+用户本日明确延期人工端点审核，验证因此为探索性、测量未独立验收，不自动授予闭环资格。
+
+原图写入和清单落盘后，`latest.png`只是可替换预览。Windows查看器占用它导致
+替换PermissionError时，采集继续保存原图，心跳与报告明确记录
+`preview_publish_errors`、`last_preview_error`和`latest_persisted_image`。
+预览可能滞后；复核应按清单读取不可变原图，几何保护继续使用实时guard_frame。
+原图、清单、预览复制或其他I/O错误仍触发原有停泵路径，不降低采集完整性要求。
+
+2026-10-30新增Q1设计前6轮采集支持：`q1_design_C0_20261030`、
+`q1_design_X20_up_20261030`、`q1_design_X25_down_20261030`、
+`q1_design_X25_up_20261030`、`q1_design_X20_down_20261030`、`q1_design_C1_20261030`。
+仍须完整计划通过离线预检和当前芯片几何登记，不允许raw-only正式采集。
+两针每轮确认1000μL，上限固定900μL；中心角色为sham，其他为training，prediction.required=false。
+这些计划要求readiness.mode=`fixed_startup_30s`、remind_after_s=30、maximum_wait_s=45：
+从核验启泵返回时刻计算固定30秒启动段，期间持续检查记录、停止、暂停及完整块余量；
+调度延误超过45秒结束。没有人工就绪代填，也不依赖检测结果决定起点。
+验证7/8轮尚未纳入采集白名单：必须先实现独立的静态分布预测冻结，不能借用旧Q2动态检查点。
+本支持不代表现场几何、端点精度、备液和存储试采已经通过。
+
+新芯片中心试采可用`tools/run_constant_observation.py`，固定profile为
+`center_trial_67p5_22p5_20261030`，67.5/22.5μL/min、最多120秒，
+两针确认1000μL；保留既有启动前10秒存储试采、30秒背景和最终核验停泵。
+该轮只保存原图和设备记录，不代替正式C0或几何/测量验收，结束后重新补满再运行正式轮次。
+
 新增检查点只用于带 `stage_gates` 的Q2固定两段计划。旧计划保留原计时行为；
 预检会输出 `stage_gates_enabled`、`readiness_mode` 和 `prediction_required`，不能把旧计划误当已启用。
 当天芯片、相机、补液、当前参考及设备生命周期条件仍须按原流程满足；默认不连接硬件。
@@ -51,6 +83,15 @@
 登记几何和原有静态参考保护仍启用；该检查点不授予物理测量或MPC控制资格。
 
 ## 配置与冻结文件
+
+显式记录用户即时计时要求时，`readiness.mode` 可为
+`automatic_after_verified_start`；同时必须提供 `protocol_amendment.source` 和
+`first_stage_start: immediately_after_verified_pump_start`。它只改变首次计时，
+不生成任何人工就绪确认，不绕过预算、位置保护或切换前预测保存。
+
+固定相位强度标定可通过 `measurement_profile: {phase_intensity_scale: 2.0}`
+同时登记到拟合候选、冻结包和验证计划。三者必须一致；冻结包额外绑定管线工厂源码。
+缺省仍为1倍。标定不能替代独立端点精度验收，未验收的采集须保留该状态。
 
 将下列对象放入完整采集计划；训练/对照的 role 改为 `training`/`sham` 并将 prediction.required 设为false。
 验证计划仍需顶层 `study_id`，以及原有 `session_id`、现场条件和设备配置。

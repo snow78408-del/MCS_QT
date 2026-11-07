@@ -260,6 +260,10 @@ class ControlSnapshot:
     mpc_prediction_um: tuple[float, ...] = ()
     mpc_horizon_s: float = 0.0
     mpc_offset_um: float = 0.0
+    mpc_observer_gain: float = 0.0
+    mpc_model_residual_um: float = 0.0
+    mpc_linearization_error_um: float = 0.0
+    mpc_solver_iterations: int = 0
     q1_output_gain: float = 1.0
     q2_output_gain: float = 1.0
     frame_id: int = 0

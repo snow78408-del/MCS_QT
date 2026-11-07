@@ -52,40 +52,15 @@ python run.py vision --camera 0
 
 ## 环境配置
 
-任选一种 Python 环境管理方式即可，项目不依赖固定目录中的虚拟环境。
+项目运行、测试和开发脚本统一使用项目 `.venv` 中的 Python。Windows：
 
-普通 Python / venv：
-
-```bash
-python -m venv .venv
-source .venv/bin/activate
-python -m pip install -r requirements.lock
-python run.py
-```
-
-Windows 中不激活环境也可以直接运行虚拟环境里的 Python：
-
-```bat
+```powershell
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.lock
 .\.venv\Scripts\python.exe run.py
 ```
 
-conda：
-
-```bash
-conda create -n microfluidic-control python=3.11
-conda activate microfluidic-control
-conda install -c conda-forge numpy opencv pyserial
-python run.py
-```
-
-uv：
-
-```bash
-uv sync
-uv run python run.py
-```
+Linux/macOS 创建环境后使用 `.venv/bin/python`；以下简写 `python` 的示例仅在已确认激活项目虚拟环境后使用。
 
 `requirements.lock` 用于可复现安装；`requirements.txt` 保留为宽松的直接依赖说明。工业相机厂商 SDK、GenTL Producer 和驱动属于可选的设备依赖，必须按对应厂商版本安装，纯文件视觉模式不要求安装它们。
 
@@ -112,8 +87,19 @@ microfluidic-control
 - `backend/pump_hardware/`：泵硬件连接、下发与停机控制。
 - `backend/orchestrator/`：后端主流程耦合与状态调度入口。
 
+## 软件版本与验收
+
+[软件基线与验收](docs/software_acceptance.md)提供未提交源码快照、完整性校验、离线回归及当前设备现场记录模板。软件测试通过不等同于硬件验收完成。
+
 ## 实验验证记录
 
+- [六组Q1设计的数据冻结与初评](docs/q1_design_initial_review.md)：核验六组流量与停泵身份、5Hz固定网格候选复算、末窗响应和预声明目标带；不代替测量验收或验证轮预测冻结。
+
+- [端点盲复核与实验信息量核查](docs/endpoint_experiment_audit.md)：固定原图匿名重复、传感器到条带轴向误差转换、补液轮次混淆与用液预算核对；人工精度验收待完成。
+
+- [物理结构响应与可辨识性优化](docs/physics_response_lab.md)：流量比/总流量、稳定一阶或两级惯性按日期隔离评估；修正静态流量支持的仿射判断。新候选未改善历史预测，保留原模型。
+
+- [跨领域模型离线验证](docs/foundation_research.md)：DINOv2难例与特征差异、ARX/NARX/Chronos预测对比、SAM 2提示标注与人工复核；不改变生产测量或控制授权。
 - [跨日期响应、停启对照与采样相位离线审计](docs/response_transfer_audit.md)：统一原图重测、整块预测隔离与事前基线比较，不连接硬件。
 - [2026-09-19 周期液滴离线复算与使用边界](docs/offline_flow_review_20260919.md)：修复相位平均越界，保留速度混叠候选与异常窗口，附旧结果审计。
 - [2026-09-07 泵机与相机实机读取验证](docs/live_hardware_validation_20260907.md)：偶校验通信、12 秒采集、帧号缺口及待验证事项。

@@ -76,6 +76,9 @@ class RawSurveyRecorder:
         self.hardware_gaps = 0
         self.saved_by_phase: dict[str, int] = {}
         self.saved_bytes = 0
+        self.preview_publish_errors = 0
+        self.last_preview_error: str | None = None
+        self.latest_persisted_image: str | None = None
 
     def set_phase(self, name: str, start: float) -> None:
         with self._lock:
@@ -167,10 +170,20 @@ class RawSurveyRecorder:
                 self.saved_bytes += row["bytes"]
                 name = row["phase"]
                 self.saved_by_phase[name] = self.saved_by_phase.get(name, 0) + 1
+                self.latest_persisted_image = row["image"]
                 if row["grid_slot"] is not None:
                     temporary = self.directory / "latest.tmp.png"
                     shutil.copyfile(path, temporary)
-                    os.replace(temporary, self.directory / "latest.png")
+                    try:
+                        os.replace(temporary, self.directory / "latest.png")
+                    except PermissionError as exc:
+                        # Windows viewers can deny replacement of the preview.
+                        # The immutable PNG and manifest are already committed;
+                        # geometry uses guard_frame(), never this preview file.
+                        # Surface the stale preview without interrupting archive
+                        # writes. All archive/copy/other I/O errors remain fatal.
+                        self.preview_publish_errors += 1
+                        self.last_preview_error = repr(exc)
         except BaseException as exc:
             self._error = exc
 
@@ -194,6 +207,9 @@ class RawSurveyRecorder:
         return {"received": self.received, "saved": self.saved,
                 "saved_by_phase": dict(self.saved_by_phase), "saved_bytes": self.saved_bytes,
                 "hardware_gaps": self.hardware_gaps, "raw_video_saved": False,
+                "preview_publish_errors": self.preview_publish_errors,
+                "last_preview_error": self.last_preview_error,
+                "latest_persisted_image": self.latest_persisted_image,
                 "sampling_premise_ok": self.saved > 0 and self._error is None,
                 "measurement_accepted": False,
                 "measurement_acceptance_reason": "exploration_raw_frames_measurement_review_pending"}

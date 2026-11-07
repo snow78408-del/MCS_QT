@@ -38,6 +38,8 @@ def _observation(candidate, diameter: float, **overrides) -> OptimizationObserva
         "frequency_hz": 10.0,
         "diameter_cv_percent": 2.0,
         "valid_droplets": 10,
+        "period_count": 3,
+        "diameter_standard_error_um": 0.0,
     }
     values.update(overrides)
     return OptimizationObservation(**values)
@@ -60,19 +62,19 @@ def test_confirmation_repeats_target_feasible_point_not_objective_best() -> None
             initial_sample_count=2,
             maximum_observations=5,
             confirmation_count=2,
-            cv_weight=0.02,
+            cv_weight=100.0,
         ),
         initial_point=(50.0, 20.0),
     )
     first = optimizer.ask()
     optimizer.tell(_observation(first, diameter=60.0, diameter_cv_percent=0.0))
     feasible = optimizer.ask()
-    optimizer.tell(_observation(feasible, diameter=50.0, diameter_cv_percent=1000.0))
+    optimizer.tell(_observation(feasible, diameter=50.0, diameter_cv_percent=4.0))
 
     confirmation = optimizer.ask()
 
     assert (confirmation.q1, confirmation.q2) == pytest.approx((feasible.q1, feasible.q2))
-    optimizer.tell(_observation(confirmation, diameter=50.0, diameter_cv_percent=1000.0))
+    optimizer.tell(_observation(confirmation, diameter=50.0, diameter_cv_percent=4.0))
     status = optimizer.status()
     assert status.completed
     assert status.confirmed_operating_point is not None
@@ -159,3 +161,86 @@ def test_frequency_target_is_optional_but_enforced_when_configured() -> None:
     candidate = optimizer.ask()
     optimizer.tell(_observation(candidate, diameter=50.0, frequency_hz=10.0))
     assert optimizer.status().confirmation_count == 0
+
+@pytest.mark.parametrize('diameter,accepted', [(74.0, True), (76.0, True), (71.93, False), (76.01, False)])
+def test_absolute_tolerance_overrides_legacy_five_percent(diameter, accepted) -> None:
+    optimizer = SafeBayesianOptimizer(_config(target_diameter_um=75., diameter_absolute_tolerance_um=1.))
+    candidate = optimizer.ask()
+    optimizer.tell(_observation(candidate, diameter))
+    assert bool(optimizer.status().confirmation_count) is accepted
+
+
+def test_explicit_relative_tolerance_fallback() -> None:
+    optimizer = SafeBayesianOptimizer(_config(target_diameter_um=75., diameter_absolute_tolerance_um=None))
+    candidate = optimizer.ask()
+    optimizer.tell(_observation(candidate, 71.93))
+    assert optimizer.status().confirmation_count == 1
+
+
+@pytest.mark.parametrize('overrides', [
+    {'diameter_cv_percent': 30.}, {'diameter_cv_percent': None},
+    {'invalid_fraction': .11}, {'period_count': 1},
+    {'maximum_period_cv_percent': 30.}, {'maximum_period_invalid_fraction': .5},
+    {'minimum_period_diameter_um': 40.}, {'maximum_period_diameter_um': 60.},
+])
+def test_mean_on_target_cannot_hide_unstable_or_incomplete_window(overrides) -> None:
+    optimizer = SafeBayesianOptimizer(_config())
+    candidate = optimizer.ask()
+    optimizer.tell(_observation(candidate, 50., **overrides))
+    assert optimizer.status().confirmation_count == 0
+    assert not optimizer.status().completed
+
+
+@pytest.mark.parametrize('overrides', [{'invalid_fraction': float('nan')}, {'diameter_cv_percent': float('inf')}])
+def test_nonfinite_quality_does_not_train_gp(overrides) -> None:
+    optimizer = SafeBayesianOptimizer(_config())
+    optimizer.tell(_observation(optimizer.ask(), 50., **overrides))
+    assert optimizer.status().observation_count == 0
+
+
+def test_bad_measurement_breaks_confirmation_streak() -> None:
+    optimizer = SafeBayesianOptimizer(_config())
+    optimizer.tell(_observation(optimizer.ask(), 50.))
+    candidate = optimizer.ask()
+    optimizer.tell(_observation(candidate, 50., measurement_valid=False))
+    assert optimizer.status().confirmation_count == 0
+    optimizer.tell(_observation(optimizer.ask(), 50.))
+    assert optimizer.status().confirmation_count == 1
+    assert not optimizer.status().completed
+
+
+@pytest.mark.parametrize('settings', [
+    {'diameter_absolute_tolerance_um': 0.}, {'diameter_absolute_tolerance_um': float('nan')},
+    {'maximum_diameter_cv_percent': 0.}, {'maximum_invalid_fraction': 1.},
+    {'maximum_invalid_fraction': -.1}, {'confirmation_count': 1},
+])
+def test_invalid_hard_gate_configuration_rejected(settings) -> None:
+    with pytest.raises(ValueError):
+        _config(**settings)
+
+@pytest.mark.parametrize('sem,systematic,accepted', [(.1,0.,True),(.4,0.,False),(.1,.8,False),(None,0.,False)])
+def test_uncertainty_must_fit_inside_target_band(sem,systematic,accepted):
+    opt=SafeBayesianOptimizer(_config(measurement_uncertainty_um=systematic))
+    opt.tell(_observation(opt.ask(),50.,diameter_standard_error_um=sem))
+    assert bool(opt.status().confirmation_count) is accepted
+    assert opt.status().confirmation_interval_um is None if sem is None else opt.status().confirmation_interval_um is not None
+
+
+def test_wrong_flow_observation_does_not_train_or_confirm():
+    optimizer=SafeBayesianOptimizer(_config(),initial_point=(50.,20.))
+    c=optimizer.ask()
+    optimizer.tell(_observation(c,50.,q1=60.))
+    assert optimizer.status().observation_count==0
+    assert optimizer.status().confirmation_count==0
+    assert 'flows do not match' in optimizer.status().reason
+
+
+def test_small_readback_jitter_repeats_commanded_point_and_preserves_readback():
+    optimizer=SafeBayesianOptimizer(_config(confirmation_count=3),initial_point=(50.,20.))
+    for actual_q1 in [50.1,49.9,50.05]:
+        c=optimizer.ask()
+        assert (c.q1,c.q2)==(50.,20.)
+        optimizer.tell(_observation(c,50.,q1=actual_q1))
+    point=optimizer.status().confirmed_operating_point
+    assert optimizer.status().completed and point.q1==50.
+    assert point.verified_q1==50.1
