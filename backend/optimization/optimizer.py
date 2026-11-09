@@ -77,6 +77,18 @@ class SafeBayesianOptimizer:
         self._invalid_for_current = 0
         return self._current
 
+    def defer_until_settled(self, reason: str) -> None:
+        """Keep the applied candidate; transient windows cannot confirm a target.
+
+        The orchestrator's existing candidate deadline bounds this wait. No
+        transient diameter is learned by the GP or treated as a failed point.
+        """
+        if self._current is None:
+            raise RuntimeError("no current candidate to settle")
+        self._confirmations = 0
+        self._confirmation_point = None
+        self._reason = str(reason)
+
     def reject_current(self, reason: str) -> None:
         if self._current is None:
             return

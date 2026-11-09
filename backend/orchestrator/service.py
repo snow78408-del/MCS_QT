@@ -41,6 +41,7 @@ from .config import OrchestratorConfig
 from .drift import DriftSupervisor
 from .feedback_hold import FeedbackHold
 from .response_guard import ResponseGuard
+from .steady_window import steady_window_metrics
 from .models import (
     ControlSnapshot,
     FrameSnapshot,
@@ -4067,6 +4068,19 @@ class OrchestratorService:
         if int(rec.control_period_id or 0) <= int(self._optimization_candidate_period_id or 0):
             return
 
+        eligible_after = (self._optimization_candidate_applied_monotonic
+                          +float(optimizer.config.settling_time_ms)/1000.)
+        timing = [getattr(rec,name,None) for name in (
+            "measurement_window_start","measurement_sample_start","measurement_sample_end","measurement_window_end")]
+        if (any(v is None or not math.isfinite(v) for v in timing)
+                or not eligible_after <= timing[0] <= timing[1] <= timing[2] < timing[3] <= monotonic_now):
+            self._optimization_candidate_period_id = int(rec.control_period_id or 0)
+            self._optimization_window_observations = []
+            reason = "BO waiting for a complete post-settling measurement window"
+            optimizer.defer_until_settled(reason)
+            self._update_control_snapshot(self._optimization_snapshot(now,candidate.q1,candidate.q2,reason))
+            return
+
         raw_count = len(list(rec.raw_frame_diameters or []))
         accepted_count = len(list(rec.frame_diameters or []))
         if accepted_count < int(optimizer.config.minimum_valid_droplets):
@@ -4130,6 +4144,21 @@ class OrchestratorService:
             candidate.candidate_id,
             self._optimization_window_observations,
         )
+        steady = steady_window_metrics(self._optimization_window_observations)
+        drift_limit = max(optimizer.config.maximum_settled_drift_um,2*steady.residual_noise_um)
+        drift_exceeded = steady.trend_excursion_um > drift_limit
+        fluctuation_exceeded = (steady.combined_cv_percent is not None
+            and steady.combined_cv_percent > optimizer.config.maximum_diameter_cv_percent)
+        if drift_exceeded or fluctuation_exceeded:
+            reason = (f"BO waiting for steady measurements: centre drift {steady.trend_excursion_um:.3f} um "
+                      f"(limit {drift_limit:.3f}); combined CV {steady.combined_cv_percent}")
+            optimizer.defer_until_settled(reason)
+            # Slide forward without changing flow or resetting the deadline.
+            self._optimization_window_observations = self._optimization_window_observations[1:]
+            self._update_control_snapshot(self._optimization_snapshot(now,candidate.q1,candidate.q2,reason))
+            return
+        if steady.combined_cv_percent is not None:
+            aggregated = replace(aggregated,diameter_cv_percent=steady.combined_cv_percent)
         optimizer.tell(aggregated)
         status = optimizer.status()
         self._log(
@@ -4246,7 +4275,7 @@ class OrchestratorService:
         self._require_valid_phase_flows(candidate.q1, candidate.q2)
         self._apply_optimizer_flow(candidate.q1, candidate.q2, generation, token)
         self._optimization_candidate = candidate
-        self._optimization_candidate_applied_monotonic = monotonic_now
+        self._optimization_candidate_applied_monotonic = time.monotonic()
         self._optimization_candidate_period_id = int(rec.control_period_id or 0)
         self._optimization_window_observations = []
         self._log(

@@ -379,54 +379,45 @@ def _full_frame_parallel_pair(
     slope_tolerance: float = 0.05,
     max_lines: int = 32,
 ) -> dict | None:
-    """在全幅上找一对间距与倾角匹配的长线对，作为无偏的当前画面参照。
+    """Recheck reviewed spacing using supported edges in the full raw frame.
 
-    为什么不用 ``estimate_channel_width_px`` 跑一遍复用 ROI：把画面裁到某个带里之后，
-    估计器会锁定**裁剪边界**本身（它偏好离 ROI 边界最近的长边），于是任何平移过的
-    复用几何都会“自证一致”。全幅搜索不受这个影响，因此只有它才配当参照。
+    Contrast normalization proposes faint walls; raw gradients, along-wall
+    support and parallelism still qualify each pair. The prior selects which
+    supported pair is being rechecked, rather than letting a longer liquid
+    edge replace a previously reviewed wall. This is not unseeded localization.
     """
-    from .channel_calibration import detect_wall_line_candidates
+    from .parallel_walls import prepare_frame, pair_candidates
 
     if frame is None or getattr(frame, "size", 0) == 0:
         return None
     height, width = frame.shape[:2]
-    candidates = detect_wall_line_candidates(frame, max_lines=max_lines)
-    if len(candidates) < 2:
+    prepared = prepare_frame(frame, contrast_enhance=True)
+    eligible = []
+    for pair in pair_candidates(prepared, (height, width)):
+        if pair.rejection or pair.slope_difference > slope_tolerance:
+            continue
+        relative_error = abs(pair.separation_px - target_separation_px) / max(target_separation_px, 1.0)
+        if relative_error > separation_tolerance_ratio:
+            continue
+        eligible.append((relative_error, -pair.score, pair))
+    if not eligible:
         return None
-    center_x = (width - 1) * 0.5
+    _, _, pair = min(eligible, key=lambda item: item[:2])
+    center_x = (width - 1) * .5
+    bag = sorted([pair.first.y_at(center_x), pair.second.y_at(center_x)])
+    return {
+        "span_ratio": float(min(pair.first.length_ratio, pair.second.length_ratio)),
+        "upper_y_px": float(bag[0]), "lower_y_px": float(bag[1]),
+        "mid_y_px": float(.5 * (bag[0] + bag[1])),
+        "separation_px": float(pair.separation_px),
+        "tilt_ratio": float(pair.tilt_ratio),
+        "wall_slope_delta": float(pair.slope_difference),
+        "line_ids": list(pair.ids),
+        "selection": "reviewed_normal_spacing_among_supported_full_frame_pairs",
+        "supported_segments": pair.supported_segments,
+        "separation_cv": float(pair.separation_cv),
+    }
 
-    def y_at_center(line: dict) -> float:
-        x1 = float(line["x1"]) * width
-        x2 = float(line["x2"]) * width
-        y1 = float(line["y1"]) * height
-        y2 = float(line["y2"]) * height
-        if abs(x2 - x1) < 1e-6:
-            return 0.5 * (y1 + y2)
-        return y1 + (y2 - y1) / (x2 - x1) * (center_x - x1)
-
-    best = None
-    for index, first in enumerate(candidates):
-        for second in candidates[index + 1:]:
-            separation = abs(y_at_center(first) - y_at_center(second))
-            if abs(separation - float(target_separation_px)) / max(float(target_separation_px), 1.0) \
-                    > separation_tolerance_ratio:
-                continue
-            if abs(float(first["slope"]) - float(second["slope"])) > slope_tolerance:
-                continue
-            span = min(float(first["length_ratio"]), float(second["length_ratio"]))
-            if best is None or span > best["span_ratio"]:
-                bag = sorted([y_at_center(first), y_at_center(second)])
-                best = {
-                    "span_ratio": float(span),
-                    "upper_y_px": float(bag[0]),
-                    "lower_y_px": float(bag[1]),
-                    "mid_y_px": float(0.5 * (bag[0] + bag[1])),
-                    "separation_px": float(separation),
-                    "tilt_ratio": float(0.5 * (float(first["slope"]) + float(second["slope"]))),
-                    "wall_slope_delta": float(abs(float(first["slope"]) - float(second["slope"]))),
-                    "line_ids": [int(first["id"]), int(second["id"])],
-                }
-    return best
 
 
 def _estimate_in_area(frame: np.ndarray, rows: tuple[int, int], columns: tuple[int, int],
@@ -518,7 +509,7 @@ def verify_reused_walls(
                    max(1, min(width, int(math.ceil(bbox["x_end_ratio"] * width)))))
         cross_check = _estimate_in_area(frame, bbox_rows, columns, min_confidence)
 
-    # 参照只取全幅无偏搜索；ROI 内估计会因为锁在裁剪边界上而“自证一致”，
+    # 参照只取全幅带先验搜索；ROI 内估计会因为锁在裁剪边界上而“自证一致”，
     # 只能当作交叉检查，不能当证据。
     reference = _full_frame_parallel_pair(frame, float(separation))
     if reference is None:
@@ -536,7 +527,8 @@ def verify_reused_walls(
     result["measured_via"] = "prior_seeded_full_frame_search"
     result["method_note"] = (
         "这是**带先验的核验**：候选线对按复用间距 ±40% 筛选，因此只能在“已知大致间距”的"
-        "前提下判断旧几何是否仍然成立，不能用来在没有旧坐标时定位管道。无先验定位见 "
+        "前提下按法向壁距选择有原图梯度和沿程支撑的线对；中线/倾角/覆盖仍另行检查。"
+        "不能用来在没有旧坐标时定位管道。无先验定位见 "
         "backend/vision/parallel_walls.py"
     )
     result["full_frame_estimate"] = reference

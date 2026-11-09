@@ -48,6 +48,7 @@ class BayesianOptimizationConfig:
     confirmation_confidence: float = 0.95
     measurement_uncertainty_um: float = 0.0
     handoff_to_identification: bool = False
+    maximum_settled_drift_um: float = 1.0
 
     @property
     def diameter_tolerance_um(self) -> float:
@@ -58,6 +59,9 @@ class BayesianOptimizationConfig:
     def __post_init__(self) -> None:
         if not isinstance(self.handoff_to_identification, bool):
             raise ValueError("handoff_to_identification must be boolean")
+        if (isinstance(self.maximum_settled_drift_um,bool)
+                or not math.isfinite(self.maximum_settled_drift_um) or self.maximum_settled_drift_um<=0):
+            raise ValueError("maximum_settled_drift_um must be finite and positive")
         numeric = {
             "target_diameter_um": self.target_diameter_um,
             "q1_min": self.q1_min,

@@ -2,6 +2,69 @@
 
 本目录用于 PID 反馈部分。
 
+## 预测加反馈实验
+
+`HistoricalPredictionFeedbackController` 使用历史模型的绝对目标工作点作为缓慢接近的
+预测建议，再根据当前在线尺寸误差作有界PI修正。绝对工作点按目标缓存，避免重复把
+前馈当累计增量；当前模型残差增大时预测权重单调降低。反馈方向仍来自历史局部梯度，
+不是新辨识的物理响应，错误方向和测量偏差仍需实机检验。
+
+`tools/run_live_historical_mpc_trial.py --controller prediction-feedback` 选择该实验模式，
+默认仍为原MPC。模型凸包、比例、单步、等待、新周期、用液和原停机事务继续生效，
+不绕开50/20处的历史支持域限制。分量、残差和预测权重写入提案证据；投影饱和时不
+累计积分。沿用`propose_input()`的副本计算，事务失败或停止时不提交控制状态。
+该模式不获得正式MPC资格，实机是否改善目标误差单独报告。
+
+2026-11-09实机调节审计后：目标反解残差超过控制死区时禁用该次预测前馈；
+前馈方向与反馈冲突时也禁用前馈。约束分配完成后再检查非线性模型输出方向，
+模型预计增大目标误差的动作保持，不靠扩大步长或越出支持域解决。
+运行器使用六周期综合中心与CV作输入，与前后对比口径一致，不取末尾单周期作中心。
+
+`observe_settled_response()`只接收已回读事务前后各六个连续完整周期；
+严格排除事务和重启等待期。用新工作点的实测长度更新绝对预测锚点，清除旧目标反解
+和积分，但不修改历史增益或tau/delay。一条两路混合输入只有秩一；变化小于工程
+分辨尺度时保留原始结果、标记响应未分辨，不据此改变增益符号。
+`settled_response.py`记录工程分辨尺度，不把100Hz重复帧数当独立液滴样本或置信区间。
+
+## 受限历史模型 MPC 实验
+
+### 按实测响应搜索
+
+`MeasuredResponseSearchController`（实验入口`--controller measured-search`）把历史模型
+仅用于输入凸包限制，不使用其梯度符号。未知方向时一次只改变一路，单次仍≤1μL/min；
+每次必须完成原事务和新的稳态观察。弱响应连续累积到更大的工作点间距，单路请求
+总辨识行程约4μL/min；到限后尝试另一路，无可行路径则停止。实际量化偏差另记录。
+
+累计只沿连续、同向、同一路的实际回读路径进行；反向、混合动作、输入重置或明显
+基线偏移断开累计。已分辨的响应形成局部割线。两段时间不重叠、符号一致且工程
+增益区间有交集时，才使用实测局部增益作半幅误差修正，仍限制于已观测的该路区间
+和另一相近流量上下文。工程区间不是统计置信区间，也不授予正式控制资格。
+
+探索、实测反馈和保持分别标为`MEASURED_EXPLORATION`、`MEASURED_FEEDBACK`和
+`MEASURED_SEARCH_HOLD`。`--max-search-moves 1..6`只限定事务次数，默认块期限仍420秒；
+实测搜索可显式设置`--max-block-seconds`到1200秒，基线仍300秒未合格即停，
+其他控制模式保持原420秒上限。延长请求必须通过原累计耗液及可用量预算；
+不足以观察下一次响应时不下发动作。默认仍为原历史MPC入口。
+原图、未分辨和反方向观测都保留，不按理论一致性筛除。
+
+`HistoricalCommissioningMPCController` 是明确授权的实验入口，和正式
+`DiameterMPCController` 分开。它接收真实 `HistoricalResponseAdapter`、
+本次在线稳态建立的 `MeasurementAnchor`，以及实验编号和模型来源；
+不得使用旧单帧锚点冒充本次基线。历史 tau/delay 只作为预测先验记录，
+不是实测响应时延。正式 MPC 的 schema-v3 资格检查保持原样。
+
+实验控制器的整条预测计划受历史输入凸包、`Q1>=2Q2`、`Q1<=100`、
+`Q2<=25`、总流量限制及各路单步不超过 `1μL/min` 约束；边界内无
+有益局部动作时允许保持，不能为演示控制而强迫调泵。
+
+调用 `candidate, command = controller.propose_input(pid_input)` 后，只有
+泵双通道事务成功回读且运行生命周期仍有效，调用方才以 candidate 替换
+controller。停止、暂停或失败应丢弃 candidate。该类不连接设备，也不安排
+控制时钟；新源样本、响应等待、测量质量、实验期限、用液及安全停机仍由
+在线运行器负责。`evidence` 始终标明 `formal_mpc_qualified=False` 和
+`delay_is_measured_device_response=False`；实验表现及晋升须另存真实证据，
+不能因调用此类而生成正式合格标志。
+
 2026-11-07：新增显式离线的提交输入历史核、分通道延迟响应和输出扰动移动窗估计；
 局部模型/估计器的历史比较未胜出，生产MPC不变。
 详见[离线工作总表](../../docs/offline_completion_20261107.md)。
@@ -159,3 +222,8 @@ the formal schema-v3 record with independent MPC qualification; a dataset alone
 does not authorize its use.
 Formal JSON is written last. Failures retain non-loadable diagnostic measurements;
 they do not automatically restart or become a deployable PID calibration.
+# 历史候选模型适配
+
+`historical_adapter.py`提供历史对数长度模型的条件尺寸预测、目标逆换算、
+局部直径灵敏度及只读工作点建议。按训练输入几何限制外推，保持域/单位声明；
+不创建正式控制资格。见[适配与已有记录验证](../../docs/historical_model_adapter_20261108.md)。

@@ -1,5 +1,19 @@
 # vision 模块
 
+2026-11-09：在线相机识别与正式/实验MPC入口见
+[在线实机验证](../../docs/live_mpc_validation.md)。当前视野识别配置和尺度证据在
+同一会话绑定；复用壁线核验保留原图梯度、沿程支持及位置/倾角检查。
+
+2026-11-07：新增`tools/full_vision_replay.py`全正式帧冻结识别与中断续算，
+区别于此前1Hz识别抽样及全帧光学代理频谱。并列五分支，按时间加权，
+保存单帧三主体重复边界、暗壁漂移及原作图工具挑战包。
+见[全帧识别复核](../../docs/full_vision_replay_20261107.md)。
+
+2026-11-07：新增`crossing_statistics.py`时间感知过线去重统计与
+`fluctuation_spectrum.py`分采样段Lomb–Scargle诊断。独立运动界缺失不确认身份，
+光学谱峰不作泵原因归因；七档全部92,436帧已离线分析。
+见[其余文献优化](../../docs/remaining_literature_20261107.md)。
+
 2026-11-07：`completeness.py`为离线完整性判别候选，区分完整候选、截断和未决状态，
 不将所有反例命名为液丝，也不直接授予物理断开或反馈资格。
 开发划分与新结果见[论文方案实现](../../docs/literature_implementation_20261107.md)。

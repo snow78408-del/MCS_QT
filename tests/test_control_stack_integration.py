@@ -198,7 +198,8 @@ def test_period_gap_restarts_window_and_confirmation_streak() -> None:
     service._update_control_snapshot = lambda snapshot: None
     rec = SimpleNamespace(control_period_id=6, raw_frame_diameters=[60.]*10,
         frame_diameters=[60.]*10, droplet_generation_rate_hz=10., frame_diameter_cv=2.,
-        valid_for_control=True, reason='', control_reason='')
+        valid_for_control=True, reason='', control_reason='',measurement_window_start=3.,
+        measurement_sample_start=3.,measurement_sample_end=9.,measurement_window_end=10.)
     service._run_optimization_step(rec=rec, current_diameter_um=60., generation=0,
         token=None, now=10., monotonic_now=10.)
     assert len(service._optimization_window_observations) == 1
