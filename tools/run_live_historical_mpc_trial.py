@@ -14,6 +14,13 @@ from backend.optimization.models import OptimizationObservation
 from backend.pid_control.commissioning_mpc import HistoricalCommissioningMPCController
 from backend.pid_control.prediction_feedback import HistoricalPredictionFeedbackController
 from backend.pid_control.measured_search import MeasuredResponseSearchController
+from backend.pid_control.wide_range import WideRangeController
+from backend.pid_control.predictive_feedback import PredictiveFeedbackController,ResidualFeedbackSettings
+from backend.pid_control.residual_learning import LearnedResidual
+from backend.pid_control.workpoint import assess_static_authority
+from backend.pid_control.settled_response import EXPERIMENTAL_STEADY_CV_MAX_PERCENT, _window
+from backend.pid_control.response_path import ObservedResponsePath
+from backend.optimization.wide_range import FlowDomain
 from backend.pid_control.config import PIDConfig
 from backend.pid_control.historical_adapter import HistoricalResponseAdapter,MeasurementAnchor
 from backend.pid_control.models import PIDInput
@@ -29,18 +36,28 @@ from tools.run_q1_response import ResponseSession,ResponseRecorder
 from tools.plant_flow_transient_capture import CaptureLifecycleError,validate_session_plan,live_effective_config,declared
 
 
-def qualify(periods,count=6):
+def qualify(periods,count=6,*,require_steady_cv=True):
     group=periods[-count:]
     if len(group)!=count or any(not p['complete'] or p['mean_um'] is None or p['invalid_fraction']>.1 for p in group):return None
     if any(b['index']!=a['index']+1 or b['epoch']!=a['epoch'] for a,b in zip(group,group[1:])):return None
     obs=[OptimizationObservation(0,p['q1'],p['q2'],p['mean_um'],None,p['cv_percent'],p['valid_frames']) for p in group]
     metrics=steady_window_metrics(obs)
-    if metrics.combined_cv_percent is None or metrics.combined_cv_percent>5 or metrics.trend_excursion_um>max(1.,2*metrics.residual_noise_um):return None
-    return dict(periods=group,metrics=asdict(metrics),mean_length_px=float(np.mean([p['mean_length_px'] for p in group])),independent_droplet_count=None,formal_mpc_qualified=False)
+    if metrics.combined_cv_percent is None or (require_steady_cv and metrics.combined_cv_percent>EXPERIMENTAL_STEADY_CV_MAX_PERCENT) or metrics.trend_excursion_um>max(1.,2*metrics.residual_noise_um):return None
+    return dict(periods=group,metrics=asdict(metrics),mean_length_px=float(np.mean([p['mean_length_px'] for p in group])),independent_droplet_count=None,formal_mpc_qualified=False,steady_cv_max_percent=EXPERIMENTAL_STEADY_CV_MAX_PERCENT)
+
+
+def feedback_baseline(periods):
+    result=qualify(periods,require_steady_cv=False)
+    if result is not None:
+        result.update(baseline_feedback_only=True,steady_cv_requirement_met=
+            result['metrics']['combined_cv_percent']<=EXPERIMENTAL_STEADY_CV_MAX_PERCENT)
+    return result
 
 
 def make_controller(mode, *args, **kwargs):
-    controller_type = (MeasuredResponseSearchController if mode == 'measured-search'
+    controller_type = (PredictiveFeedbackController if mode == 'predictive-feedback'
+                       else WideRangeController if mode in ('wide-range','workpoint-mpc')
+                       else MeasuredResponseSearchController if mode == 'measured-search'
                        else HistoricalPredictionFeedbackController if mode == 'prediction-feedback'
                        else HistoricalCommissioningMPCController if mode == 'mpc' else None)
     if controller_type is None:
@@ -92,11 +109,34 @@ def diagnostic_probe_on_hold(controller, item, command, *, enabled, transactions
         p_term=0.,i_term=0.,pid_output=0.,requested_output=0.,realized_output=0.)
 
 
-def trial_upper_rates(max_moves=2):
-    if type(max_moves) is not int or not 1<=max_moves<=6:
-        raise ValueError('one to six bounded transactions required')
+def trial_upper_rates(max_moves=2, domain=None):
+    if type(max_moves) is not int or not 1<=max_moves<=(127 if domain is not None else 6):
+        raise ValueError('valid bounded transaction count required')
     # Each readback may deviate by at most .5 from the requested step.
+    if domain is not None:
+        excursion=(domain.max_step+.5)*max_moves
+        return (min(domain.q1_max,50.+excursion)+.5,min(domain.q2_max,20.+excursion)+.5)
     return (50.+1.5*max_moves+.5,min(25.,20.+1.5*max_moves)+.5)
+
+
+def trial_delivery_reserve(seconds, max_moves=2, domain=None):
+    """Upper delivery including stop reserve; None removes an arbitrary count cap.
+
+    New modes can first act after the 60s startup exclusion and six10s baseline
+    periods. Each further action needs a new complete10s period, even assuming
+    zero transaction/exclusion duration. Integrating that fastest possible
+    rising-rate trajectory avoids charging the final maximum rate throughout.
+    """
+    if not math.isfinite(seconds) or seconds<=0:raise ValueError('positive duration required')
+    if max_moves is not None:
+        return tuple(rate*(seconds+30.)/60.+10. for rate in trial_upper_rates(max_moves,domain))
+    if domain is None:raise ValueError('uncapped experimental control requires a declared domain')
+    delivered=np.zeros(2);flow=np.array([50.,20.])+.5
+    times=[0.]+[float(t) for t in np.arange(120.,max(120.,seconds-60.)+1e-8,10.) if t<seconds]+[float(seconds)]
+    for i,(before,after) in enumerate(zip(times,times[1:])):
+        if i:flow=np.minimum(domain.upper+.5,flow+domain.max_step+.5)
+        delivered+=flow*(after-before)/60.
+    return tuple(delivered+flow*30./60.+10.)
 
 
 def valid_trial_duration(mode, seconds):
@@ -104,10 +144,10 @@ def valid_trial_duration(mode, seconds):
     # steps impossible in the old seven-minute block. This opt-in mode can
     # request more time, still subject to the unchanged five-minute baseline
     # timeout and the full cumulative fluid admission/runtime guards.
-    return math.isfinite(seconds) and 120.<=seconds<=(1200. if mode=='measured-search' else 420.)
+    return math.isfinite(seconds) and 120.<=seconds<=(1200. if mode in ('measured-search','wide-range','predictive-feedback','workpoint-mpc') else 420.)
 
 
-def usable_volume_limits(used, usable, max_block_seconds, max_moves=2):
+def usable_volume_limits(used, usable, max_block_seconds, max_moves=2, domain=None):
     """Keep the legacy syringe cap and an independent confirmed-remaining cap.
 
     The entire final observation is already inside the block deadline. Reserve
@@ -118,9 +158,29 @@ def usable_volume_limits(used, usable, max_block_seconds, max_moves=2):
         return [900.,900.]
     if any(v is None or not math.isfinite(v) or v <= 0 for v in usable):
         raise ValueError('both finite positive usable-volume bounds required')
-    if any(v < rate*(max_block_seconds+30.)/60.+10. for v,rate in zip(usable,trial_upper_rates(max_moves))):
+    if any(v < required for v,required in zip(usable,trial_delivery_reserve(max_block_seconds,max_moves,domain))):
         raise ValueError('confirmed remaining volume cannot cover bounded trial and stop reserve')
     return [min(900.,u+v-10.) for u,v in zip(used,usable)]
+
+
+def experimental_domain(args):
+    if args.controller not in ('wide-range','predictive-feedback','workpoint-mpc'):return None
+    domain=FlowDomain(args.q1_min,args.q1_max,args.q2_min,args.q2_max,args.total_flow_max,args.max_flow_step)
+    if not domain.contains((50.,20.)):
+        raise ValueError('declared domain must contain initial50/20 workpoint')
+    return domain
+
+
+def plan_experimental_domain(plan, mode):
+    if mode not in ('wide-range','predictive-feedback','workpoint-mpc'):return None
+    flow=plan['flow_plan'];domain=FlowDomain(**flow['experimental_domain'])
+    if (flow.get('historical_hull_limits_exploration') is not False
+            or flow['q1_allowed_range_ul_min']!=[domain.q1_min,domain.q1_max]
+            or flow['q2_allowed_range_ul_min']!=[domain.q2_min,domain.q2_max]
+            or flow['max_step_ul_min']!=domain.max_step
+            or flow['total_flow_max_ul_min']!=domain.total_max):
+        raise ValueError('experimental domain does not match archived execution plan')
+    return domain
 
 
 class LiveTrialRecorder(ResponseRecorder):
@@ -149,7 +209,7 @@ class HistoricalTrialSession(ResponseSession):
         self._delivery_ul=[args.used_oil,args.used_water];self._delivery_limit_ul=900.
         self._remaining_volume_caps=usable_volume_limits(self._delivery_ul,
             (getattr(args,'usable_oil',None),getattr(args,'usable_water',None)),args.max_block_seconds,
-            getattr(args,'max_search_moves',2))
+            getattr(args,'max_search_moves',2),experimental_domain(args))
         self.controller=None;self.transactions=0;self.online_started=None
 
     def _write_pump_parameters(self):
@@ -213,7 +273,7 @@ class HistoricalTrialSession(ResponseSession):
     def _assimilate_response(self, settled, evidence, not_before):
         if evidence.get('transaction_committed') is not True:
             raise ValueError('verified transaction required before response assimilation')
-        if (not isinstance(self.controller, HistoricalPredictionFeedbackController)
+        if (not callable(getattr(self.controller,'observe_settled_response',None))
                 or 'settled_response' in evidence):
             return
         before = evidence['source_window']
@@ -237,11 +297,14 @@ class HistoricalTrialSession(ResponseSession):
 
     def _apply_mpc_transaction(self,candidate,proposed,current,evidence):
         flow=self.plan['flow_plan']
+        domain=plan_experimental_domain(self.plan,getattr(getattr(self,'args',None),'controller','mpc'))
         def allowed(point):
+            if domain is not None:return domain.contains(point)
             return all(math.isfinite(q) and lo<=q<=hi for q,(lo,hi) in zip(point,
                 [flow['q1_allowed_range_ul_min'],flow['q2_allowed_range_ul_min']])) and point[0]>=2*point[1] and self.adapter.supports(point)
-        if (any(abs(a-b)>1.+1e-7 for a,b in zip(proposed,current)) or not allowed(proposed)
-                or proposed[0]>100 or proposed[1]>25):
+        step=domain.max_step if domain is not None else 1.
+        if (any(abs(a-b)>step+1e-7 for a,b in zip(proposed,current)) or not allowed(proposed)
+                or (domain is None and (proposed[0]>100 or proposed[1]>25))):
             raise CaptureLifecycleError('Experimental proposal outside restricted domain')
         if (self.output_dir/'STOP').exists():raise CaptureLifecycleError('STOP before transaction')
         self._update_delivery()
@@ -259,6 +322,8 @@ class HistoricalTrialSession(ResponseSession):
             raise CaptureLifecycleError('Verified flow missing or outside experimental domain')
         if (self.output_dir/'STOP').exists() or self._reader_stop.is_set():
             raise CaptureLifecycleError('MPC proposal superseded before state commit')
+        if callable(getattr(candidate,'commit_applied',None)):
+            candidate.commit_applied(f'transaction-{self.transactions+1}',completed,actual)
         self.controller=candidate;self.transactions+=1
         evidence.update(transaction_committed=True,transaction_started_monotonic=sent,
             transaction_completed_monotonic=completed,verified_flows_ul_min=actual)
@@ -273,7 +338,7 @@ class HistoricalTrialSession(ResponseSession):
         while self._clock()<min(start+300.,limit):
             self._wait_live(1.)
             if self._clock()-last_probe>=10.:self._verify_running();last_probe=self._clock()
-            baseline=qualify(self.sink.observer.periods())
+            baseline=(feedback_baseline if getattr(self.args,'mean_baseline',False) else qualify)(self.sink.observer.periods())
             if baseline:break
         self._end_segment(row);self.active_segment=None
         if baseline is None:
@@ -284,8 +349,41 @@ class HistoricalTrialSession(ResponseSession):
         anchor=MeasurementAnchor(50.,20.,baseline['mean_length_px'],scale,self.args.width_um,self.args.depth_um,self.adapter.domain,
             'same-session online six complete10s windows; candidate statistics, not independent droplets')
         cfg=PIDConfig(q1_max=100.,q2_min=19.,q2_max=25.,total_flow_max=125.,max_flow_change_per_cycle=1.)
+        domain=plan_experimental_domain(self.plan,self.args.controller)
+        if domain is not None:
+            cfg=PIDConfig(q1_min=domain.q1_min,q1_max=domain.q1_max,q2_min=domain.q2_min,q2_max=domain.q2_max,
+                total_flow_max=domain.total_max,max_flow_change_per_cycle=domain.max_step)
         self.controller=make_controller(self.args.controller,cfg,self.adapter,anchor,10.,experiment_id=self.output_dir.name,
-            model_source=self.source_model,experimental_authorized=self.args.experimental_authorized)
+            model_source=self.source_model,experimental_authorized=self.args.experimental_authorized,
+            **({'learned_residual':LearnedResidual.from_dict(json.loads(self.args.residual_model.read_text(encoding='utf-8')))}
+               if self.args.controller=='predictive-feedback' and getattr(self.args,'residual_model',None) else {}),
+            **({'tracking_settings':self.args.control_settings}
+               if self.args.controller=='predictive-feedback' and getattr(self.args,'control_settings',None) else {}),
+            **({'actuation_profiles':[self.pump.last_channel_params[i] for i in (1,2)]}
+               if self.args.controller=='predictive-feedback' and all(i in getattr(self.pump,'last_channel_params',{}) for i in (1,2)) else {}),
+            **({'global_workpoint_search':self.args.global_workpoint_search}
+               if self.args.controller=='predictive-feedback' and getattr(self.args,'global_workpoint_search',False) else {}),
+            **({'use_mean_baseline':True} if getattr(self.args,'mean_baseline',False) else {}),
+            **({'model_feedback':True} if self.args.controller=='predictive-feedback'
+               and getattr(self.args,'model_feedback',False) else {}),
+            **({'response_path':self.args.response_path_model}
+               if getattr(self.args,'response_path_model',None) is not None else {}))
+        if isinstance(self.controller,PredictiveFeedbackController):
+            self.controller.initialize_baseline(baseline,(50.,20.))
+            self._write_json('controller_evidence.json',self.controller.evidence)
+            self._run_predictive_tracking(limit)
+            return
+        if callable(getattr(self.controller,'observe_control_window',None)):
+            self.controller.observe_control_window(baseline,(50.,20.))
+        if self.args.controller=='workpoint-mpc':
+            audit=PredictiveFeedbackController(cfg,self.adapter,anchor,10.,experiment_id=self.output_dir.name,
+                model_source=self.source_model,experimental_authorized=self.args.experimental_authorized)
+            self._write_json('static_authority_audit.json',dict(
+                full_domain=assess_static_authority(audit,self.args.target_um,(50.,20.)),
+                transaction_budget=assess_static_authority(audit,self.args.target_um,(50.,20.),
+                    maximum_moves=self.args.max_search_moves),
+                action_policy='search_actual_settled_windows_not_historical_gradient'))
+            if self._handoff_workpoint(baseline,(50.,20.),limit,[]):return
         self._write_json('controller_evidence.json',self.controller.evidence)
         self._switch_phase('mpc_evaluate',50.,20.,max(0.,limit-self._clock()))
         current=(50.,20.);waiting_until=rows[0]['window_start'];evaluated=None;last_probe=self._clock();solves=[];hold_evaluations=0
@@ -310,6 +408,8 @@ class HistoricalTrialSession(ResponseSession):
                 self._assimilate_response(settled, pending_response, waiting_until)
                 pending_response=None
                 self._write_json('mpc_solves.json', {'solves':solves})
+            if self.args.controller=='workpoint-mpc' and self._handoff_workpoint(settled,current,limit,solves):
+                return
             if self.transactions and self.args.single_response:
                 # These are already six new, post-restart-wait windows; do not
                 # discard them and demand a duplicate minute for the endpoint.
@@ -317,6 +417,8 @@ class HistoricalTrialSession(ResponseSession):
                 self._record_final_observation(settled,current,settled['periods'][0]['window_start'])
                 break
             latest=self.sink.observer.snapshot()
+            if callable(getattr(self.controller,'observe_control_window',None)):
+                self.controller.observe_control_window(settled,current)
             item=settled_control_input(self.args.target_um,current,settled,latest['processed_frame_id'])
             candidate,command=self.controller.propose_input(item)
             controller_command=command
@@ -324,7 +426,7 @@ class HistoricalTrialSession(ResponseSession):
                 enabled=getattr(self.args,'probe_on_hold',False),transactions=self.transactions)
             evidence=dict(source_period=p,source_window=settled,command=asdict(command),
                 original_controller_command=asdict(controller_command),
-                action_kind=('diagnostic_excitation' if command.control_mode in ('DIAGNOSTIC_RESPONSE','MEASURED_EXPLORATION')
+                action_kind=('diagnostic_excitation' if command.control_mode in ('DIAGNOSTIC_RESPONSE','MEASURED_EXPLORATION','WIDE_EXPLORATION')
                              else 'hold' if max(abs(command.q1-current[0]),abs(command.q2-current[1]))<1e-6
                              else 'target_control'),
                 controller=self.controller.evidence,
@@ -347,7 +449,12 @@ class HistoricalTrialSession(ResponseSession):
                 self._switch_phase('mpc_hold_evaluation',*current,60.)
                 waiting_until=self._clock();self.sink.observer.set_workpoint(*current,waiting_until)
                 continue
-            if self.transactions>=getattr(self.args,'max_search_moves',2):break
+            maximum_search=getattr(self.args,'max_search_moves',2)
+            if self.args.controller=='workpoint-mpc' and maximum_search is not None:maximum_search-=1
+            if maximum_search is not None and self.transactions>=maximum_search:
+                evidence['result']='search_budget_exhausted_tracking_transaction_reserved'
+                self._write_json('mpc_solves.json', {'solves':solves})
+                break
             if not response_observation_fits(self._clock(), limit, wait, self.args.single_response):
                 evidence['result']='transaction_withheld_insufficient_post_restart_observation_time'
                 self._write_json('mpc_solves.json',{'solves':solves})
@@ -368,6 +475,117 @@ class HistoricalTrialSession(ResponseSession):
             diagnostic_transactions=sum(s.get('action_kind')=='diagnostic_excitation' and s['transaction_committed'] for s in solves),
             formal_mpc_qualified=False,physical_target_success=False,target_um=self.args.target_um,
             final_steady_qualified=final is not None, final_metrics=final['metrics'] if final else None))
+        if self.args.controller=='workpoint-mpc':
+            self._write_json('workpoint_handoff.json',dict(handoff_completed=False,
+                reason='no qualified target workpoint found within declared time and transaction budget',
+                transactions=self.transactions,tracking_transactions=0,physical_target_success=False))
+        self.run_finished=True
+
+    def _handoff_workpoint(self,settled,current,limit,search_solves):
+        """Transfer only a new measured target workpoint, without another write."""
+        if (self.output_dir/'STOP').exists() or self._reader_stop.is_set():
+            raise CaptureLifecycleError('workpoint handoff superseded before state commit')
+        values,_=_window(settled,current)
+        if (not math.isclose(float(values.mean()),settled['metrics']['mean_um'],abs_tol=1e-7)
+                or settled['periods'][-1]['source_end']>self._clock()
+                or not np.allclose(current,(self.controller.anchor.q1,self.controller.anchor.q2),rtol=0.,atol=1e-6)):
+            raise ValueError('handoff source or verified workpoint mismatch')
+        if abs(float(values.mean())-self.args.target_um)>self.controller.config.diameter_deadband:
+            return False
+        anchor=MeasurementAnchor(*current,settled['mean_length_px'],self.sink.observer.scale,
+            self.args.width_um,self.args.depth_um,self.adapter.domain,
+            'same-session measured target workpoint; six complete source periods')
+        learned=(LearnedResidual.from_dict(json.loads(self.args.residual_model.read_text(encoding='utf-8')))
+                 if getattr(self.args,'residual_model',None) else None)
+        tracking=PredictiveFeedbackController(self.controller.config,self.adapter,anchor,10.,
+            experiment_id=self.output_dir.name,model_source=self.source_model,
+            experimental_authorized=self.args.experimental_authorized,learned_residual=learned,
+            feedback_settings=getattr(self.args,'control_settings',None),
+            actuation_profiles=([self.pump.last_channel_params[i] for i in (1,2)]
+                if all(i in getattr(self.pump,'last_channel_params',{}) for i in (1,2)) else None),
+            global_workpoint_search=getattr(self.args,'global_workpoint_search',False),
+            model_feedback=getattr(self.args,'model_feedback',False))
+        tracking.initialize_baseline(settled,current)
+        self._write_json('workpoint_search_solves.json',{'solves':search_solves})
+        self._write_json('workpoint_handoff.json',dict(handoff_completed=True,
+            workpoint_flows_ul_min=current,source_window=settled,search_transactions=self.transactions,
+            maximum_total_transactions=self.args.max_search_moves,pump_write_during_handoff=False,
+            nominal_local_gains_identified=False,formal_mpc_qualified=False))
+        self.controller=tracking
+        self.sink.observer.set_workpoint(*current,self._clock())
+        self._run_predictive_tracking(limit,current)
+        return True
+
+    def _run_predictive_tracking(self,limit,current=(50.,20.)):
+        """Use complete online periods while the delayed plant is responding.
+
+        Baseline and final steady verification remain separate. During tracking
+        a wide diameter distribution does not disable valid mean feedback.
+        """
+        solves=[];evaluated=None;failures=0;last_probe=self._clock()
+        self._switch_phase('predictive_tracking',*current,max(0.,limit-self._clock()))
+        guard=self.controller.settings.restart_exclusion_s
+        self._write_json('response_wait_policy.json',dict(
+            seconds=guard,source='restart_sample_exclusion_policy_not_identified_delay',
+            measured_device_delay=False,tracking_period_s=10.,
+            response_model_tau_prior_s=self.adapter.tau,response_model_delay_prior_s=self.adapter.delay,
+            fixed_90_second_command_wait=False,final_steady_periods_required=6))
+        while self._clock()<limit-60.:
+            self._wait_live(1.)
+            if self._clock()-last_probe>=10.:self._verify_running();last_probe=self._clock()
+            periods=self.sink.observer.periods()
+            if not periods:continue
+            p=periods[-1];identity=(p['epoch'],p['index'])
+            if identity==evaluated:continue
+            evaluated=identity
+            if (not p['complete'] or p['mean_um'] is None or p['invalid_fraction']>.1
+                    or not np.allclose((p['q1'],p['q2']),current,rtol=0.,atol=1e-6)):
+                continue
+            latest=self.sink.observer.snapshot()
+            item=PIDInput(self.args.target_um,p['mean_um'],*current,10.,latest['processed_frame_id'],True,True,
+                droplet_count=p['valid_frames'],measurement_noise_est=p['cv_percent'])
+            candidate,command=self.controller.propose_at(item,window_start=p['window_start'],
+                window_end=p['window_end'],decision_at=self._clock())
+            row=dict(source_period=p,source_window=None,feedback_window=p,
+                measurement_scope='complete_online_period_not_steady_endpoint',
+                command=asdict(command),controller=self.controller.evidence,proposed_controller=candidate.evidence,
+                action_kind='predictive_control',transaction_committed=False,formal_mpc_qualified=False)
+            solves.append(row)
+            if command.freeze_feedback or command.suggested_stop:
+                row['result']='current_flow_held_feedback_unavailable';failures+=1
+                self._write_json('mpc_solves.json',{'solves':solves})
+                if failures>=3:break
+                continue
+            failures=0;proposed=(command.q1,command.q2)
+            guard=candidate.settings.restart_exclusion_s
+            if max(abs(a-b) for a,b in zip(current,proposed))<1e-6:
+                if (self.output_dir/'STOP').exists() or self._reader_stop.is_set():
+                    raise CaptureLifecycleError('predictive hold superseded before feedback state commit')
+                self.controller=candidate
+                row['result']='prediction_feedback_updated_without_flow_change'
+            elif ((self.args.max_search_moves is not None and self.transactions>=self.args.max_search_moves)
+                    or limit-self._clock()<30.+guard+10.+60.):
+                row['result']='transaction_withheld_for_final_observation_or_budget'
+                self._write_json('mpc_solves.json',{'solves':solves})
+                break
+            else:
+                current,completed=self._apply_mpc_transaction(candidate,proposed,current,row)
+                self._switch_phase('predictive_response_tracking',*current,max(0.,limit-completed))
+                self.sink.observer.set_workpoint(*current,completed+guard)
+            self._write_json('mpc_solves.json',{'solves':solves})
+            self._write_json('controller_evidence.json',self.controller.evidence)
+            if self.transactions and self.args.single_response:break
+        # Exclude only the labelled restart interval from final evidence, then
+        # independently test six fresh periods for endpoint stability.
+        until=self.controller.history.records[-1].committed_at_s+guard
+        if self._clock()<min(until,limit):self._wait_live(min(until,limit)-self._clock())
+        final=self._observe_final(current,limit)
+        if self.active_segment is not None:self._end_segment(self.active_segment);self.active_segment=None
+        self._write_json('trial_result.json',dict(status='experimental_predictive_feedback_finished',
+            controller_mode=self.args.controller,controller_solved=bool(solves),mpc_solved=bool(solves),
+            transactions=self.transactions,diagnostic_transactions=0,target_um=self.args.target_um,
+            formal_mpc_qualified=False,physical_target_success=False,
+            final_steady_qualified=final is not None,final_metrics=final['metrics'] if final else None))
         self.run_finished=True
 
 
@@ -382,22 +600,53 @@ def build_plan(args,settings,roi,factor,port):
     plan['flow_plan'].update(campaign_profile='historical_mpc_commissioning_20261109',baseline_q1_ul_min=50.,baseline_q2_ul_min=20.,
         q1_allowed_range_ul_min=[49.5,100.],q2_allowed_range_ul_min=[19.,25.],max_step_ul_min=1.,steps=[],max_cumulative_delivery_each_ul=900.,
         previous_delivery_upper_ul=[args.used_oil,args.used_water])
+    domain=experimental_domain(args)
+    if domain is not None:
+        plan['flow_plan'].update(q1_allowed_range_ul_min=[domain.q1_min,domain.q1_max],
+            q2_allowed_range_ul_min=[domain.q2_min,domain.q2_max],max_step_ul_min=domain.max_step,
+            total_flow_max_ul_min=domain.total_max,experimental_domain=asdict(domain),
+            historical_hull_limits_exploration=False)
     plan['capture_plan']['output_directory']=str(args.output)
     plan['termination']['max_session_s']=args.max_block_seconds
     plan['historical_model_sha256']=hashlib.sha256(args.historical_model.read_bytes()).hexdigest()
     plan['detector_profile_sha256']=hashlib.sha256(args.profile.read_bytes()).hexdigest()
     plan['experimental_controller_mode']=args.controller
+    plan['prediction_formula_component']='steady_model' if args.controller in ('predictive-feedback','workpoint-mpc') else 'model'
+    plan['response_time_prior_component']='model'
+    if getattr(args,'residual_model',None):
+        plan['learned_residual_sha256']=hashlib.sha256(args.residual_model.read_bytes()).hexdigest()
+    if getattr(args,'control_profile',None):
+        plan['control_profile_sha256']=args.control_profile_sha256
+        plan['control_profile_settings']=asdict(args.control_settings)
+        plan['control_global_workpoint_search']=args.global_workpoint_search
     plan['measurement_definition']={'width_um':args.width_um,'depth_um':args.depth_um,
         'scale_um_per_px':factor,'measurement_domain':'current50x50_live_conditional_transfer'}
     plan['single_response_test']=args.single_response
     plan['diagnostic_probe_on_hold']=getattr(args,'probe_on_hold',False)
     plan['maximum_flow_transactions']=getattr(args,'max_search_moves',2)
+    plan['stability_criteria'].update(steady_cv_max_percent=EXPERIMENTAL_STEADY_CV_MAX_PERCENT,
+        spread_limit_with_units=f'combinedCV<={EXPERIMENTAL_STEADY_CV_MAX_PERCENT:g}%; keep anomalous raw records')
     plan['flow_plan']['usable_confirmed_ul']={'oil':getattr(args,'usable_oil',None),'water':getattr(args,'usable_water',None)}
+    plan['feedback_baseline_policy']='valid_period_means' if getattr(args,'mean_baseline',False) else 'steady_cv'
+    plan['prediction_feedback_mode']='model_observer' if getattr(args,'model_feedback',False) else 'residual_pi'
+    if getattr(args,'response_path',None):
+        plan['response_path_sha256']=hashlib.sha256(args.response_path.read_bytes()).hexdigest()
+        plan['observed_response_path']=asdict(args.response_path_model)
     return plan
 
 
 def trial_exit_code(report):
     return 0 if (report.get('stop') or {}).get('verified') else 4
+
+
+def validate_model_feedback_options(args):
+    if getattr(args,'model_feedback',None) is None:
+        args.model_feedback=args.controller in ('predictive-feedback','workpoint-mpc')
+    if getattr(args,'model_feedback',False):
+        if args.controller not in ('predictive-feedback','workpoint-mpc'):
+            raise ValueError('model feedback requires predictive tracking')
+        if getattr(args,'residual_model',None):
+            raise ValueError('model observer cannot be combined with an independently trained residual model')
 
 
 def main():
@@ -407,32 +656,85 @@ def main():
     p.add_argument('--used-oil',type=float,required=True);p.add_argument('--used-water',type=float,required=True)
     p.add_argument('--usable-oil',type=float);p.add_argument('--usable-water',type=float)
     p.add_argument('--max-block-seconds',type=float,default=420.)
-    p.add_argument('--controller',choices=['mpc','prediction-feedback','measured-search'],default='mpc')
-    p.add_argument('--max-search-moves',type=int,choices=range(1,7),default=2)
+    p.add_argument('--controller',choices=['mpc','prediction-feedback','measured-search','wide-range','predictive-feedback','workpoint-mpc'],default='predictive-feedback')
+    p.add_argument('--q1-min',type=float,default=20.);p.add_argument('--q1-max',type=float,default=200.)
+    p.add_argument('--q2-min',type=float,default=5.);p.add_argument('--q2-max',type=float,default=25.)
+    p.add_argument('--total-flow-max',type=float,default=225.)
+    p.add_argument('--max-flow-step',type=float,default=1.)
+    p.add_argument('--residual-model',type=Path)
+    p.add_argument('--control-profile',type=Path,help='Numeric experimental tracking profile, loaded once before devices')
+    p.add_argument('--mean-baseline',action='store_true',help='Initialize experimental feedback on six stable valid period means; target qualification CV unchanged')
+    feedback=p.add_mutually_exclusive_group()
+    feedback.add_argument('--model-feedback',dest='model_feedback',action='store_true',help='Update augmented prediction-model states from feedback; default for predictive tracking')
+    feedback.add_argument('--residual-pi-feedback',dest='model_feedback',action='store_false',help='Explicit legacy residual-PI comparison mode')
+    p.set_defaults(model_feedback=None)
+    p.add_argument('--response-path',type=Path,help='Source-bound experimental scalar response path')
+    p.add_argument('--max-search-moves',type=int,default=None,
+        help='Optional transaction cap; new controller modes otherwise use time and fluid budgets')
     p.add_argument('--single-response',action='store_true',help='Stop after one verified change and six fresh settled response periods')
     p.add_argument('--probe-on-hold',action='store_true',help='Explicit diagnostic oil+1 step on first out-of-band HOLD; not target control')
     args=p.parse_args()
+    try:validate_model_feedback_options(args)
+    except ValueError as exc:p.error(str(exc))
+    if args.mean_baseline and args.controller!='predictive-feedback':p.error('mean baseline requires predictive feedback')
+    args.response_path_model=None
+    if args.response_path:
+        if args.controller!='predictive-feedback':p.error('response path requires predictive feedback')
+        args.response_path_record=json.loads(args.response_path.read_text(encoding='utf-8'))
+        args.response_path_model=ObservedResponsePath.from_record(args.response_path_record)
+    if args.max_search_moves is not None and not 1<=args.max_search_moves<=127:
+        p.error('transaction cap must be1..127 when explicitly supplied')
+    if args.controller in ('mpc','prediction-feedback','measured-search') and args.max_search_moves is None:
+        args.max_search_moves=2
+    if args.controller in ('mpc','prediction-feedback','measured-search') and args.max_search_moves>6:
+        p.error('legacy diagnostic modes retain their original six-transaction cap')
+    args.control_settings=None;args.global_workpoint_search=False
+    if args.control_profile:
+        if args.controller not in ('predictive-feedback','workpoint-mpc'):
+            p.error('control profile requires predictive tracking')
+        raw=args.control_profile.read_bytes()
+        args.control_settings=ResidualFeedbackSettings.from_profile(json.loads(raw.decode('utf-8')))
+        args.global_workpoint_search=json.loads(raw.decode('utf-8')).get('global_workpoint_search',False)
+        if type(args.global_workpoint_search) is not bool:p.error('global workpoint search must be boolean')
+        args.control_profile_sha256=hashlib.sha256(raw).hexdigest()
     if args.live and args.check:p.error('--live and --check are mutually exclusive')
     if args.camera_only:p.error('Use run_live_mpc_validation.py for camera-only checks')
-    if args.controller!='measured-search' and args.max_search_moves!=2:
+    if args.residual_model:
+        if args.controller not in ('predictive-feedback','workpoint-mpc'):p.error('learned residual belongs to predictive feedback tracking')
+        LearnedResidual.from_dict(json.loads(args.residual_model.read_text(encoding='utf-8')))
+    if args.controller not in ('measured-search','wide-range','predictive-feedback','workpoint-mpc') and args.max_search_moves!=2:
         p.error('custom transaction count requires measured-search')
-    if args.controller=='measured-search' and args.probe_on_hold:
+    if args.controller in ('measured-search','wide-range','predictive-feedback','workpoint-mpc') and args.probe_on_hold:
         p.error('measured-search already labels its own identification moves')
     if not args.experimental_authorized:p.error('explicit experimental authorization required')
     if (not all(math.isfinite(v) and 0<=v<900 for v in [args.used_oil,args.used_water])
             or not valid_trial_duration(args.controller,args.max_block_seconds)):
         p.error('Invalid bounded duration or carried-forward volume')
-    if any(used+rate*(args.max_block_seconds+90)/60+10>900 for used,rate in zip([args.used_oil,args.used_water],trial_upper_rates(args.max_search_moves))):
-        p.error('Carried-forward delivery leaves insufficient two-step trial reserve')
+    try:domain=experimental_domain(args)
+    except ValueError as exc:p.error(str(exc))
+    required=trial_delivery_reserve(args.max_block_seconds,args.max_search_moves,domain)
+    if any(used+reserve>900 for used,reserve in zip([args.used_oil,args.used_water],required)):
+        p.error('Carried-forward delivery leaves insufficient trial and stop reserve')
     try:
-        usable_volume_limits((args.used_oil,args.used_water),(args.usable_oil,args.usable_water),args.max_block_seconds,args.max_search_moves)
+        usable_volume_limits((args.used_oil,args.used_water),(args.usable_oil,args.usable_water),args.max_block_seconds,args.max_search_moves,domain)
     except ValueError as exc:
         p.error(str(exc))
     settings,roi,detector,channel,payload,factor=load_inputs(args)
+    if args.response_path:
+        geometry=args.response_path_record['measurement_definition']
+        if (geometry['width_um']!=args.width_um or geometry['depth_um']!=args.depth_um
+                or not math.isclose(geometry['scale_um_per_px'],factor,abs_tol=1e-9,rel_tol=0.)):
+            raise ValueError('response path measurement definition differs from current geometry')
     if not roi['scale_validated']:raise ValueError('Reviewed scale proof required before historical trial')
     model=json.loads(args.historical_model.read_text(encoding='utf-8'))
-    adapter=HistoricalResponseAdapter(model['model'],model['support_points'],'current50x50_live_conditional_transfer')
-    if not adapter.supports([50.,20.]):raise ValueError('Historical support does not cover50/20')
+    if args.controller in ('predictive-feedback','workpoint-mpc'):
+        # Static correlation coefficients and dynamic time constants are
+        # separate fits. The static tau=1 placeholder must not replace timing.
+        static=dict(model['steady_model'],tau_s=model['model']['tau_s'],delay_s=model['model']['delay_s'])
+        adapter=HistoricalResponseAdapter(static,model['steady_support_points'],'current50x50_live_conditional_transfer')
+    else:
+        adapter=HistoricalResponseAdapter(model['model'],model['support_points'],'current50x50_live_conditional_transfer')
+    if domain is None and not adapter.supports([50.,20.]):raise ValueError('Historical support does not cover50/20')
     plan=build_plan(args,settings,roi,factor,'AUTO_DISCOVERY')
     gaps=validate_session_plan(plan)
     print(json.dumps({'preflight_gaps':gaps,'hardware_requested':args.live,'formal_mpc_qualified':False,'historical_timing_prior_only':True}),flush=True)

@@ -78,6 +78,18 @@ def test_qualified_baseline_allows_small_bounded_fluctuations():
     assert result['formal_mpc_qualified'] is False
 
 
+@pytest.mark.parametrize('cv,accepted', [(9., True), (10., True), (10.01, False)])
+def test_experimental_baseline_uses_ten_percent_combined_cv_limit(cv, accepted):
+    values=periods()
+    for p in values:
+        p.update(mean_um=70.,cv_percent=cv)
+    result=qualify(values)
+    assert (result is not None) is accepted
+    if accepted:
+        assert result['steady_cv_max_percent']==10.
+        assert result['metrics']['combined_cv_percent']==pytest.approx(cv)
+
+
 def test_control_uses_full_qualified_centre_instead_of_last_period():
     from tools.run_live_historical_mpc_trial import settled_control_input
     values=periods()
@@ -115,7 +127,7 @@ def test_bad_online_periods_are_not_baseline(problem):
     values=periods()
     if problem=='gap':values[3]['complete']=False
     if problem=='invalid':values[3]['invalid_fraction']=.3
-    if problem=='cv':values[3]['cv_percent']=20.
+    if problem=='cv':values[3]['cv_percent']=30.
     if problem=='drift':
         for i,p in enumerate(values):p['mean_um']=60.+3*i
     if problem=='epoch':values[3]['epoch']=2
@@ -428,3 +440,98 @@ def test_live_search_route_learns_then_dispatches_measured_feedback_with_fresh_w
         'MEASURED_EXPLORATION','MEASURED_EXPLORATION','MEASURED_FEEDBACK']
     assert all('settled_response' in r for r in actions)
     assert clock[0]<=730.
+
+
+@pytest.mark.parametrize('transaction_limit',[2,None])
+def test_predictive_live_route_dispatches_during_lag_and_uses_noisy_mean_feedback(transaction_session,transaction_limit):
+    from test_commissioning_mpc import controller
+    from test_settled_response import window
+    from dataclasses import asdict
+    from backend.optimization.wide_range import FlowDomain
+    worker,clock=transaction_session
+    worker.args=SimpleNamespace(max_block_seconds=420.,width_um=50.,depth_um=50.,
+        controller='predictive-feedback',target_um=78. if transaction_limit else 70.,experimental_authorized=True,
+        single_response=False,max_search_moves=transaction_limit)
+    domain=FlowDomain(20.,200.,5.,25.,225.,1.)
+    worker.plan['flow_plan'].update(experimental_domain=asdict(domain),historical_hull_limits_exploration=False,
+        q1_allowed_range_ul_min=[20.,200.],q2_allowed_range_ul_min=[5.,25.],
+        max_step_ul_min=1.,total_flow_max_ul_min=225.)
+    worker.adapter=controller().adapter;worker.source_model='synthetic-only'
+    worker._wait_live=lambda duration:clock.__setitem__(0,clock[0]+duration)
+    worker._verify_running=lambda:None
+    origins=[];saved={}
+    worker._write_json=lambda name,value:saved.update({name:value})
+    def current_periods():
+        if not origins:return []
+        q1,q2,start=origins[-1];count=int((clock[0]-start)//10)
+        if count<=0:return []
+        result=[]
+        for i in range(max(0,count-12),count):
+            p=window((q1,q2),75.,start+10*i,len(origins))['periods'][0]
+            p['index']=i
+            # Baseline passes; feedback after a command has a broad distribution.
+            if len(origins)>1:p['cv_percent']=12.
+            result.append(p)
+        return result
+    worker.sink=SimpleNamespace(observer=SimpleNamespace(scale=1.5,
+        set_workpoint=lambda *args:origins.append(args),periods=current_periods,
+        snapshot=lambda:dict(processed_frame_id=int(clock[0]*100))))
+    worker._run_segments()
+    actions=[r for r in saved['mpc_solves.json']['solves'] if r['transaction_committed']]
+    assert len(actions)==2 if transaction_limit else len(actions)>6
+    assert actions[1]['transaction_completed_monotonic']-actions[0]['transaction_completed_monotonic']<40.
+    assert len(worker.controller.history.records)==1+len(actions)
+    assert actions[1]['feedback_window']['cv_percent']==12.
+    assert actions[1]['proposed_controller']['last_feedback']['feedback_eligible']
+    assert not saved['response_wait_policy.json']['fixed_90_second_command_wait']
+    assert saved['trial_result.json']['transactions']==len(actions)
+
+
+def test_new_domain_admits_40_20_and_commits_only_verified_readback(transaction_session):
+    from dataclasses import asdict
+    from backend.optimization.wide_range import FlowDomain
+    worker,_=transaction_session
+    worker.args=SimpleNamespace(controller='predictive-feedback')
+    domain=FlowDomain(20.,200.,5.,25.,225.,1.)
+    worker.plan['flow_plan'].update(experimental_domain=asdict(domain),historical_hull_limits_exploration=False,
+        q1_allowed_range_ul_min=[20.,200.],q2_allowed_range_ul_min=[5.,25.],
+        max_step_ul_min=1.,total_flow_max_ul_min=225.)
+    worker.adapter.supports=lambda q:False
+    committed=[]
+    candidate=SimpleNamespace(commit_applied=lambda *args:committed.append(args))
+    actual,completed=worker._apply_mpc_transaction(candidate,(40.,20.),(41.,20.),{})
+    assert actual==(40.,20.)
+    assert committed==[('transaction-1',completed,actual)]
+
+
+@pytest.mark.parametrize('field,value',[
+    ('max_step_ul_min',10.),('q1_allowed_range_ul_min',[1.,1000.]),
+    ('total_flow_max_ul_min',1000.),('historical_hull_limits_exploration',True)])
+def test_modified_execution_domain_is_rejected_before_any_pump_write(transaction_session,field,value):
+    from dataclasses import asdict
+    from backend.optimization.wide_range import FlowDomain
+    worker,_=transaction_session
+    worker.args=SimpleNamespace(controller='predictive-feedback')
+    domain=FlowDomain(20.,200.,5.,25.,225.,1.)
+    worker.plan['flow_plan'].update(experimental_domain=asdict(domain),historical_hull_limits_exploration=False,
+        q1_allowed_range_ul_min=[20.,200.],q2_allowed_range_ul_min=[5.,25.],
+        max_step_ul_min=1.,total_flow_max_ul_min=225.)
+    worker.plan['flow_plan'][field]=value
+    worker.pump.update_flow_while_running=lambda *q:pytest.fail('changed domain must not reach pump')
+    with pytest.raises(ValueError,match='archived execution plan'):
+        worker._apply_mpc_transaction(object(),(40.,20.),(41.,20.),{})
+
+
+def test_uncapped_control_reserves_fluid_from_time_and_reachable_flows():
+    from backend.optimization.wide_range import FlowDomain
+    from tools.run_live_historical_mpc_trial import trial_delivery_reserve,usable_volume_limits
+    domain=FlowDomain(20.,200.,5.,25.,225.,1.)
+    shorter=trial_delivery_reserve(300.,None,domain)
+    longer=trial_delivery_reserve(420.,None,domain)
+    assert all(b>a for a,b in zip(shorter,longer))
+    # This includes baseline, all physically possible10s command intervals,
+    # final observation, quantization and an independent stop reserve.
+    assert longer[0]>50.*420/60 and longer[1]>20.*420/60
+    assert usable_volume_limits((304.,122.),(700.,300.),420.,None,domain)==[900.,412.]
+    with pytest.raises(ValueError):usable_volume_limits((304.,122.),(10.,10.),420.,None,domain)
+    with pytest.raises(ValueError):trial_delivery_reserve(420.,None,None)

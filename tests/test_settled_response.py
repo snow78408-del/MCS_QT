@@ -48,6 +48,21 @@ def test_even_a_resolved_single_step_cannot_identify_two_gains(pair):
     assert result['response_resolved'] and not result['separate_channel_gains_identifiable']
 
 
+@pytest.mark.parametrize('cv,accepted', [(9., True), (10., True), (10.01, False)])
+def test_experimental_controller_window_shares_ten_percent_cv_limit(cv, accepted):
+    from backend.pid_control.settled_response import _window
+    evidence=window((60.,22.),75.,0.,1)
+    for p in evidence['periods']:
+        p.update(mean_um=75.,cv_percent=cv)
+    if accepted:
+        values,sd=_window(evidence,(60.,22.))
+        assert values.mean()==75.
+        assert sd/values.mean()*100==pytest.approx(cv)
+    else:
+        with pytest.raises(ValueError,match='has not settled'):
+            _window(evidence,(60.,22.))
+
+
 @pytest.mark.parametrize('problem', ['wait','preoverlap','flow','gaps','cv','drift','nan','incomplete','no_step','length'])
 def test_invalid_or_noncausal_windows_do_not_change_controller(pair,problem):
     c=hybrid()

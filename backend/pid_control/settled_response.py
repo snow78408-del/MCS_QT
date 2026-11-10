@@ -6,7 +6,11 @@ import math
 import numpy as np
 
 
-def _window(window: dict, flows) -> tuple[np.ndarray, float]:
+# User-approved experimental window limit, revised on 2026-11-10.
+EXPERIMENTAL_STEADY_CV_MAX_PERCENT = 10.0
+
+
+def _window(window: dict, flows, *, require_steady_cv: bool = True) -> tuple[np.ndarray, float]:
     periods = window['periods']
     if len(periods) != 6:
         raise ValueError('six complete settled periods required')
@@ -36,7 +40,8 @@ def _window(window: dict, flows) -> tuple[np.ndarray, float]:
     slope = float(center @ (values-values.mean()) / (center @ center))
     noise = float(np.linalg.norm(values-values.mean()-slope*center)/2.)
     combined_sd = float(np.sqrt(np.mean(variances+(values-values.mean())**2)))
-    if combined_sd/values.mean()*100 > 5. or abs(slope)*5 > max(1., 2*noise):
+    if ((require_steady_cv and combined_sd/values.mean()*100 > EXPERIMENTAL_STEADY_CV_MAX_PERCENT)
+            or abs(slope)*5 > max(1., 2*noise)):
         raise ValueError('response window has not settled')
     if (not math.isfinite(window['mean_length_px']) or
             not math.isclose(window['mean_length_px'],
