@@ -160,17 +160,17 @@ class HistoricalPredictionFeedbackController(HistoricalCommissioningMPCControlle
             desired = flow + predicted + feedback
             lower = np.maximum(lower, flow-cfg.max_flow_change_per_cycle)
             upper = np.minimum(upper, flow+cfg.max_flow_change_per_cycle)
-            matrix = np.vstack(([1., -2.], [1., -1.], [1., 1.], self._domain_a))
+            matrix = np.vstack(([1., -1.], [1., 1.], self._domain_a))
             constraint = LinearConstraint(matrix,
-                np.r_[0., cfg.min_q1_q2_gap, -np.inf, self._domain_low],
-                np.r_[np.inf, np.inf, cfg.total_flow_max, self._domain_high])
+                np.r_[cfg.min_q1_q2_gap, -np.inf, self._domain_low],
+                np.r_[np.inf, cfg.total_flow_max, self._domain_high])
             result = minimize(lambda q: float(np.sum((q-desired)**2)), flow,
                 jac=lambda q: 2*(q-desired), bounds=Bounds(lower, upper), constraints=[constraint],
                 method="SLSQP", options={"maxiter":100,"ftol":1e-10})
             q = np.asarray(result.x)
             if (not result.success or not np.isfinite(q).all() or not self.adapter.supports(q)
                     or np.any(q < lower-1e-8) or np.any(q > upper+1e-8)
-                    or q[0] < 2*q[1]-1e-8 or q.sum() > cfg.total_flow_max+1e-8):
+                    or q[0]-q[1] < cfg.min_q1_q2_gap-1e-8 or q.sum() > cfg.total_flow_max+1e-8):
                 return self._frozen(item, "prediction/feedback allocation failed")
             # Hull/box projection can reverse the intended output direction.
             # Check the exact nonlinear model after allocation, not just the PI

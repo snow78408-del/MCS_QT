@@ -24,7 +24,7 @@ class FakePipeline:
 def observer(tmp_path):
     image=np.random.default_rng(9).integers(30,100,(80,200),dtype=np.uint8)
     worker=OnlineDropletObserver(directory=tmp_path,detector_config=DetectorConfig(),walls=[{},{}],scale=1.,
-        reference=image,reference_patch=[120,40,40,30],pipeline_factory=FakePipeline)
+        reference=image,reference_patch=[120,40,40,30],pipeline_factory=FakePipeline,recognition_backend='legacy')
     return worker,image
 
 
@@ -143,11 +143,13 @@ def transaction_session(tmp_path):
     worker._clock=lambda:clock[0]
     worker.output_dir=tmp_path
     worker._reader_stop=threading.Event()
-    worker.plan={'flow_plan':{'q1_allowed_range_ul_min':[49.5,100.], 'q2_allowed_range_ul_min':[19.,25.]}}
+    worker.plan={'flow_plan':{'q1_allowed_range_ul_min':[49.5,100.], 'q2_allowed_range_ul_min':[19.,25.],
+                              'baseline_q1_ul_min':50., 'baseline_q2_ul_min':20.}}
     worker.adapter=SimpleNamespace(supports=lambda q:True)
     worker._delivery_last=10.;worker._delivery_ul=[218.,88.]
     worker._upper_rates=(51.5,20.5);worker.segment_records=[];worker.active_segment=None
     worker.controller=object();worker.transactions=0
+    worker.sink=SimpleNamespace(observer=SimpleNamespace(snapshot=lambda:dict(valid=True)))
     worker._record=lambda event:None
     worker._record_command=lambda *args,**kwargs:None
     worker._write_json=lambda *args:None
@@ -168,6 +170,19 @@ def test_success_commits_candidate_and_charges_decrease_transaction_at_old_upper
     assert evidence['transaction_committed'] is True
     assert worker.segment_records[-1]['label']=='mpc_transaction'
     assert worker.segment_records[-1]['rate_kind']=='transaction_budget_upper_not_physical_flow'
+
+
+@pytest.mark.parametrize('latest',[None,dict(valid=False,reason='continuous_candidates_require_review'),dict(valid=False,reason='reviewed_measurement_stale')])
+def test_unreviewed_or_stale_optics_prevents_pump_dispatch(transaction_session,latest):
+    from tools.plant_flow_transient_capture import CaptureLifecycleError
+    worker,clock=transaction_session
+    worker.sink.observer.snapshot=lambda:latest
+    worker.pump.update_flow_while_running=lambda *_:pytest.fail('Invalid feedback reached pump')
+    old=worker.controller
+    with pytest.raises(CaptureLifecycleError,match='Fresh reviewed optical feedback'):
+        worker._apply_mpc_transaction(object(),(50.,20.),(51.,20.),{})
+    assert worker.controller is old and worker.transactions==0 and clock[0]==10.
+    assert worker.segment_records==[]
 
 
 @pytest.mark.parametrize('outcome',['fail','stop','reader_stop','missing_readback'])
@@ -381,7 +396,7 @@ def test_single_hold_trial_finishes_with_new_endpoint_inside_short_budget(transa
         return window(origins[-1][:2],70.,origins[-1][2],len(origins))['periods']
     worker.sink=SimpleNamespace(observer=SimpleNamespace(scale=1.5,
         set_workpoint=lambda *args:origins.append(args),periods=current_periods,
-        snapshot=lambda:dict(processed_frame_id=int(clock[0]*100))))
+        snapshot=lambda:dict(valid=True,processed_frame_id=int(clock[0]*100))))
     class HoldingController:
         evidence={}
         def propose_input(self,item):
@@ -428,7 +443,7 @@ def test_live_search_route_learns_then_dispatches_measured_feedback_with_fresh_w
         return window((q1,q2),75.-3.*(q1-50.),start,len(origins))['periods']
     worker.sink=SimpleNamespace(observer=SimpleNamespace(scale=1.5,
         set_workpoint=lambda *args:origins.append(args),periods=current_periods,
-        snapshot=lambda:dict(processed_frame_id=int(clock[0]*100))))
+        snapshot=lambda:dict(valid=True,processed_frame_id=int(clock[0]*100))))
     worker._run_segments()
     result=saved['trial_result.json']
     assert result['transactions']==3 and result['diagnostic_transactions']==2
@@ -475,7 +490,7 @@ def test_predictive_live_route_dispatches_during_lag_and_uses_noisy_mean_feedbac
         return result
     worker.sink=SimpleNamespace(observer=SimpleNamespace(scale=1.5,
         set_workpoint=lambda *args:origins.append(args),periods=current_periods,
-        snapshot=lambda:dict(processed_frame_id=int(clock[0]*100))))
+        snapshot=lambda:dict(valid=True,processed_frame_id=int(clock[0]*100))))
     worker._run_segments()
     actions=[r for r in saved['mpc_solves.json']['solves'] if r['transaction_committed']]
     assert len(actions)==2 if transaction_limit else len(actions)>6

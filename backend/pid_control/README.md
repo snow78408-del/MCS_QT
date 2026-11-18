@@ -2,6 +2,77 @@
 
 本目录用于 PID 反馈部分。
 
+芯片专属 v3 动态模型新增本片校准来源内部的连续时间常数／延迟细化，仍需重新通过独立变化验证。
+完成动态复核的模型按“目标尺寸、名义动作数、Q1/Q2”顺序反解工作点，持续有效观测与额外纠偏分开计数。
+旧冻结模型保留原策略；启用依据、暂态误纠偏修复、双输入边界与离线复核见
+[私库MPC优先级](../../docs/private_mpc_priorities_20261116.md)。
+
+2026-11-16：`control_audit.py`只读区分观测、提案、确认调流、拟合尝试及实际采用的模型参数版本。
+实验入口保存实际控制器身份、私库来源、候选与提交状态；事务失败也保留未提交提案。
+`tools/audit_control_path.py`可核对已有日志，缺失证据保持未知。共同先验自适应与芯片专属控制分别评价，
+路径核对、失败原因和离线证据见[控制失败审计](../../docs/control_failure_audit_20261116.md)。
+在线基线的六个周期可采用完整周期内的独立采样窗口。`settled_response._window`分别核对
+完整10秒周期的连续性与实际采样起止，采样窗口要求覆盖两端、最大源间隔0.5秒及至少每秒一帧。
+短采样窗口至少2帧，维持六周期、同工况、有效比例、CV及漂移要求。
+MPC预测积分采用真实采样起止，泵命令的完成时间由实际回读确认记录。
+
+稳态离线`OfflineSteadyMPC.plan_for_flow/plan`可显式传入`measurement_std_log`（0.003–0.5）。
+自适应观察器以它作为当前光学测量噪声下限，影响状态更新、时序复核和稳态误差证据；
+连续读数安静时也不消除该下限。下一次省略该参数即恢复既有噪声估计。
+没有测量时继续调用`hold_for_flow`；该接口不把预测值当作图像测量，也不改变硬件执行资格。
+
+`target_scope.py`提供当前模型的条件目标范围查询，区分目标中心可覆盖、仅容差带重叠及超出当前模型。
+`tools/benchmark_arbitrary_targets.py`先做目标无关的私库前向拟合与独立节点验证，再比较不同直径尺度、
+不同起点和连续浮点目标；每个芯片模型复用于所有请求，目标不参与校准。名义范围不等于实机已验证范围。
+接口、范围含义与结果见[任意目标MPC验证](../../docs/arbitrary_target_mpc_20261111.md)。
+
+`offline_recovery.py`提供显式离线的持续失配诊断：角点稳态停滞后，在预算内选择单轴节点、
+冻结候选并以不同节点验证，随后将局部预测限制在测过的一维路径内，交回既有MPC求解。
+诊断动作与生产动作分别记录，未确认事务、弱响应、验证失败及超时不能授予新模型。
+入口为`tools/benchmark_production_band.py`的数值`recovery`配置，支持`--cases-file`登记压力场景。
+该路径尚未接入实机运行器，流程、预算和配对结果见
+[局部MPC恢复](../../docs/diagnostic_recovery_mpc_20261111.md)。
+
+`adaptive_predictive.py`提供离线自适应MPC，周期反馈可更新预测模型的增益倍率与时间常数，
+随后由现有SLSQP求解器重新规划。时序检查、参数更新记录和独立对象闭环对照见
+[反馈参数学习](../../docs/adaptive_predictive_mpc_20261111.md)。
+`tools/tune_adaptive_predictive.py`提供两轮开发场景参数搜索，冻结候选后使用独立种子与保留场景复核。
+本轮覆盖21组设置、147次闭环运行，结果包含保持失败、完整决策耗时及辨识内核配对计时。
+
+重启恢复模型新增双阶段残差与周期均值积分，可与有界参数学习共同使用。
+实验入口可加载审核的`--restart-model`，并显式设置`--transaction-penalty`。
+目标到达／保持核验、拟合输入、相同预测网格对照与失败记录见
+[重启预测与目标控制](../../docs/restart_predictive_control_20261111.md)。
+
+相对直径范围可通过实验入口`--target-relative-tolerance 0.05`启用，
+`--relative-zone-fraction 0.8`为预测保留边界余量。周期反馈更新模型，MPC统一求解流量，
+计划同时记录Q1/Q2、油水流量比与总流量。长期产出评价与本轮参数对照见
+[允许范围内的稳定产出](../../docs/production_band_mpc_20261111.md)。
+
+## 共库模型族与芯片私库（2026-11-10）
+
+`model_library/`保存来源明确的响应实验、模型族和芯片私库，支持整会话匹配、
+少量实验的整体增益校准、独立验证、节点建议及版本化回流。管理入口为
+`tools/manage_model_library.py`，默认数据库遵循`user_data_dir()`，不写源码目录。
+`model_library.bridge.create_private_controller()`连接现有实验MPC与在线模型观察器，
+优化计划及实际回读同时受共库/私库支持域和已激励输入方向约束。
+实验运行器可显式选择`--private-context`；正式前端资格保持。
+原始历史与失败记录保留，未知芯片身份不按日期补造，独立验证数据不参与候选选型。
+字段、命令和采用范围见[共库与私库说明](../../docs/model_library.md)。
+
+新增纯离线入口`tools/benchmark_library_architecture.py`，只读共库并冻结源码与数据，
+比较带先验系数学习、倍率／残差基线、CUSUM变化提示、主动节点以及单模型／少情景MPC。
+真实历史按日期训练、逐箱揭示；合成对象与控制器分离，不加载设备服务，不写模型资格。
+数值定义、完整反例和开销见[离线架构对照](../../docs/offline_library_architecture.md)。
+新增`tools/benchmark_private_reuse.py`比较学习权限、按需诊断与多任务私库复用，
+不读写真实模型数据库。BOCPD递推、身份匹配规则及各论文尚未实现的部分见
+[论文对应与私库复用](../../docs/private_reuse_offline.md)。
+六方向完整研究入口为`tools/benchmark_six_directions.py`：包含神经特征／先验元训练、
+实际do-mpc两层场景树、BOCPD标签对照、SI物理特征、贝叶斯主动实验和不可变私库快照。
+真实登记清单可经`tools/train_neural_library.py`训练独立研究先验；它拒绝未知身份、
+未登记换泵来源与训练／核对芯片交叉。可选依赖、输入结构和实现边界见
+[六方向离线实现](../../docs/six_research_directions.md)。
+
 ## 相关式预测与残差反馈（2026-11-09）
 
 `PredictiveFeedbackController` 把历史稳态Q1/Q2相关式和动态tau/delay先验分开加载，
@@ -168,7 +239,7 @@ P/I动作分量为零，不在MPC之外叠加流量。求解失败不提交观�
 不得使用旧单帧锚点冒充本次基线。历史 tau/delay 只作为预测先验记录，
 不是实测响应时延。正式 MPC 的 schema-v3 资格检查保持原样。
 
-实验控制器的整条预测计划受历史输入凸包、`Q1>=2Q2`、`Q1<=100`、
+实验控制器的整条预测计划受历史输入凸包、`Q1>Q2`、`Q1<=100`、
 `Q2<=25`、总流量限制及各路单步不超过 `1μL/min` 约束；边界内无
 有益局部动作时允许保持，不能为演示控制而强迫调泵。
 
@@ -193,6 +264,12 @@ controller。停止、暂停或失败应丢弃 candidate。该类不连接设备
 不覆盖正式标定、不将实验观测尺寸范围当作闭环控制资格。
 
 ## 当前控制链路
+
+2026-11-13离线研究将`PIDInput.measurement_mean_noise_um`与既有单滴CV百分比字段分开。
+新字段仅表示经过独立估计的源窗口均值噪声；缺省保持原估计方式。
+观察器噪声下限默认仍为0.25μm，可在显式研究配置中调整。
+固定Q2阶跃辨识、分离选参与验证、原容差保持检查见
+[条件数据优化](../../docs/survey_optimization_20261113.md)。离线拟合和仿真不授予实机控制资格。
 
 - 当前仅保留“液滴平均直径”这一条反馈链路。
 
@@ -353,3 +430,23 @@ they do not automatically restart or become a deployable PID calibration.
 `planned_restart_evaluation`记录档位、保持原因、可执行幅度及最终完整计划。
 这段规则替代前文“无最小实际步幅”对该实验模型反馈入口的描述；旧残差PI对照保留。
 详见[分档规则和离线验证](../../docs/geared_mpc_20261110.md)。
+
+## 真实记录的共库／私库离线训练
+
+`model_library`增加来源审核、固定图像复核、实际输入历史的核／神经先验训练和整片芯片留出评测。
+后续专家选择只读取新芯片已完成的观测，归属不明或输入无支持时保留拒绝结果，不平均相反响应。
+研究数据与候选模型进入不可变归档，不改变实时控制器、正式模型或原采集验收。
+入口、数量及结果见[真实记录整理与训练](../../docs/recorded_corpus_training_20261111.md)。
+
+离线受控块模型与独立私库校准入口为`tools/benchmark_controlled_private.py`，
+只使用登记后的孤立阶跃，区分参数适配与查询观测平滑，不授予MPC部署资格。
+数据、覆盖和失败见[本轮独立动作评测](../../docs/controlled_private_action_20261111.md)。
+## 恒定扫点的离线分化
+
+恒定流量私库可通过 `model_library/steady_specialization.py` 建立本片稳态模型，再做目标求解和反馈 MPC 仿真。模型支持固定油相、固定水相以及已测两路流量共同变化的路径。共库提供响应族与正则化，私库提供本片尺度和曲线。接口、数据包与复测命令见 [稳态私库控制说明](../../docs/steady_private_control_20261114.md)。
+
+离线构造器可显式设置 `allow_target_exploration=True`，对初始尺寸预测范围外的正目标，在已有私库流量边界和单步幅度内寻找响应。返回记录区分初始估计与更新估计的可达性。`hold_for_flow` 用于一个识别缺失周期，保持回读流量并推进延迟预测，清除连续稳态窗口，参数更新次数保持原值。恢复测量后按真实新样本更新。这两个入口的命令保持离线资格标记。
+
+## Current-chip steady private pilot
+
+The experimental trial CLI accepts --experimental-steady-prior TAU_S DELAY_S with an explicitly authorized private context. It verifies frozen model and original-image hashes, restricts prediction and commands to the observed fixed-Q2 support, anchors the frozen shape-preserving curve to a fresh live baseline, and preserves transaction, STOP and liquid checks. Timing and optical precision remain unvalidated trial assumptions. The formal MPC and dynamic preparation paths retain their qualification checks. --site-plan supplies current apparatus and geometry-guard metadata.

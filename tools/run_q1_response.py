@@ -8,6 +8,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import threading
 
 import cv2
 import numpy as np
@@ -116,6 +117,70 @@ class ResponseRecorder(ConstantRecorder):
         if name=='P1_baseline':return elapsed<30 or elapsed>=120
         if name=='transition':return True
         return super().full_rate(name,elapsed)
+
+
+class OnlineResponseRecorder(ResponseRecorder):
+    """Keep original capture and asynchronous recognition in one lifecycle."""
+
+    def __init__(self, *, recognition_fps: float | None = None, **kwargs) -> None:
+        super().__init__(**kwargs)
+        if recognition_fps is not None and (isinstance(recognition_fps, bool)
+                or not math.isfinite(recognition_fps) or not 0 < recognition_fps <= 1000):
+            raise ValueError('Finite positive online sampling rate required')
+        self.observer = None
+        self._observer_lock = threading.RLock()
+        self._last_packet = None
+        self._recognition_fps = recognition_fps
+        self._recognition_slot = None
+
+    def prepare(self, frame) -> None:
+        super().prepare(frame)
+        self._last_packet = frame
+
+    def start_observer(self, observer) -> None:
+        with self._observer_lock:
+            if self.observer is not None:
+                raise RuntimeError('An online observer is already attached to this capture')
+            self.observer = observer
+            observer.start()
+            if self._last_packet is not None:
+                observer.submit(self._last_packet)
+
+    def submit(self, frame) -> None:
+        with self._observer_lock:
+            super().submit(frame)
+            self._last_packet = frame
+            if self.observer is not None:
+                if self._recognition_fps is not None:
+                    with self._lock:
+                        phase = self._phase
+                    if phase is None:
+                        return
+                    name, origin = phase
+                    elapsed = float(frame.host_monotonic_timestamp) - origin
+                    slot = (name, origin, int(math.floor(elapsed * self._recognition_fps + 1e-7)))
+                    if elapsed < 0 or slot == self._recognition_slot:
+                        return
+                    self._recognition_slot = slot
+                self.observer.submit(frame)
+
+    def check(self) -> None:
+        super().check()
+        if self.observer is not None:
+            self.observer.check()
+
+    def summary(self) -> dict:
+        result = super().summary()
+        if self.observer is not None:
+            result['online'] = self.observer.summary()
+        return result
+
+    def close(self) -> None:
+        try:
+            if self.observer is not None:
+                self.observer.close()
+        finally:
+            super().close()
 
 
 class ResponseSession(AFirstThreeSession):

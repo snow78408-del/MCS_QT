@@ -13,6 +13,8 @@ from typing import Any
 import numpy as np
 from numpy.typing import ArrayLike
 
+from ..pump_hardware.invariants import q1_is_strictly_above_q2
+
 
 GOALS = (-0.10, -0.05, 0.0, 0.05, 0.10)
 
@@ -134,7 +136,7 @@ class ConservativeSteadyPolicy:
         for r in supported:
             action = np.log(np.asarray(r["q1"]) / r["q0"])
             after = q * np.exp(action)
-            if 20 <= after[0] <= 200 and 5 <= after[1] <= 25 and after[0] >= 2 * after[1] and after.sum() <= 225:
+            if 20 <= after[0] <= 200 and 5 <= after[1] <= 25 and q1_is_strictly_above_q2(after[0], after[1]) and after.sum() <= 225:
                 candidates.append((action, after))
         if not candidates:
             return dict(

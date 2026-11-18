@@ -29,6 +29,19 @@ from backend.orchestrator.offline_campaign import (
 )
 from backend.orchestrator.vision_adapter import PipelineVisionService
 
+
+def test_recorded_size_inclusion_flags_preserve_raw_values_and_older_rows():
+    from backend.orchestrator.offline_campaign import row_from_payload, _accepted_size_values
+    packet = FramePacket(np.zeros((30, 100), np.uint8), 1, 2, 100.)
+    payload = dict(valid=True, has_complete_plug=True, equivalent_diameters_um=[80., 82., 160.],
+                   complete_plug_flags=[True, True, False], complete_plug_count=2)
+    row = row_from_payload(packet, PhaseSpec('test', 50., 20., 1), payload, elapsed_s=0., time_is_proxy=True)
+    assert row['equivalent_diameters_um'] == '80.000|82.000|160.000'
+    assert _accepted_size_values(row) == [80., 82.]
+    assert _accepted_size_values(dict(equivalent_diameters_um='80|82|160')) == [80., 82., 160.]
+    with pytest.raises(ValueError, match='match the raw'):
+        _accepted_size_values(dict(equivalent_diameters_um='80|82|160', complete_plug_flags='True|False'))
+
 WIDTH = 720
 HEIGHT = 540
 CHANNEL_UM = 50.0
@@ -114,7 +127,9 @@ def _apply_roi(instance, **overrides) -> None:
 
 def _service(monkeypatch, **overrides) -> PipelineVisionService:
     monkeypatch.setattr(vision_service_module, "VisionCameraService", _StubCameraService)
-    instance = PipelineVisionService()
+    # Synthetic transverse profiles exercise the traditional measurement
+    # contract. Reviewed default inference has independent entry tests.
+    instance = PipelineVisionService(recognition_backend='legacy')
     instance._log = lambda _message: None
     instance._video_source_type = "industrial_camera"
     instance._video_source = "synthetic"

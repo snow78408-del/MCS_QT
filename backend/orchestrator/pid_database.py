@@ -8,10 +8,13 @@ import time
 import uuid
 from collections import deque
 from contextlib import closing
-from dataclasses import asdict, dataclass
+from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+
+from .pid_recovery import PIDRecoveryJournal, read_recovery_journal
+from .pid_session_models import PIDFlowSample, PIDReplayData, PIDReplaySample
 
 
 def _iso_time(timestamp: float | None) -> str | None:
@@ -20,63 +23,10 @@ def _iso_time(timestamp: float | None) -> str | None:
     return datetime.fromtimestamp(float(timestamp)).astimezone().isoformat(timespec="milliseconds")
 
 
-@dataclass(slots=True)
-class PIDFlowSample:
-    sequence_no: int
-    timestamp: float
-    frame_id: int
-    control_period_id: int
-    q1_command_ul_min: float
-    q2_command_ul_min: float
-    q1_actual_ul_min: float | None
-    q2_actual_ul_min: float | None
-    target_diameter_um: float | None
-    measured_diameter_um: float | None
-    diameter_error_um: float
-    droplet_speed_um_s: float | None
-    adjustment: float
-    pid_output: float
-    kp: float
-    ki: float
-    kd: float
-    adaptive_enabled: bool
-    adaptive_active: bool
-    feedback_frozen: bool
-    reason: str
-
-
-@dataclass(frozen=True, slots=True)
-class PIDReplaySample:
-    sequence_no: int
-    timestamp: float
-    elapsed_s: float
-    q1_flow_ul_min: float | None
-    q2_flow_ul_min: float | None
-    target_diameter_um: float | None
-    measured_diameter_um: float | None
-    droplet_speed_um_s: float | None
-
-
-@dataclass(frozen=True, slots=True)
-class PIDReplayData:
-    database_path: str
-    session_id: str
-    started_at_iso: str
-    stopped_at_iso: str
-    metadata: dict[str, Any]
-    q1_flow_source: str
-    q2_flow_source: str
-    samples: tuple[PIDReplaySample, ...]
-
-    @property
-    def duration_s(self) -> float:
-        return float(self.samples[-1].elapsed_s) if self.samples else 0.0
-
-
 class PIDSessionRecorder:
-    """Collect one PID run in memory and persist it only when requested."""
+    """Collect PID runs for SQLite export, with optional asynchronous recovery."""
 
-    def __init__(self, max_samples: int = 100_000) -> None:
+    def __init__(self, max_samples: int = 100_000, *, recovery_directory: Path | None = None) -> None:
         self._lock = threading.RLock()
         self._session_id: str | None = None
         self._started_at: float | None = None
@@ -88,6 +38,9 @@ class PIDSessionRecorder:
         self._dropped_sample_count = 0
         self._active = False
         self._saved = False
+        self._recovery_directory = recovery_directory
+        self._recovery: PIDRecoveryJournal | None = None
+        self._recovery_writers: list[PIDRecoveryJournal] = []
 
     def begin_session(self, metadata: dict[str, Any] | None = None) -> str:
         with self._lock:
@@ -102,6 +55,13 @@ class PIDSessionRecorder:
             self._dropped_sample_count = 0
             self._active = True
             self._saved = False
+            if self._recovery_directory is not None:
+                self._recovery_writers = [writer for writer in self._recovery_writers if writer.status()["pending"]]
+                self._recovery = PIDRecoveryJournal(
+                    self._recovery_directory, self._session_id, self._started_at,
+                    json.loads(json.dumps(self._metadata, default=str)),
+                )
+                self._recovery_writers.append(self._recovery)
             return self._session_id
 
     def record_sample(self, **values: Any) -> None:
@@ -114,11 +74,15 @@ class PIDSessionRecorder:
                 PIDFlowSample(sequence_no=self._next_sequence_no, **values)
             )
             self._next_sequence_no += 1
+            if self._recovery is not None:
+                self._recovery.append(asdict(self._samples[-1]))
 
     def finish_session(self) -> None:
         with self._lock:
             if self._active:
                 self._stopped_at = time.time()
+                if self._recovery is not None:
+                    self._recovery.finish(self._stopped_at)
             self._active = False
 
     def has_unsaved_data(self) -> bool:
@@ -137,10 +101,24 @@ class PIDSessionRecorder:
                 "stopped_at": self._stopped_at,
                 "max_samples": self._max_samples,
                 "dropped_sample_count": self._dropped_sample_count,
+                "recovery": self._recovery.status() if self._recovery is not None else None,
             }
+
+    def close_recovery(self, timeout: float = 5.0) -> None:
+        with self._lock:
+            if self._active and self._recovery_writers:
+                raise RuntimeError("请先停止PID会话，再关闭恢复日志")
+            writers = list(self._recovery_writers)
+        deadline = time.monotonic() + timeout
+        for writer in writers:
+            writer.wait(max(0., deadline - time.monotonic()))
+            if writer.status()["error"]:
+                raise OSError(writer.status()["error"])
 
     def discard(self) -> None:
         with self._lock:
+            if self._recovery is not None:
+                self._recovery.finish(self._stopped_at)
             self._session_id = None
             self._started_at = None
             self._stopped_at = None
@@ -282,6 +260,41 @@ class PIDSessionRecorder:
                 self._saved = True
 
         return {"path": str(path.resolve()), "session_id": session_id, "record_count": len(samples)}
+
+
+def recover_pid_journal(journal_path: str | Path, database_path: str | Path) -> dict[str, Any]:
+    """Export complete journal records through the existing SQLite schema."""
+    source = Path(journal_path).expanduser().resolve()
+    journal = read_recovery_journal(source)
+    header, rows, footer = journal["header"], journal["samples"], journal["footer"]
+    samples = [PIDFlowSample(**row) for row in rows]
+    started_at = _finite_float(header["started_at"], "started_at")
+    metadata = dict(header["metadata"])
+    contiguous = [sample.sequence_no for sample in samples] == list(range(1, len(samples) + 1))
+    complete = (
+        footer is not None and footer["stopped_at"] is not None and footer["dropped_samples"] == 0
+        and contiguous and not journal["incomplete_tail"]
+    )
+    metadata.update(recovery_source=str(source), recovery_complete=complete,
+                    recovery_incomplete_tail=journal["incomplete_tail"],
+                    recovery_dropped_samples=footer["dropped_samples"] if footer else None)
+    recorder = PIDSessionRecorder(max_samples=len(samples))
+    recorder._session_id = str(header["session_id"])
+    recorder._started_at = started_at
+    recorder._stopped_at = (
+        _finite_float(footer["stopped_at"], "stopped_at")
+        if footer and footer["stopped_at"] is not None else samples[-1].timestamp
+    )
+    recorder._metadata = metadata
+    recorder._samples.extend(samples)
+    target = Path(database_path).expanduser().resolve()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.touch(exist_ok=False)
+    try:
+        return recorder.save_to_sqlite(target)
+    except Exception:
+        target.unlink()
+        raise
 
 
 def load_pid_replay(database_path: str | Path) -> PIDReplayData:

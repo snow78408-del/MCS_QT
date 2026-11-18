@@ -6,7 +6,6 @@ import numpy as np
 
 from .config import BayesianOptimizationConfig
 from .optimizer import SafeBayesianOptimizer
-from ..pump_hardware.invariants import q1_is_at_least_twice_q2
 
 
 def rank_interior_workpoints(
@@ -42,7 +41,6 @@ def rank_interior_workpoints(
         raise ValueError("Workpoint diagnostic grid exceeds bounded capacity")
     gate = SafeBayesianOptimizer(config)
     supported = {tuple(index): str(label) == "model_supported" and gate.is_feasible(*point)
-                 and q1_is_at_least_twice_q2(*point)
                  and abs(value - config.target_diameter_um) <= config.diameter_tolerance_um
                  for point, index, label, value in zip(q, indices, labels, diameter)}
     # Build the explicitly missing sites as unknown, never interpolate through them.
@@ -58,7 +56,6 @@ def rank_interior_workpoints(
             continue
         hard_margin = min(*(point - lower) / perturbation, *(upper - point) / perturbation,
                           (point[0] - point[1] - config.min_q1_q2_gap) / perturbation.sum(),
-                          (point[0] - 2 * point[1]) / (perturbation[0] + 2 * perturbation[1]),
                           (config.total_flow_max - point.sum()) / perturbation.sum())
         cell_margin = float(np.min(np.max(np.maximum(abs(bad - point) - step / 2, 0)
                                         / perturbation, axis=1))) if len(bad) else math.inf

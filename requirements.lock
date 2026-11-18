@@ -1,9 +1,18 @@
 # Reproducible reference environment tested on Python 3.13 / Windows.
 numpy==2.5.2
+scipy==1.18.1
 opencv-python==5.0.0.93
 pyserial==3.5
 harvesters==1.4.3
 PySide6==6.11.2
+ultralytics==8.4.213
+torch==2.14.1
+torchvision==0.29.1
+transformers==5.20.2
+pillow==12.3.0
+safetensors==0.8.0
+nvidia-ml-py==13.615.71
+ultralytics-platform==0.1.111
 pytest==9.1.1
 ruff==0.12.12
 mypy==1.17.1

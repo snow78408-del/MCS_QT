@@ -14,12 +14,13 @@ class ModelObserverSettings:
     transient_stationary_std_um: float = .35
     correction_limit_um: float = 20.
     innovation_limit_um: float = 3.
+    mean_noise_floor_um: float = .25
 
     def __post_init__(self) -> None:
         if (not all(math.isfinite(v) and v>0 for v in asdict(self).values())
                 or not 2<=self.transient_tau_s<=300 or self.correction_limit_um>20
                 or self.innovation_limit_um>10 or self.bias_walk_std_um_per_10s>2
-                or self.transient_stationary_std_um>5):
+                or self.transient_stationary_std_um>5 or not .001<=self.mean_noise_floor_um<=5):
             raise ValueError('finite bounded model-observer priors required')
 
 
@@ -59,7 +60,7 @@ class OutputModelObserver:
         # window mean is larger than its value at that last instant.
         observation=np.array([1.,settings.transient_tau_s/duration*math.expm1(duration/settings.transient_tau_s)])
         predicted=float(observation@state);innovation=residual_um-predicted
-        variance=max(.25,mean_noise_um)**2
+        variance=max(settings.mean_noise_floor_um,mean_noise_um)**2
         spread=float(observation@prior@observation+variance)
         robust_scale=max(1.,abs(innovation)/(3*math.sqrt(spread)))
         variance*=robust_scale**2

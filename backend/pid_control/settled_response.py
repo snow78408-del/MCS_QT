@@ -22,16 +22,26 @@ def _window(window: dict, flows, *, require_steady_cv: bool = True) -> tuple[np.
                    'invalid_fraction', 'mean_length_px', 'max_source_gap_s')]
         if not all(math.isfinite(x) for x in numbers):
             raise ValueError('finite source-period evidence required')
+        sampled = 'control_cycle_deadline' in p
+        cycle_start = p.get('control_cycle_start', p['window_start'])
+        cycle_end = p.get('control_cycle_deadline', p['window_end'])
+        if (any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v)
+                for v in (cycle_start, cycle_end))
+                or not cycle_start <= p['window_start'] < p['window_end'] <= cycle_end):
+            raise ValueError('finite ordered source and control-cycle bounds required')
+        duration = p['window_end'] - p['window_start']
+        edge = min(1., duration / 5) if sampled else 1.
         if (p['complete'] is not True or p['invalid_fraction'] < 0 or p['invalid_fraction'] > .1
                 or p['mean_um'] <= 0 or p['mean_length_px'] <= 0 or p['cv_percent'] < 0
-                or p['valid_frames'] < 10 or not 0 <= p['max_source_gap_s'] <= .5
+                or p['valid_frames'] < (max(2, math.ceil(duration)) if sampled else 10)
+                or not 0 <= p['max_source_gap_s'] <= .5
                 or not np.allclose([p['q1'], p['q2']], flows, rtol=0., atol=1e-7)
-                or abs(p['window_end']-p['window_start']-10.) > 1e-6
-                or not p['window_start'] <= p['source_start'] <= p['window_start']+1.
-                or not p['window_end']-1. <= p['source_end'] <= p['window_end']):
+                or abs(cycle_end-cycle_start-10.) > 1e-6
+                or not p['window_start'] <= p['source_start'] <= p['window_start']+edge
+                or not p['window_end']-edge <= p['source_end'] <= p['window_end']):
             raise ValueError('incomplete, invalid or mixed-workpoint source periods')
         if i and (p['epoch'] != periods[i-1]['epoch'] or p['index'] != periods[i-1]['index']+1
-                  or abs(p['window_start']-periods[i-1]['window_end']) > 1e-6):
+                  or abs(cycle_start-periods[i-1].get('control_cycle_deadline', periods[i-1]['window_end'])) > 1e-6):
             raise ValueError('consecutive same-epoch source periods required')
         means.append(p['mean_um'])
         variances.append((p['mean_um']*p['cv_percent']/100.)**2)

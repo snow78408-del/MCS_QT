@@ -160,6 +160,12 @@ def test_monitor_page_keeps_pid_start_disabled_before_initialization() -> None:
     assert page.action_buttons["初始化"].isEnabled()
     assert not page.action_buttons["开始"].isEnabled()
     assert not page.pause_button.isEnabled()
+    assert not page.stop_button.isEnabled()
+
+    snapshot.pump_state = SimpleNamespace(running=True)
+    page._update_operation_matrix(snapshot)
+    assert page.stop_button.isEnabled()
+    assert not page.action_buttons["开始"].isEnabled()
     page.close()
 
 

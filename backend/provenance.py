@@ -31,7 +31,7 @@ import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
-SOURCE_MANIFEST_VERSION = 2
+SOURCE_MANIFEST_VERSION = 3
 FRAME_REFERENCE_VERSION = 2
 PROVENANCE_VERSION = 2
 
@@ -39,6 +39,11 @@ SOURCE_MANIFEST: tuple[str, ...] = (
     # 入口
     "tools/plant_flow_transient_capture.py",
     "tools/run_r1_front4_live.py",
+    "tools/run_fixed_q2_survey.py",
+    "tools/plan_random_chip_survey.py",
+    "tools/run_q1_response.py",
+    "tools/run_constant_observation.py",
+    "tools/run_a_first_three.py",
     "tools/run_channel_validation_live.py",
     "tools/replay_wall_localization.py",
     "tools/verify_provenance.py",
@@ -51,6 +56,24 @@ SOURCE_MANIFEST: tuple[str, ...] = (
     # 检测
     "backend/vision/detector.py",
     "backend/vision/capsule_profile.py",
+    "backend/vision/default_recognition.py",
+    "backend/vision/yolo_recognition.py",
+    "backend/vision/model_review.py",
+    "backend/vision/model_bundle.py",
+    "backend/vision/learned_phase.py",
+    "backend/vision/reference_endpoints.py",
+    "backend/vision/recognition_preprocess.py",
+    "backend/vision/endpoint_shadow.py",
+    "backend/vision/endpoint_review_policy.py",
+    "backend/vision/unclosed_structure.py",
+    "backend/vision/frame_consensus.py",
+    "backend/vision/online_observer.py",
+    "backend/vision/cycle_monitor.py",
+    "backend/vision/measurement_uncertainty.py",
+    "backend/vision/endpoint_calibration.py",
+    "backend/vision/calibrated_recognition.py",
+    "backend/vision/measurement_readiness.py",
+    "backend/vision/review_coordinates.py",
     # 测量与几何
     "backend/vision/rectified_measurement.py",
     "backend/vision/plug_geometry.py",
@@ -62,6 +85,8 @@ SOURCE_MANIFEST: tuple[str, ...] = (
     "backend/orchestrator/service.py",
     "backend/orchestrator/state.py",
     "backend/orchestrator/models.py",
+    "backend/orchestrator/random_survey.py",
+    "backend/orchestrator/cycle_timing.py",
     # 记录与时钟
     "backend/vision/cameras/models.py",
     # 设备互斥

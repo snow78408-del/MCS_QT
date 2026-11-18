@@ -88,7 +88,7 @@ def test_frame_window_includes_last_frame_and_ignores_seconds():
 
 @pytest.mark.parametrize("cancel_at", [None, 2])
 def test_analysis_publishes_once_after_all_frames_and_discards_cancelled_batch(cancel_at):
-    service = PipelineVisionService()
+    service = PipelineVisionService(recognition_backend='legacy')
     request = service.request_control_batch(8, 5)
     submit(service, 1, 8)
     # Metadata can age out of the camera ring while the analysis is pending.

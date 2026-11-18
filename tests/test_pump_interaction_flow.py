@@ -182,10 +182,9 @@ class PumpInteractionFlowTests(unittest.TestCase):
 
     def test_interaction_start_verification_failure_still_protectively_stops(self) -> None:
         pump = _PumpStub(start_ok=False)
-        service = OrchestratorService.__new__(OrchestratorService)
-        service.pump_service = pump
-        service._state = SystemState.IDLE
-        service._log = lambda _message: None
+        service = OrchestratorService(vision_service=SimpleNamespace(), pump_service=pump)
+        self.addCleanup(service._safety.shutdown)
+        self.addCleanup(service.close_background_services)
         service._apply_init_flow_rates = lambda _q1, _q2: PumpOperationResult(ok=True, verified=True)
 
         result = service.run_pump_interaction_test(
@@ -650,10 +649,9 @@ class PumpInteractionFlowTests(unittest.TestCase):
         self.assertFalse(service._pid_data_recorder.has_unsaved_data())
 
     def test_complete_test_writes_starts_and_stops_in_order(self) -> None:
-        service = OrchestratorService.__new__(OrchestratorService)
-        service.pump_service = _PumpStub()
-        service._state = SystemState.IDLE
-        service._log = lambda _message: None
+        service = OrchestratorService(vision_service=SimpleNamespace(), pump_service=_PumpStub())
+        self.addCleanup(service._safety.shutdown)
+        self.addCleanup(service.close_background_services)
 
         def apply_params(q1: float, q2: float) -> PumpOperationResult:
             service.pump_service.calls.append(f"write:{q1}:{q2}")

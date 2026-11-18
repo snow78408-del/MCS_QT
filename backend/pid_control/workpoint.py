@@ -38,14 +38,14 @@ def assess_static_authority(predictor: SteadyPredictor, target_um: float,
             if domain.contains((q1, q2)):
                 points.append(np.array([q1, q2]))
     for q2 in np.linspace(lower[1], upper[1], 33):
-        q = np.array([2*q2, q2])
+        q = np.array([q2+domain.minimum_gap, q2])
         if domain.contains(q) and np.all(q >= lower) and np.all(q <= upper):
             points.append(q)
     values = np.array([predictor.static_diameter(q) for q in points])
     if not np.isfinite(values).all():
         raise ValueError('nonfinite static predictions in declared domain')
-    constraint = LinearConstraint([[1., -2.], [1., -1.], [1., 1.]],
-        [0., domain.minimum_gap, -np.inf], [np.inf, np.inf, domain.total_max])
+    constraint = LinearConstraint([[1., -1.], [1., 1.]],
+        [domain.minimum_gap, -np.inf], [np.inf, domain.total_max])
     candidates = list(zip(points, values))
     for sign in (1., -1.):
         seeds = np.argsort(sign*values)[:4]

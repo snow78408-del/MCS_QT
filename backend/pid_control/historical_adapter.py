@@ -9,7 +9,7 @@ import numpy as np
 from scipy.optimize import minimize
 from scipy.spatial import Delaunay
 
-from ..pump_hardware.invariants import q1_is_at_least_twice_q2
+from ..pump_hardware.invariants import STRICT_Q1_Q2_GAP_UL_MIN, q1_is_strictly_above_q2
 from ..vision.plug_geometry import equivalent_sphere_diameter_px, plug_length_px_from_equivalent_diameter
 
 
@@ -83,7 +83,7 @@ class HistoricalResponseAdapter:
 
     def supports(self, q) -> bool:
         q=np.asarray(q,float)
-        if q.shape!=(2,) or not np.isfinite(q).all() or not q1_is_at_least_twice_q2(*q):return False
+        if q.shape!=(2,) or not np.isfinite(q).all() or not q1_is_strictly_above_q2(*q):return False
         z=(q-self.center)/self.scale;u=z@self.axes
         if np.linalg.norm(z-u@self.axes.T)>1e-8:return False
         if self.rank==1:return bool(self.projected.min()-1e-8<=u[0]<=self.projected.max()+1e-8)
@@ -138,7 +138,7 @@ class HistoricalResponseAdapter:
                 min(vertices,key=objective)]
         trials=[minimize(objective,start,method='SLSQP',bounds=[(0.,1.)]*len(self.points),
             constraints=[dict(type='eq',fun=lambda w:w.sum()-1),
-            dict(type='ineq',fun=lambda w:float((w@self.points)[0]-2*(w@self.points)[1]))],
+            dict(type='ineq',fun=lambda w:float((w@self.points)[0]-(w@self.points)[1]-STRICT_Q1_Q2_GAP_UL_MIN))],
             options=dict(maxiter=300,ftol=1e-12)) for start in starts]
         successful=[r for r in trials if r.success and self.supports(r.x@self.points)]
         if not successful:raise ValueError("Workpoint hint optimisation failed")

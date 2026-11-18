@@ -37,7 +37,7 @@ def q1_is_strictly_above_q2(
 
 
 def q1_is_at_least_twice_q2(q1: float, q2: float) -> bool:
-    """Apply the user-confirmed 2026-11-02 bound Q1 >= 2 * Q2."""
+    """Historical 2026-11-02 predicate. Current operation uses the strict flow gap."""
     q1_value = float(q1)
     q2_value = float(q2)
     return bool(

@@ -30,14 +30,24 @@ def test_experiment_domain_is_independent_of_historical_support_and_includes40_2
     assert not c.adapter.supports((40.,20.))
     assert c.domain.contains((40.,20.))
     assert c.domain.contains((200.,25.)) and c.domain.contains((20.,5.))
-    assert not c.domain.contains((39.,20.)) and not c.domain.contains((201.,25.))
+    assert c.domain.contains((30.,20.)) and not c.domain.contains((201.,25.))
     pool=c.planner.candidate_pool()
-    assert any(np.array_equal(q,[40.,20.]) for q in pool)
+    assert any(np.allclose(q,[20.2,20.]) for q in pool)
     assert all(c.domain.contains(q) for q in pool)
 
 
+def test_fixed_q2_is_a_finite_scalar_domain_without_manufactured_excitation():
+    d = FlowDomain(90., 110., 20., 20., 130., 2.)
+    assert d.contains((100., 20.)) and not d.contains((100., 20.01))
+    assert np.allclose(d.normalize([[90., 20.], [110., 20.]]), [[0., 0.], [1., 0.]])
+    pool = WideRangeTargetPlanner(d).candidate_pool()
+    assert np.isfinite(pool).all() and np.all(pool[:, 1] == 20.)
+    assert np.array_equal(d.next_step((100., 20.), (110., 20.)), [102., 20.])
+    with pytest.raises(ValueError): FlowDomain(100., 100., 20., 20., 130.)
+
+
 @pytest.mark.parametrize('values',[(20.,19.,5.,25.,225.),(20.,200.,25.,5.,225.),
-    (20.,30.,20.,25.,225.),(20.,200.,5.,25.,10.),(20.,float('nan'),5.,25.,225.)])
+    (20.,20.1,20.,25.,225.),(20.,200.,5.,25.,10.),(20.,float('nan'),5.,25.,225.)])
 def test_invalid_domains_fail_before_any_hardware(values):
     with pytest.raises(ValueError):FlowDomain(*values)
 
@@ -142,3 +152,13 @@ def test_old_overlapping_or_different_workpoint_windows_are_not_new_model_data()
     assert len(c.planner.windows)==1
     c.reset()
     assert len(c.planner.windows)==0 and c._last_frame_id is None
+
+
+def test_low_ratio_domain_retains_encoded_flow_gap():
+    d = FlowDomain(30., 39., 20., 20., 60., 1.)
+    assert d.contains((30., 20.))
+    assert d.contains(d.next_step((30., 20.), (39., 20.)))
+    edge = FlowDomain(20., 40., 20., 20., 60.)
+    assert edge.contains((20.2, 20.))
+    assert not edge.contains((20., 20.))
+    assert not edge.contains((20.1, 20.))

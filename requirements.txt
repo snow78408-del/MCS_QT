@@ -4,5 +4,11 @@ opencv-python>=4.8
 pyserial>=3.5
 harvesters>=1.4
 PySide6>=6.8
+# Default reviewed YOLO/CNN/DINO recognition (weights installed separately).
+ultralytics==8.4.213
+torch>=2.14,<3
+torchvision>=0.29,<0.30
+transformers==5.20.2
+pillow>=12,<13
 # Test suite (including detector tuning regression tests)
 pytest>=9.1,<10

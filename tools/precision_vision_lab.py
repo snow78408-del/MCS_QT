@@ -15,6 +15,7 @@ from scipy.optimize import linear_sum_assignment
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from backend.vision.rectified_roi import rectify_channel_frame
 from backend.vision.endpoint_shadow import bound_endpoint_proposals
+from backend.vision.reference_endpoints import phase_probability_intervals as intervals_from_probability
 from tools.endpoint_precision_review import endpoint_errors, read, sha, write
 from tools.replay_bo_measurement import match_intervals
 from tools.strip_endpoint_review import validate
@@ -110,28 +111,6 @@ def train_model(cases: list[dict]) -> ContextPhaseModel:
         optimizer.step()
     model.network.eval()
     return model
-
-
-def intervals_from_probability(probability, height: int, threshold: float) -> list[list[float]]:
-    """Subpixel threshold crossings; never converts lengths to physical units."""
-    p = np.asarray(probability, np.float32)
-    if (p.ndim != 1 or len(p) < 8 or not np.isfinite(p).all()
-            or np.any(p < 0) or np.any(p > 1) or not 0 < threshold < 1 or height < 8):
-        raise ValueError("Invalid axial probability contract")
-    p = cv2.GaussianBlur(p.reshape(1, -1), (0, 0), 1.).ravel()
-    active = p >= threshold
-    changes = np.diff(np.r_[False, active, False].astype(np.int8))
-    starts, ends = np.flatnonzero(changes == 1), np.flatnonzero(changes == -1) - 1
-    margin = max(3, int(np.ceil(.2 * (height - 1))))
-    result = []
-    for a, b in zip(starts, ends):
-        if a < margin or b >= len(p) - margin:
-            continue
-        left = a - 1 + (threshold - p[a - 1]) / max(float(p[a] - p[a - 1]), 1e-9)
-        right = b + (p[b] - threshold) / max(float(p[b] - p[b + 1]), 1e-9)
-        if .75 * (height - 1) <= right - left <= 6 * (height - 1):
-            result.append([float(left), float(right)])
-    return result
 
 
 def measure(probability, case: dict, threshold: float) -> dict:

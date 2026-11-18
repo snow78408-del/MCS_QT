@@ -3,6 +3,7 @@
 被测路径：原始帧 → `PipelineVisionService.measure_generation_zone` /
 `_snapshot_from_frame` → `RecognitionSnapshot.generation_measurement`。
 用合成帧驱动，不打开相机、不连泵、不写任何原始数据目录。
+本文件显式测试传统横向测量路径；更新后的默认入口由test_default_recognition.py独立覆盖。
 """
 from __future__ import annotations
 
@@ -137,7 +138,7 @@ def service_with_chip_depth(monkeypatch):
 
 def _build_service(monkeypatch, **roi_overrides) -> PipelineVisionService:
     monkeypatch.setattr(vision_service_module, "VisionCameraService", _StubCameraService)
-    instance = PipelineVisionService()
+    instance = PipelineVisionService(recognition_backend='legacy')
     instance._log = lambda _message: None
     instance._video_source_type = "camera"
     instance._video_source = "synthetic"
@@ -214,7 +215,7 @@ def test_undeclared_chip_depth_refuses_volume_sizes_even_with_validated_scale(se
 
 def test_chip_depth_declaration_is_honoured_and_validated_flag_reported(monkeypatch) -> None:
     monkeypatch.setattr(vision_service_module, "VisionCameraService", _StubCameraService)
-    instance = PipelineVisionService()
+    instance = PipelineVisionService(recognition_backend='legacy')
     instance._log = lambda _message: None
     instance.set_recognition_roi(_roi_config(
         chip_depth_um=CHANNEL_UM, chip_depth_source="measured_depth",
@@ -227,7 +228,7 @@ def test_chip_depth_declaration_is_honoured_and_validated_flag_reported(monkeypa
 @pytest.mark.parametrize("bad_depth", (None, "", 0.0, -3.0, float("nan"), "abc"))
 def test_invalid_chip_depth_declarations_fall_back_to_unknown(monkeypatch, bad_depth) -> None:
     monkeypatch.setattr(vision_service_module, "VisionCameraService", _StubCameraService)
-    instance = PipelineVisionService()
+    instance = PipelineVisionService(recognition_backend='legacy')
     instance.set_recognition_roi(_roi_config(chip_depth_um=bad_depth))
     assert instance._chip_depth_um is None
     assert instance._chip_depth_source == "unknown"
@@ -236,7 +237,7 @@ def test_invalid_chip_depth_declarations_fall_back_to_unknown(monkeypatch, bad_d
 
 def test_unknown_depth_source_label_is_not_accepted_as_declared(monkeypatch) -> None:
     monkeypatch.setattr(vision_service_module, "VisionCameraService", _StubCameraService)
-    instance = PipelineVisionService()
+    instance = PipelineVisionService(recognition_backend='legacy')
     instance.set_recognition_roi(_roi_config(chip_depth_um=CHANNEL_UM,
                                              chip_depth_source="whatever"))
     assert instance._chip_depth_source == "unknown"
@@ -330,7 +331,7 @@ def test_snapshot_records_missing_wall_geometry_as_an_explicit_reason(service) -
 
 def test_measurement_is_off_by_default_after_construction(monkeypatch) -> None:
     monkeypatch.setattr(vision_service_module, "VisionCameraService", _StubCameraService)
-    instance = PipelineVisionService()
+    instance = PipelineVisionService(recognition_backend='legacy')
     assert instance._generation_measurement_enabled is False
     assert instance._scale_validated is False
     assert instance._chip_depth_um is None

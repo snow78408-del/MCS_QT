@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import copy
-from dataclasses import asdict,dataclass,fields
+from dataclasses import asdict,dataclass,fields,replace
 from functools import lru_cache
 import math
 from typing import Sequence
@@ -82,7 +82,9 @@ class PredictiveFeedbackController(DiameterPIDController):
                  actuation_profiles=None,global_workpoint_search: bool = False,
                  response_path: ObservedResponsePath | None = None,use_mean_baseline: bool = False,
                  restart_model: RestartResidualModel | None = None,model_feedback: bool = False,
-                 error_gears: bool | None = None) -> None:
+                 error_gears: bool | None = None,enforce_model_support: bool = False,
+                 transaction_penalty_um2: float = 0.,target_relative_tolerance: float | None = None,
+                 relative_zone_fraction: float = .8) -> None:
         if experimental_authorized is not True or not experiment_id or not model_source:
             raise ValueError('experimental authorization and model provenance required')
         if not math.isfinite(sample_period_s) or sample_period_s<=0:
@@ -91,8 +93,25 @@ class PredictiveFeedbackController(DiameterPIDController):
         self.adapter=copy.deepcopy(adapter);self.anchor=copy.deepcopy(anchor)
         self.domain=FlowDomain(config.q1_min,config.q1_max,config.q2_min,config.q2_max,
             config.total_flow_max,config.max_flow_change_per_cycle,config.min_q1_q2_gap)
-        if not self.domain.contains((anchor.q1,anchor.q2)):raise ValueError('baseline outside experiment domain')
+        if type(enforce_model_support) is not bool:raise ValueError('explicit model-support policy required')
+        self.enforce_model_support=enforce_model_support
+        if isinstance(transaction_penalty_um2,bool) or not math.isfinite(transaction_penalty_um2) or transaction_penalty_um2<0:
+            raise ValueError('finite nonnegative MPC transaction penalty required')
+        self.transaction_penalty_um2=float(transaction_penalty_um2)
+        if target_relative_tolerance is not None and (isinstance(target_relative_tolerance,bool)
+                or not math.isfinite(target_relative_tolerance) or not 0<target_relative_tolerance<1):
+            raise ValueError('positive finite relative target tolerance required')
+        self.target_relative_tolerance=target_relative_tolerance
+        if isinstance(relative_zone_fraction,bool) or not math.isfinite(relative_zone_fraction) or not 0<relative_zone_fraction<=1:
+            raise ValueError('finite fraction of the relative operating band required')
+        self.relative_zone_fraction=float(relative_zone_fraction)
+        if enforce_model_support and not callable(getattr(self.adapter,'support_constraints',None)):
+            raise ValueError('constrained private model support required')
+        if not self._flow_allowed((anchor.q1,anchor.q2)):raise ValueError('baseline outside experiment/model domain')
         self.period=sample_period_s;self.settings=feedback_settings or ResidualFeedbackSettings()
+        if target_relative_tolerance is not None:
+            self.settings=replace(self.settings,target_zone_fraction=self.relative_zone_fraction)
+            if tracking_settings is not None:tracking_settings=replace(tracking_settings,target_zone_fraction=self.relative_zone_fraction)
         self.approach_settings=self.settings;self.tracking_settings=tracking_settings
         self.profile_phase='approach';self._profile_target=None;self._zone_observations=0
         self.actuation_profiles=copy.deepcopy(actuation_profiles)
@@ -109,7 +128,7 @@ class PredictiveFeedbackController(DiameterPIDController):
         if model_feedback and learned_residual is not None:
             raise ValueError('model observer and learned residual require a jointly validated observer design')
         self.model_observer=(OutputModelObserver(ModelObserverSettings(transient_tau_s=max(
-            self.adapter.tau,self.restart_model.tau_s if self.restart_model else 0.))) if model_feedback else None)
+            self.adapter.tau,self.restart_model.recovery_tau_s if self.restart_model else 0.))) if model_feedback else None)
         if type(use_mean_baseline) is not bool:raise ValueError('explicit mean-baseline policy required')
         self.use_mean_baseline=use_mean_baseline
         self.path_correction=0.
@@ -127,12 +146,16 @@ class PredictiveFeedbackController(DiameterPIDController):
         self.experiment_id=experiment_id;self.model_source=model_source
         self.history=CommittedInputHistory(128)
         self.baseline_output=None;self.integral_bias=0.;self.filtered_innovation=0.
+        self.baseline_completed_at=None
         self.last_observation_end=None;self.last_plan=();self.last_feedback={};self._proposal=None
         self.last_response_guard={}
         self.last_restart_evaluation={}
         self.residual_history=ResidualHistory();self.learned_residual=copy.deepcopy(learned_residual)
         if learned_residual is not None and learned_residual.nominal_kind!='steady_diameter_fopdt':
             raise ValueError('residual training nominal must match the current steady-correlation diameter dynamics')
+
+    def _flow_allowed(self,flows: Sequence[float]) -> bool:
+        return self.domain.contains(flows) and (not self.enforce_model_support or self.adapter.supports(flows))
 
     def reset(self) -> None:
         super().reset()
@@ -143,6 +166,7 @@ class PredictiveFeedbackController(DiameterPIDController):
             self.last_solver_errors=[];self.last_incumbent_used=False
             self.history=CommittedInputHistory(128)
             self.baseline_output=None;self.integral_bias=0.;self.filtered_innovation=0.
+            self.baseline_completed_at=None
             self.last_observation_end=None;self.last_plan=();self.last_feedback={};self._proposal=None
             self.last_response_guard={}
             self.last_restart_evaluation={}
@@ -152,11 +176,12 @@ class PredictiveFeedbackController(DiameterPIDController):
 
     def initialize_baseline(self,window: dict,flows: Sequence[float]) -> None:
         if self.history.records:raise ValueError('predictive baseline already initialized')
-        if not self.domain.contains(flows):raise ValueError('baseline outside experiment domain')
+        if not self._flow_allowed(flows):raise ValueError('baseline outside experiment/model domain')
         values,_=_window(window,flows,require_steady_cv=not self.use_mean_baseline)
         if not np.allclose(flows,[self.anchor.q1,self.anchor.q2],rtol=0.,atol=1e-6):
             raise ValueError('baseline flows do not match formula anchor')
         self.baseline_output=float(values.mean())
+        self.baseline_completed_at=float(window['periods'][-1]['window_end'])
         self.history.commit(AppliedInput('baseline',window['periods'][0]['source_start'],*flows))
 
     def _historical_static_diameter(self,flows: Sequence[float]) -> float:
@@ -171,6 +196,11 @@ class PredictiveFeedbackController(DiameterPIDController):
             value+=self.path_correction*float((np.asarray(flows)-self.response_path.origin)@self.response_path.axis)
         if not math.isfinite(value) or value<=0:raise ValueError('invalid conditional path prediction')
         return value
+
+    def assess_target_scope(self,target_um: float,*,grid_size: int = 31) -> dict:
+        """Describe this model's conditional range without granting hardware qualification."""
+        from .target_scope import assess_target_scope
+        return assess_target_scope(self,target_um,grid_size=grid_size)
 
     def static_gradient(self,flows: Sequence[float]) -> np.ndarray:
         q=np.asarray(flows,float);r,s=flow_features(q,False)
@@ -220,14 +250,10 @@ class PredictiveFeedbackController(DiameterPIDController):
             shift=after.committed_at_s+self.adapter.delay
             mean=(integral(end-shift)-integral(start-shift))/(end-start)
             value+=(self.static_diameter((after.q1,after.q2))-self.static_diameter((before.q1,before.q2)))*mean
-        if self.restart_model is not None and self.restart_model.amplitude_um:
+        if self.restart_model is not None and self.restart_model.active:
             # Integrate a bounded residual at its actual committed restart times.
             # Split at commits: no smoothing across an input discontinuity.
-            cuts=[start]+sorted({r.committed_at_s for r in records[1:] if start<r.committed_at_s<end})+[end]
-            nodes,weights=np.polynomial.legendre.leggauss(8)
-            for a,b in zip(cuts,cuts[1:]):
-                times=(a+b)/2+(b-a)*nodes/2
-                value+=(b-a)/(2*(end-start))*float(weights@self._committed_restart_residual(times))
+            value+=self.restart_model.window_mean(start,end,[r.committed_at_s for r in records[1:]])
         return value
 
     def predict_model_at(self,times) -> np.ndarray:
@@ -252,7 +278,7 @@ class PredictiveFeedbackController(DiameterPIDController):
             change=abs(self.static_diameter((after.q1,after.q2))-self.static_diameter((before.q1,before.q2)))
             scale+=change*math.exp(-max(age-self.adapter.delay,0.)/self.adapter.tau)
             if self.restart_model is not None:
-                scale+=abs(self.restart_model.amplitude_um)*math.exp(-age/self.restart_model.tau_s)
+                scale+=self.restart_model.envelope(age)
         return float(min(scale,20.))
 
     @property
@@ -263,6 +289,9 @@ class PredictiveFeedbackController(DiameterPIDController):
             formal_mpc_qualified=False,delay_is_measured_device_response=False,
             tau_prior_s=self.adapter.tau,delay_prior_s=self.adapter.delay,
             tracking_objective='target_zone',
+            transaction_penalty_um2=self.transaction_penalty_um2,
+            target_relative_tolerance=self.target_relative_tolerance,
+            planned_ratio_total=[dict(q1_over_q2=float(q[0]/q[1]),total_flow_ul_min=float(sum(q))) for q in self.last_plan],
             target_zone_half_width_um=self.config.diameter_deadband*self.settings.target_zone_fraction,
             acceptance_half_width_um=self.config.diameter_deadband,
             profile_phase=self.profile_phase,active_control_settings=asdict(self.settings),
@@ -270,7 +299,8 @@ class PredictiveFeedbackController(DiameterPIDController):
             global_workpoint_search=self.global_workpoint_search,solver_initializations=self.last_solve_starts,
             terminal_zone_numerically_feasible=self.last_terminal_zone_feasible,
             solver_errors=list(self.last_solver_errors),feasible_incumbent_used=self.last_incumbent_used,
-            historical_hull_limits_exploration=False,applied_commands=len(self.history.records)-1,
+            historical_hull_limits_exploration=self.enforce_model_support,applied_commands=len(self.history.records)-1,
+            model_library=getattr(self.adapter,'library_lineage',None),
             learned_residual_loaded=self.learned_residual is not None,
             learned_weight=self.settings.learned_weight,dispatch_time_prior_s=self.settings.dispatch_time_prior_s,
             dispatch_duration_used_s=self.dispatch_duration_s,
@@ -300,6 +330,9 @@ class PredictiveFeedbackController(DiameterPIDController):
         return PIDCommand(item.current_q1,item.current_q2,0.,0.,True,False,reason,
             control_mode='PREDICTIVE_FEEDBACK',control_owner='CORRELATION_MPC_FEEDBACK',frame_id=item.frame_id)
 
+    def _update_model_parameters(self,item,start: float,end: float,now: float) -> None:
+        """Extension point after source/history validation and before MPC planning."""
+
     def propose_at(self,item: PIDInput,*,window_start: float,window_end: float,
                    decision_at: float) -> tuple[PredictiveFeedbackController,PIDCommand]:
         candidate=copy.deepcopy(self)
@@ -318,12 +351,12 @@ class PredictiveFeedbackController(DiameterPIDController):
         end=max(n*self.period,self.settings.minimum_prediction_horizon_s)
         if (self.global_workpoint_search and self.adapter.quadratic) or self.restart_model is not None:
             spacing=self.period+self.settings.restart_exclusion_s+self.dispatch_duration_s
-            tau=max(self.adapter.tau,self.restart_model.tau_s if self.restart_model else 0.)
+            tau=max(self.adapter.tau,self.restart_model.recovery_tau_s if self.restart_model else 0.)
             end=max(end,self.dispatch_duration_s+(n-1)*spacing+self.adapter.delay+3*tau)
         return np.linspace(self.period,end,n)
 
     def commit_applied(self,transaction_id: str,completed_at: float,actual: Sequence[float]) -> None:
-        if (self._proposal is None or completed_at<self._proposal['decision_at'] or not self.domain.contains(actual)
+        if (self._proposal is None or completed_at<self._proposal['decision_at'] or not self._flow_allowed(actual)
                 or (self.response_path is not None and not self.response_path.contains(actual))
                 or np.max(abs(np.asarray(actual)-self._proposal['flows']))>.5
                 or len(self.history.records)>=128):
@@ -334,17 +367,25 @@ class PredictiveFeedbackController(DiameterPIDController):
 
     def _update_at(self,item,start,end,now):
         reason=self._validate_input(item)
+        mean_noise=item.measurement_mean_noise_um
+        invalid_mean_noise=(mean_noise is not None and
+            (isinstance(mean_noise,bool) or not isinstance(mean_noise,(int,float))
+             or not math.isfinite(mean_noise) or mean_noise<=0))
         if (reason or not item.system_running or not math.isfinite(item.dt)
                 or item.frame_id<=0 or (self._last_frame_id is not None and item.frame_id<=self._last_frame_id)
                 or not all(math.isfinite(v) for v in (start,end,now,item.measurement_noise_est))
-                or not start<end<=now or item.measurement_noise_est<0 or not self.history.records
+                or invalid_mean_noise or not start<end<=now or item.measurement_noise_est<0 or not self.history.records
                 or len(self.history.records)>=128
                 or (self.last_observation_end is not None and start<self.last_observation_end)):
             return self._frozen(item,reason or 'fresh timestamped observation required')
         flow=np.array([item.current_q1,item.current_q2],float);latest=self.history.records[-1]
-        if not self.domain.contains(flow) or not np.allclose(flow,[latest.q1,latest.q2],rtol=0.,atol=1e-6):
+        if not self._flow_allowed(flow) or not np.allclose(flow,[latest.q1,latest.q2],rtol=0.,atol=1e-6):
             return self._frozen(item,'current flows differ from verified command history')
         try:
+            if self.target_relative_tolerance is not None:
+                self.config.diameter_deadband=item.target_diameter_um*self.target_relative_tolerance
+            before_parameter_update=self.predict_model_window(start,end)
+            self._update_model_parameters(item,start,end,now)
             if self.tracking_settings is not None:
                 if self._profile_target!=item.target_diameter_um:
                     self._profile_target=item.target_diameter_um;self._zone_observations=0
@@ -363,6 +404,7 @@ class PredictiveFeedbackController(DiameterPIDController):
             previous=np.array([r[1] for r in self.residual_history.rows])
             noise=(max(.25,1.4826*float(np.median(abs(previous-np.median(previous)))))
                    if len(previous)>=3 else max(.25,min(1.,item.current_diameter_um*item.measurement_noise_est/100.)))
+            if mean_noise is not None:noise=float(mean_noise)
             authority=1./(1.+noise*noise)
             eligible=len(self.history.records)==1 or start>=latest.committed_at_s+self.settings.restart_exclusion_s
             raw_residual=item.current_diameter_um-nominal
@@ -430,10 +472,13 @@ class PredictiveFeedbackController(DiameterPIDController):
             self.last_observation_end=end;self._last_frame_id=item.frame_id;self.last_plan=plan
             self.residual_history=residual_history
             self.last_feedback=dict(nominal_window_mean_um=nominal,measured_window_mean_um=item.current_diameter_um,
+                model_window_mean_before_current_feedback_um=before_parameter_update,
+                residual_before_current_feedback_um=item.current_diameter_um-before_parameter_update,
                 prediction_residual_um=item.current_diameter_um-nominal,control_residual_um=control_residual,
                 residual_smoothing_periods=len(recent) if self.global_workpoint_search else 1,innovation_after_compensation_um=innovation,
                 filtered_innovation_um=float(filtered),feedback_eligible=eligible,noise_authority=authority,
                 residual_mean_noise_um=noise,droplet_cv_percent=item.measurement_noise_est,
+                mean_noise_source='explicit_window_mean_um' if mean_noise is not None else 'legacy_cv_and_residuals',
                 compensation_um=correction,pending_command_count=len(self.history.records)-1,
                 learned_horizon_increment_um=learned.tolist(),
                 prior_model_window_mean_um=prior_model_mean,
@@ -453,7 +498,7 @@ class PredictiveFeedbackController(DiameterPIDController):
         n=self.settings.horizon;step=self.domain.max_step
         command_spacing=self.period+self.settings.restart_exclusion_s+self.dispatch_duration_s
         times=self.forecast_times()
-        restart=self.restart_model if self.restart_model is not None and self.restart_model.amplitude_um else None
+        restart=self.restart_model if self.restart_model is not None and self.restart_model.active else None
         dispatch_times=self.dispatch_duration_s+np.arange(n)*command_spacing
         evaluation_times=times
         averaging=np.eye(n)
@@ -497,15 +542,22 @@ class PredictiveFeedbackController(DiameterPIDController):
         @lru_cache(maxsize=256)
         def gradient_at(point):return self.static_gradient(point)
         cumulative=np.kron(np.tril(np.ones((n,n))),np.eye(2))
-        ratios=np.kron(np.eye(n),[[1.,-2.]])@cumulative
         gaps=np.kron(np.eye(n),[[1.,-1.]])@cumulative
         total=np.kron(np.eye(n),[[1.,1.]])@cumulative
-        constraint=LinearConstraint(np.vstack((cumulative,ratios,gaps,total)),
-            np.r_[np.tile(self.domain.lower-flow,n),np.full(n,-flow[0]+2*flow[1]),
+        constraint=LinearConstraint(np.vstack((cumulative,gaps,total)),
+            np.r_[np.tile(self.domain.lower-flow,n),
                   np.full(n,self.domain.minimum_gap-flow[0]+flow[1]),np.full(n,-np.inf)],
-            np.r_[np.tile(self.domain.upper-flow,n),np.full(n,np.inf),np.full(n,np.inf),
+            np.r_[np.tile(self.domain.upper-flow,n),np.full(n,np.inf),
                   np.full(n,self.domain.total_max-flow.sum())])
         constraints=[constraint]
+        if self.enforce_model_support:
+            matrix,lower,upper=self.adapter.support_constraints()
+            equal=np.isfinite(lower)&np.isfinite(upper)&(abs(lower-upper)<1e-10)
+            for mask in (equal,~equal):
+                if np.any(mask):
+                    selected=matrix[mask]
+                    constraints.append(LinearConstraint(np.kron(np.eye(n),selected)@cumulative,
+                        np.tile(lower[mask]-selected@flow,n),np.tile(upper[mask]-selected@flow,n)))
         if self.response_path is not None:
             path=self.response_path
             normals=np.kron(np.eye(n),path.normal[None,:])@cumulative
@@ -544,7 +596,14 @@ class PredictiveFeedbackController(DiameterPIDController):
             # Do not reward widening the difference between disturbance
             # scenarios: only an improvement of the worse trajectory counts.
             error_cost=max(costs)
-            return float(error_cost+self.settings.move_weight*np.sum((moves/step)**2))
+            # A small physical change still requires a complete pump transaction.
+            # Charge saturated activity per planned move, with a smooth 0.1 uL/min
+            # transition for optimization. Actual encoding is checked afterwards.
+            activity=-np.expm1(-np.sum(moves.reshape(n,2)**2,axis=1)/.01)
+            if exact_first or active_first:
+                activity[0]=float(active_first or np.max(abs(moves[:2]))>1e-8)
+            return float(error_cost+self.settings.move_weight*np.sum((moves/step)**2)
+                         +self.transaction_penalty_um2*np.sum(activity))
         def jacobian(moves,active_first=False):
             y,plan=outputs(moves,active_first=active_first)
             gradients=np.array([gradient_at(tuple(q))@cumulative[2*i:2*i+2] for i,q in enumerate(plan)])
@@ -565,12 +624,16 @@ class PredictiveFeedbackController(DiameterPIDController):
                     mask=(abs(raw)<restart.maximum_total_um).astype(float)
                     output_jacobian+=averaging@(scale*mask[:,None]*(restart_kernel@activity_jacobian))
                 costs.append(float(error@error));derivatives.append(2*output_jacobian.T@error)
-            return derivatives[int(np.argmax(costs))]+2*self.settings.move_weight*moves/step**2
+            activity_gradient=(2*moves.reshape(n,2)/.01*np.exp(
+                -np.sum(moves.reshape(n,2)**2,axis=1)[:,None]/.01)).ravel()
+            if active_first:activity_gradient[:2]=0.
+            return (derivatives[int(np.argmax(costs))]+2*self.settings.move_weight*moves/step**2
+                    +self.transaction_penalty_um2*activity_gradient)
         initial=np.zeros(2*n)
         if len(self.last_plan)==n:
             shifted=np.vstack((self.last_plan[1:],self.last_plan[-1]))
             warm=np.diff(np.vstack((flow,shifted)),axis=0).ravel()
-            if np.max(abs(warm))<=step and np.max(abs(warm[:2]))<=first_limit and all(self.domain.contains(q) for q in shifted):
+            if np.max(abs(warm))<=step and np.max(abs(warm[:2]))<=first_limit and all(self._flow_allowed(q) for q in shifted):
                 initial=warm
         starts=[initial]
         if np.max(abs(initial))>1e-10:starts.append(np.zeros(2*n))
@@ -580,10 +643,14 @@ class PredictiveFeedbackController(DiameterPIDController):
             effective_target-=self.baseline_output-self.static_diameter((self.anchor.q1,self.anchor.q2))
             if self._workpoint_grid is None:
                 pool=[np.array([a,b]) for a in np.linspace(self.domain.q1_min,self.domain.q1_max,25)
-                      for b in np.linspace(self.domain.q2_min,self.domain.q2_max,25) if self.domain.contains((a,b))]
+                      for b in np.linspace(self.domain.q2_min,self.domain.q2_max,25) if self._flow_allowed((a,b))]
                 pool.extend(np.array([2*b,b]) for b in np.linspace(self.domain.q2_min,self.domain.q2_max,33)
-                            if self.domain.contains((2*b,b)))
+                            if self._flow_allowed((2*b,b)))
                 if self.response_path is not None:pool=self.response_path.candidates(self.domain)
+                if self.enforce_model_support:
+                    pool=[q for q in pool if self._flow_allowed(q)]
+                    pool.extend(q for q in self.adapter.private_points if self._flow_allowed(q))
+                    pool.append(flow.copy())
                 self._workpoint_grid=(np.asarray(pool),np.array([self.static_diameter(q) for q in pool]))
             pool,values=self._workpoint_grid
             travel=np.max(abs(pool-flow),axis=1)/step
@@ -618,7 +685,7 @@ class PredictiveFeedbackController(DiameterPIDController):
         def feasible(result):
             return (result.success and np.isfinite(result.x).all() and np.max(abs(result.x))<=step+1e-7
                     and np.max(abs(result.x[:2]))<=first_limit+1e-7
-                    and all(self.domain.contains(q) and (self.response_path is None or self.response_path.contains(q)) for q in outputs(result.x)[1]))
+                    and all(self._flow_allowed(q) and (self.response_path is None or self.response_path.contains(q)) for q in outputs(result.x)[1]))
         solutions=[optimize(initial,constraints,100)]
         solutions.extend(incumbent(seed) for seed in starts if feasible(incumbent(seed)))
         self.last_terminal_zone_feasible=False
@@ -646,10 +713,10 @@ class PredictiveFeedbackController(DiameterPIDController):
             self.last_solve_starts+=len(starts)
             if terminal_solutions:
                 solutions=terminal_solutions;self.last_terminal_zone_feasible=True
-        if restart:
+        if restart or self.transaction_penalty_um2:
             # Solve an actual first restart separately. Otherwise a continuous
             # activity approximation can hide its cost in tiny virtual moves.
-            minimum=min(step,restart.activity_scale_ul_min)
+            minimum=min(step,restart.activity_scale_ul_min if restart else .1)
             def first_norm(moves):return float(moves[:2]@moves[:2])
             def first_norm_jac(moves):return np.r_[2*moves[:2],np.zeros(2*n-2)]
             first_restart=NonlinearConstraint(first_norm,minimum**2,np.inf,jac=first_norm_jac)
@@ -675,6 +742,12 @@ class PredictiveFeedbackController(DiameterPIDController):
             # the gear minimum. Reoptimize the complete nonmonotone trajectory;
             # no gradient sign or external fixed flow increment is imposed.
             vertices=first_action_vertices(flow,self.domain,self.response_path,first_limit)
+            if self.enforce_model_support:
+                vertices=[q for q in vertices if self._flow_allowed(q)]
+                for point in self.adapter.private_points:
+                    delta=point-flow
+                    point=flow+delta*min(1.,first_limit/max(float(np.max(abs(delta))),1e-10))
+                    if self._flow_allowed(point):vertices.append(point)
             vertex_seeds=[np.r_[point-flow,np.zeros(2*n-2)] for point in vertices]
             excursion=max((abs(static_at(tuple(point))-nominal) for point in vertices),default=0.)
             minimum_response=excursion*gear.minimum_step/first_limit
@@ -707,19 +780,20 @@ class PredictiveFeedbackController(DiameterPIDController):
         valid=[s for s in solutions if feasible(s)]
         if not valid:
             return self._frozen(item,'predictive solve did not converge'),(),()
-        solved=min(valid,key=lambda s:objective(s.x,bool(restart)))
+        solved=min(valid,key=lambda s:objective(s.x,bool(restart) or bool(self.transaction_penalty_um2)))
         self.last_incumbent_used=bool(solved.get('from_incumbent',False))
         y,plan=outputs(solved.x)
-        if (not all(self.domain.contains(q) for q in plan)
+        if (not all(self._flow_allowed(q) for q in plan)
                 or np.max(abs(np.diff(np.vstack((flow,plan)),axis=0)))>step+1e-7):
             return self._frozen(item,'predictive solution outside experiment envelope'),(),()
         if self.actuation_profiles is not None and not self.error_gears:
             encoded=np.asarray(preview_encoded(plan[0],self.actuation_profiles))
             noop=np.max(abs(encoded-flow))<1e-8
-            needs_allocation=noop or not self.domain.contains(encoded) or np.max(abs(encoded-plan[0]))>.5
+            needs_allocation=noop or not self._flow_allowed(encoded) or np.max(abs(encoded-plan[0]))>.5
             if self.response_path is not None and not self.response_path.contains(encoded):needs_allocation=True
             options=([tuple(flow)] if noop else encoded_neighborhood(flow,plan[0],self.actuation_profiles,self.domain)) if needs_allocation else []
             if self.response_path is not None:options=[q for q in options if self.response_path.contains(q)]
+            if self.enforce_model_support:options=[q for q in options if self._flow_allowed(q)]
             if needs_allocation and not options:
                 return self._frozen(item,'no encoded first move inside declared constraints'),(),()
             allocated=[]
@@ -727,10 +801,12 @@ class PredictiveFeedbackController(DiameterPIDController):
                 revised=[np.asarray(first)]
                 for goal in plan[1:]:revised.append(self.domain.next_step(revised[-1],goal))
                 moves=np.diff(np.vstack((flow,revised)),axis=0).ravel()
-                allocated.append((objective(moves,bool(restart)),moves))
+                if feasible(incumbent(moves)):allocated.append((objective(moves,bool(restart)),moves))
             if allocated:
                 _,moves=min(allocated,key=lambda row:row[0])
                 y,plan=outputs(moves)
+            elif needs_allocation:
+                return self._frozen(item,'no encoded plan inside declared constraints'),(),()
         if self.error_gears:
             # A first-step hold earns only the true all-hold forecast. Future
             # virtual moves must never make an indefinitely deferred action win.
@@ -740,11 +816,11 @@ class PredictiveFeedbackController(DiameterPIDController):
                 nonlocal rejected_small
                 delta=np.asarray(first)-flow;magnitude=float(np.max(abs(delta)))
                 if magnitude<1e-8:return False
-                if magnitude>first_limit+1e-7 or not self.domain.contains(first):return False
+                if magnitude>first_limit+1e-7 or not self._flow_allowed(first):return False
                 if self.response_path is not None and not self.response_path.contains(first):return False
                 if gear.minimum_step>magnitude+1e-7:
                     extended=flow+delta*(gear.minimum_step/magnitude)
-                    boundary=(not self.domain.contains(extended) or
+                    boundary=(not self._flow_allowed(extended) or
                         (self.response_path is not None and not self.response_path.contains(extended)))
                     if not boundary:rejected_small+=1;return False
                 elif abs(static_at(tuple(first))-nominal)<minimum_response*.98-1e-7:
@@ -794,17 +870,20 @@ class PredictiveFeedbackController(DiameterPIDController):
                 future_restart_cost_branches=['none','fitted'] if restart else ['none'],
                 forecast_statistic='period_mean' if self.restart_model else 'point',forecast_window_s=self.period,
                 selected_plan=plan.tolist())
-        elif restart:
+        elif restart or self.transaction_penalty_um2:
             moves=np.diff(np.vstack((flow,plan)),axis=0).ravel()
             hold=np.zeros(2*n)
             move_cost=objective(moves,True);hold_cost=objective(hold,True)
-            selected=hold if hold_cost<=move_cost+1e-9 else moves
+            selected=hold if hold_cost<=move_cost+1e-9 or np.max(abs(moves[:2]))<1e-8 else moves
             y,plan=outputs(selected,True)
             self.last_restart_evaluation=dict(move_cost=move_cost,hold_cost=hold_cost,
                 selected='hold' if np.max(abs(plan[0]-flow))<1e-8 else 'move',
                 first_restart_encoded=self.actuation_profiles is not None,first_restart_exact=True,
-                prospective_restarts_in_prediction=True,future_restart_cost_branches=['none','fitted'],
-                forecast_statistic='period_mean',forecast_window_s=self.period)
+                prospective_restarts_in_prediction=bool(restart),
+                future_restart_cost_branches=['none','fitted'] if restart else ['none'],
+                transaction_penalty_um2=self.transaction_penalty_um2,
+                future_only_improvement_credited=False,
+                forecast_statistic='period_mean' if restart else 'point',forecast_window_s=self.period)
         self.last_incumbent_used=bool(solved.get('from_incumbent',False))
         if self.global_workpoint_search and self.adapter.quadratic:
             self.last_terminal_zone_feasible=lower-1e-6<=self.static_diameter(plan[-1])<=upper+1e-6

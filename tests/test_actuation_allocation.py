@@ -27,15 +27,15 @@ def test_preview_matches_production_profile_encoder_without_hardware():
         np.testing.assert_allclose(preview_encoded(q,p),actual,atol=1e-12)
 
 
-def test_joint_rounding_respects_ratio_when_independent_rounding_breaks_it():
+def test_joint_rounding_preserves_strict_flow_gap_after_encoding():
     _,p=profiles((50.,25.));domain=FlowDomain(20.,200.,5.,25.,225.,1.)
-    desired=(49.36,24.68)
+    desired=(25.,24.8)
     assert domain.contains(desired)
     assert not domain.contains(preview_encoded(desired,p))
-    choices=encoded_neighborhood((50.,25.),desired,p,domain)
+    choices=encoded_neighborhood((26.,25.),desired,p,domain)
     assert choices and all(domain.contains(q) for q in choices)
-    assert all(max(abs(a-b) for a,b in zip(q,(50.,25.)))<=1.+1e-8 for q in choices)
-    assert any(q!=(50.,25.) for q in choices)
+    assert all(max(abs(a-b) for a,b in zip(q,(26.,25.)))<=1.+1e-8 for q in choices)
+    assert any(q!=(26.,25.) for q in choices)
 
 
 def test_high_flow_time_grid_is_not_assumed_to_have_fixed_half_unit_resolution():

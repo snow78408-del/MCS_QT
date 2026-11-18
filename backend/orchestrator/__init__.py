@@ -16,10 +16,31 @@ from .models import (
     SystemConfig,
     SystemSnapshot,
 )
-from .service import OrchestratorService
 from .state import SystemState
-from .vision_adapter import GenericVisionAdapter, VisionAdapterProtocol
-from ..optimization import BayesianOptimizationConfig
+from importlib import import_module
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .service import OrchestratorService
+    from .vision_adapter import GenericVisionAdapter, VisionAdapterProtocol
+    from ..optimization import BayesianOptimizationConfig
+
+
+def __getattr__(name: str):
+    # Reading journals and dataset metadata must not initialize the complete
+    # control/vision dependency tree, particularly in spawned audit workers.
+    modules = {
+        "OrchestratorService": ".service",
+        "GenericVisionAdapter": ".vision_adapter",
+        "VisionAdapterProtocol": ".vision_adapter",
+        "BayesianOptimizationConfig": "..optimization",
+    }
+    if name not in modules:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    value = getattr(import_module(modules[name], __name__), name)
+    globals()[name] = value
+    return value
+
 
 __all__ = [
     "OrchestratorService",

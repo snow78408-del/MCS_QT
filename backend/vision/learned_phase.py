@@ -12,6 +12,42 @@ import cv2
 import numpy as np
 
 
+CONTEXT_OFFSETS = (-32, -16, -8, 0, 8, 16, 32)
+
+
+def native_context_strip(gray: np.ndarray) -> np.ndarray:
+    if gray.ndim != 2 or min(gray.shape) < 8 or not np.isfinite(gray).all():
+        raise ValueError('Finite grayscale channel required')
+    image = cv2.resize(gray.astype(np.float32),(gray.shape[1],12),interpolation=cv2.INTER_AREA)
+    return (image-np.median(image))/max(float(image.std()),5.)
+
+
+def native_context_features(gray: np.ndarray) -> np.ndarray:
+    image = native_context_strip(gray)
+    padded = np.pad(image,((0,0),(32,32)),mode='edge')
+    return np.concatenate([padded[:,32+offset:32+offset+image.shape[1]].T
+                           for offset in CONTEXT_OFFSETS],axis=1).astype(np.float32)
+
+
+def build_native_context_network():
+    import torch.nn as nn
+
+    return nn.Sequential(nn.Conv1d(12,48,65,padding=32,padding_mode='replicate'),nn.Tanh(),
+                         nn.Conv1d(48,24,1),nn.Tanh(),nn.Conv1d(24,1,1))
+
+
+def context_mlp_to_cnn(state: dict) -> dict:
+    """Preserve the trained local classifier exactly at native axial resolution."""
+    import torch
+
+    kernel = torch.zeros((48,12,65),dtype=state['0.weight'].dtype)
+    for index,offset in enumerate(CONTEXT_OFFSETS):
+        kernel[:,:,32+offset] = state['0.weight'][:,12*index:12*(index+1)]
+    return {'0.weight':kernel,'0.bias':state['0.bias'],
+            '2.weight':state['2.weight'][:,:,None],'2.bias':state['2.bias'],
+            '4.weight':state['4.weight'][:,:,None],'4.bias':state['4.bias']}
+
+
 def normalized_strip(gray: np.ndarray) -> np.ndarray:
     if gray.ndim != 2 or min(gray.shape) < 2 or not np.isfinite(gray).all():
         raise ValueError('Expected finite grayscale channel strip')

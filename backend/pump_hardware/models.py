@@ -92,3 +92,8 @@ class FlowUpdateResult:
     physical_response_started_monotonic: float | None = None
     physical_response_stable_monotonic: float | None = None
     command_id: int = 0
+    stop_call_started_monotonic: float | None = None
+    stop_verified_monotonic: float | None = None
+    parameters_verified_monotonic: float | None = None
+    restart_call_started_monotonic: float | None = None
+    restart_verified_monotonic: float | None = None

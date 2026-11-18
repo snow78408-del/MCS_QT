@@ -1,0 +1,39 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>可见界面独立复核</title><style>
+body{font:15px system-ui;background:#f4f6f8;color:#202d3b;margin:24px}main{max-width:1250px;margin:auto}
+header{display:flex;justify-content:space-between;gap:20px}section{background:white;border:1px solid #dbe2e9;border-radius:8px;padding:16px;margin:16px 0}
+button,select,input{font:inherit;padding:7px 10px;margin:3px;border:1px solid #aebcc9;border-radius:5px}button{cursor:pointer;background:#edf3f9}
+canvas{max-width:100%;height:auto;border:1px solid #66778a;cursor:crosshair;touch-action:none}#meta{white-space:pre-wrap;color:#45586c}#notice{color:#9b4e1d}#progress{font-weight:bold}
+</style><main><header><div><h1>可见界面独立复核</h1><p>只看原图，旧模型候选不显示。多边形记录可见轮廓，不认证物理断开或微米尺寸。</p></div><div id="progress"></div></header>
+<section><label>复核者 <input id="reviewer" placeholder="请输入姓名或身份标识"></label><button id="export">导出已复核记录</button><span id="notice">尚无独立人工标签；所有状态初始为待复核。</span></section>
+<section><div><button id="prev">上一帧</button><button id="next">下一帧</button><span id="meta"></span></div>
+<p>沿可见轮廓单击添加顶点，至少三点后保存。可标注多个对象；不确定的连接状态请选择“未决”。</p>
+<label>对象状态 <select id="visibility"><option value="uncertain">未决</option><option value="apparently_detached">图像中表观分离</option><option value="connected_visible">可见细丝连接</option><option value="truncated">视野边缘截断</option></select></label>
+<button id="savePolygon">保存当前轮廓</button><button id="undo">撤销一个顶点</button><button id="clear">清空当前顶点</button><button id="remove">删除最后一个对象</button>
+<div><canvas id="canvas"></canvas></div>
+<label>帧结论 <select id="status"><option value="pending">待复核</option><option value="reviewed">已复核可见对象</option><option value="no_visible_objects">未见可标注对象</option><option value="uncertain">图像未决</option><option value="bad_geometry">几何或画面不可用</option></select></label>
+<div id="objects"></div></section></main>
+<script>
+const PACKAGE=__PACKAGE_DATA__;
+let index=0,points=[],image=new Image(),loaded=false;
+const canvas=document.getElementById('canvas'),ctx=canvas.getContext('2d');
+const storageKey='visible-review-'+PACKAGE.package_sha256;
+let records={},reviewer='';
+try{const saved=JSON.parse(localStorage.getItem(storageKey)||'{}');records=saved.records||{};reviewer=saved.reviewer||'';}catch(e){}
+document.getElementById('reviewer').value=reviewer;
+function item(){return PACKAGE.items[index];}
+function record(){let r=item();return records[r.frame_id]||(records[r.frame_id]={frame_id:r.frame_id,image_sha256:r.image_sha256,status:'pending',objects:[]});}
+function persist(){try{localStorage.setItem(storageKey,JSON.stringify({records,reviewer:document.getElementById('reviewer').value}));}catch(e){document.getElementById('notice').textContent='浏览器未允许本地暂存，请及时导出记录。';}}
+function drawPolygon(p,color,closed){if(!p.length)return;ctx.strokeStyle=color;ctx.lineWidth=2;ctx.beginPath();ctx.moveTo(p[0][0],p[0][1]);for(let v of p.slice(1))ctx.lineTo(v[0],v[1]);if(closed)ctx.closePath();ctx.stroke();}
+function draw(){if(!loaded)return;ctx.clearRect(0,0,canvas.width,canvas.height);ctx.drawImage(image,0,0);for(let obj of record().objects)drawPolygon(obj.polygon,'#00f2ac',true);drawPolygon(points,'#ffbe35',false);document.getElementById('objects').textContent='已保存对象：'+record().objects.map((o,i)=>(i+1)+'. '+o.visibility+'（'+o.polygon.length+'点）').join('；');}
+function show(){loaded=false;points=[];const r=item();canvas.width=r.width;canvas.height=r.height;document.getElementById('meta').textContent=r.campaign+' / '+r.split+(r.source_excluded?' / 原来源已排除，仅供诊断':'');document.getElementById('status').value=record().status;document.getElementById('progress').textContent=(index+1)+' / '+PACKAGE.items.length+' 帧，已复核 '+Object.values(records).filter(r=>r.status!=='pending').length;image.onload=()=>{loaded=true;draw();};image.onerror=()=>{document.getElementById('notice').textContent='原图副本无法加载；请不要给该帧编造标签。';};image.src=r.image;}
+canvas.addEventListener('click',e=>{if(!loaded)return;const b=canvas.getBoundingClientRect();points.push([Math.max(0,Math.min(canvas.width-1,(e.clientX-b.left)*canvas.width/b.width)),Math.max(0,Math.min(canvas.height-1,(e.clientY-b.top)*canvas.height/b.height))]);draw();});
+document.getElementById('savePolygon').onclick=()=>{if(points.length<3){alert('至少三个轮廓顶点。');return;}record().objects.push({polygon:points.map(v=>[...v]),visibility:document.getElementById('visibility').value});record().status='reviewed';document.getElementById('status').value='reviewed';points=[];persist();draw();};
+document.getElementById('undo').onclick=()=>{points.pop();draw();};document.getElementById('clear').onclick=()=>{points=[];draw();};
+document.getElementById('remove').onclick=()=>{record().objects.pop();if(!record().objects.length)record().status='pending';document.getElementById('status').value=record().status;persist();draw();};
+document.getElementById('status').onchange=e=>{if(e.target.value==='no_visible_objects'&&record().objects.length){alert('已有对象，请先删除对象或修改帧结论。');e.target.value=record().status;return;}record().status=e.target.value;persist();};
+document.getElementById('prev').onclick=()=>{persist();index=Math.max(0,index-1);show();};document.getElementById('next').onclick=()=>{persist();index=Math.min(PACKAGE.items.length-1,index+1);show();};
+document.getElementById('reviewer').onchange=persist;
+document.getElementById('export').onclick=()=>{let name=document.getElementById('reviewer').value.trim();if(!name){alert('请填写复核者身份。');return;}let frames=Object.values(records).filter(r=>r.status!=='pending');if(!frames.length){alert('还没有已复核帧。');return;}if(frames.some(r=>r.status==='reviewed'&&!r.objects.length)){alert('“已复核可见对象”需要轮廓；请修正无对象的记录。');return;}let value={schema:'visible-interface-review-v1',reviewer:name,exported_at:new Date().toISOString(),package_sha256:PACKAGE.package_sha256,frames};let blob=new Blob([JSON.stringify(value,null,2)],{type:'application/json'}),url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;a.download='visible-interface-annotations.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);persist();};
+show();
+</script></html>

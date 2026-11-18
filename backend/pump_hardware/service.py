@@ -8,7 +8,7 @@ from . import protocol
 from .client import CommandMismatchError, FrameParseError, NoReplyError, PumpClient
 from .config import PumpHardwareConfig, SerialConfig
 from ..device_lock import DeviceLockError
-from .invariants import effective_q1_q2_gap, q1_is_at_least_twice_q2
+from .invariants import effective_q1_q2_gap, q1_is_strictly_above_q2
 from .models import (
     ChannelParams,
     FlowUpdateResult,
@@ -902,9 +902,9 @@ class PumpHardwareService:
                 reason=reason,
             )
         min_gap = effective_q1_q2_gap(self.runtime_config.min_q1_q2_gap)
-        if not q1_is_at_least_twice_q2(q1, q2):
+        if not q1_is_strictly_above_q2(q1, q2, min_gap):
             reason = (
-                "拒绝泵流量更新：油相 Q1 必须大于等于水相 Q2 的 2 倍；"
+                "拒绝泵流量更新：油相 Q1 必须高于水相 Q2 并满足编码余量；"
                 f"当前 q1={float(q1):.6f}, q2={float(q2):.6f}"
             )
             self.log(f"[PUMP][UPDATE][REJECT] {reason}")
@@ -949,10 +949,10 @@ class PumpHardwareService:
         if (
             encoded_q1 is None
             or encoded_q2 is None
-            or not q1_is_at_least_twice_q2(encoded_q1, encoded_q2)
+            or not q1_is_strictly_above_q2(encoded_q1, encoded_q2, min_gap)
         ):
             reason = (
-                "拒绝泵流量更新：编码后的泵参数不能保持油相 Q1 大于等于水相 Q2 的 2 倍；"
+                "拒绝泵流量更新：编码后的泵参数不能保持油相 Q1 高于水相 Q2 及编码余量；"
                 f"encoded_q1={encoded_q1}, encoded_q2={encoded_q2}, min_gap={min_gap:.6f}"
             )
             self.log(f"[PUMP][UPDATE][REJECT] {reason}")
@@ -976,6 +976,10 @@ class PumpHardwareService:
         # This pump accepts WSP readback while running, but the new infusion
         # rate is latched only by a subsequent start. Never treat a successful
         # parameter echo or a still-running RSE as proof of the new flow.
+        stop_call_started = time.monotonic()
+        restart_call_started = None
+        restart_verified_at = None
+        parameters_verified_at = None
         try:
             stopped = self.stop_system_and_verify()
         except Exception as exc:
@@ -988,7 +992,9 @@ class PumpHardwareService:
                 reason=reason, safe_stop_verified=False,
                 command_started_monotonic=transaction_started,
                 readback_completed_monotonic=time.monotonic(),
+                stop_call_started_monotonic=stop_call_started,
             )
+        stop_verified_at = time.monotonic()
         self.log("[PUMP][UPDATE][STOPPED] 停泵回读通过，开始写参数")
 
         # A Q2-only step should not spend several serial round trips rewriting
@@ -1077,12 +1083,15 @@ class PumpHardwareService:
         still_running = False
         run_state_error = None
         if q1_ok and q2_ok:
+            parameters_verified_at = time.monotonic()
+            restart_call_started = time.monotonic()
             try:
                 restarted = self.start_infusion_and_verify([1, 2])
             except Exception as exc:
                 restarted = PumpOperationResult(ok=False, error=f"重新启动异常: {exc!r}")
             still_running = bool(restarted.ok)
             if still_running:
+                restart_verified_at = time.monotonic()
                 self.log("[PUMP][UPDATE][RESTARTED] 新参数写入后重新启动，运行态回读通过")
             else:
                 run_state_error = restarted.reason or restarted.error or "重新启动未核验"
@@ -1167,6 +1176,11 @@ class PumpHardwareService:
                 safe_stop_verified=safe_stop_verified,
                 stop_verified_before_write=True,
                 restart_verified=False,
+                stop_call_started_monotonic=stop_call_started,
+                stop_verified_monotonic=stop_verified_at,
+                parameters_verified_monotonic=parameters_verified_at,
+                restart_call_started_monotonic=restart_call_started,
+                restart_verified_monotonic=restart_verified_at,
                 command_started_monotonic=transaction_started,
                 readback_completed_monotonic=time.monotonic(),
             )
@@ -1185,6 +1199,11 @@ class PumpHardwareService:
             safe_stop_verified=False,
             stop_verified_before_write=True,
             restart_verified=True,
+            stop_call_started_monotonic=stop_call_started,
+            stop_verified_monotonic=stop_verified_at,
+            parameters_verified_monotonic=parameters_verified_at,
+            restart_call_started_monotonic=restart_call_started,
+            restart_verified_monotonic=restart_verified_at,
             command_started_monotonic=transaction_started,
             readback_completed_monotonic=time.monotonic(),
         )

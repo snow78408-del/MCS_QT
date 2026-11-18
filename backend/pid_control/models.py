@@ -91,6 +91,10 @@ class PIDInput:
     pump_response_delay_ms: float = 0.0
     # Optional integration horizon; dt remains the real derivative time base.
     integration_dt: float | None = None
+    # Independently estimated noise of this source-time window mean, in um.
+    # None preserves the legacy CV/residual estimator. Never infer this by
+    # treating repeated camera frames as independent droplet measurements.
+    measurement_mean_noise_um: float | None = None
 
 
 @dataclass(slots=True)

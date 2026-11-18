@@ -26,6 +26,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, fields
 import math
+import hashlib
 
 import cv2
 import numpy as np
@@ -81,6 +82,7 @@ TRACE_SUMMARY_KEYS = (
     "minimum_raw_outline_contrast",
     "phase_diagnostics",
     "phase_size_rejected",
+    "reviewed_recognition",
 )
 """可从 trace 落盘的判据量。其余键含 numpy 数组，只供进程内诊断。"""
 
@@ -692,6 +694,7 @@ def measure_generation_plugs(
     wall_consistency: dict | None = None,
     localization=None,
     trace: dict | None = None,
+    reviewed_measurement: dict | None = None,
 ) -> PlugMeasurement:
     """在扶正后的**全分辨率**图上测量生成区柱塞，并附带完整标尺与几何元数据。
 
@@ -796,8 +799,35 @@ def measure_generation_plugs(
         if int(consistency.get("verified_frame_id", -1)) != int(frame_evidence.frame_id):
             return PlugMeasurement(valid=False, reason="wall_verification_frame_mismatch", **base)
 
+    if reviewed_measurement is not None:
+        reviewed = reviewed_measurement
+        if (reviewed.get('source_frame_sha256') != hashlib.sha256(image.tobytes()).hexdigest()
+                or reviewed.get('source_shape') != list(image.shape)
+                or reviewed.get('frame_id') != frame_evidence.frame_id
+                or reviewed.get('hardware_frame_id') != frame_evidence.hardware_frame_id
+                or reviewed.get('capture_monotonic') != frame_evidence.capture_monotonic):
+            return PlugMeasurement(valid=False, reason='reviewed_source_frame_mismatch', **base)
+        original_walls = reviewed.get('walls', [])
+        if len(original_walls) != 2:
+            return PlugMeasurement(valid=False, reason='reviewed_source_geometry_mismatch', **base)
+        for position in (.25 * width, .5 * width, .75 * width):
+            reviewed_positions = np.sort(_line_y_at(original_walls, position, width, height))
+            current_positions = np.sort(_line_y_at(list(wall_lines), position, width, height))
+            if np.max(abs(reviewed_positions - current_positions)) > 1e-4:
+                return PlugMeasurement(valid=False, reason='reviewed_source_geometry_mismatch', **base)
+        ratios = np.asarray(reviewed.get('length_width_ratios', []), dtype=float)
+        flags = reviewed.get('complete_flags', [])
+        if (ratios.ndim != 1 or not np.isfinite(ratios).all() or np.any(ratios <= 0)
+                or len(flags) != len(ratios) or any(type(flag) is not bool for flag in flags)):
+            return PlugMeasurement(valid=False, reason='reviewed_size_contract_invalid', **base)
+        correction = reviewed.get('volume_correction', 1.)
+        if isinstance(correction, bool) or not math.isfinite(correction) or correction <= 0:
+            return PlugMeasurement(valid=False, reason='reviewed_size_contract_invalid', **base)
     duct, depth_px = _duct_evidence(
-        detector, scale=scale, width_px=float(separation) if separation else 0.0,
+        # Reviewed models infer source L/W and have no legacy detector duct
+        # configuration. Physical scale/depth/wall evidence remains mandatory.
+        object() if reviewed_measurement is not None else detector,
+        scale=scale, width_px=float(separation) if separation else 0.0,
         duct_depth_um=duct_depth_um, duct_depth_source=duct_depth_source,
         duct_depth_validated=duct_depth_validated,
     )
@@ -815,13 +845,27 @@ def measure_generation_plugs(
     axes = rectified_axes(gray.shape[:2])
     base["axes"] = axes
 
-    detected, trace = detect_rectified_generation_plugs(
-        gray, detector=detector, trace=trace, outer_observation=outer_gray)
+    if reviewed_measurement is None:
+        detected, trace = detect_rectified_generation_plugs(
+            gray, detector=detector, trace=trace, outer_observation=outer_gray)
+        lengths = tuple(float(v) for v in detected.plug_lengths_px)
+        flags = tuple(bool(v) for v in detected.diameter_valid)
+    else:
+        lengths = tuple(float(ratio * separation) for ratio in ratios)
+        flags = tuple(flags)
+        trace = dict(trace or {}, reviewed_recognition=dict(
+            model_calls=reviewed_measurement.get('model_calls', {}),
+            interval_source=reviewed_measurement.get('interval_source'),
+            source_frame_sha256=reviewed_measurement['source_frame_sha256'],
+            source_length_width_ratios=ratios.tolist(),
+            within_frame_size_consensus=reviewed_measurement.get('within_frame_size_consensus'),
+            length_coordinates='source axial L/W times current source inner-wall separation'))
+        trace['reviewed_recognition']['volume_correction'] = correction
     base["detection_trace"] = trace
-    lengths = tuple(float(v) for v in detected.plug_lengths_px)
-    flags = tuple(bool(v) for v in detected.diameter_valid)
     base.update(plug_lengths_px=lengths, complete_plug_flags=flags,
                 rectified_preview=rectified)
+    if reviewed_measurement is not None and not lengths:
+        return PlugMeasurement(valid=False, reason='reviewed_phase_or_completeness_unresolved', **base)
 
     if duct.detector_geometry_consistent is False:
         # 检测已经跑完，像素域候选保留在 base 里。几何不一致作废的是**物理结论**，
@@ -835,7 +879,8 @@ def measure_generation_plugs(
         for length in lengths:
             try:
                 values.append(equivalent_sphere_diameter_px(
-                    length, float(depth_px), float(separation)))
+                    length, float(depth_px), float(separation),
+                    correction=correction if reviewed_measurement is not None else 1.))
             except ValueError:
                 continue
         diameters = tuple(values)

@@ -57,6 +57,7 @@ CSV_FIELDS: tuple[str, ...] = (
     "plug_lengths_um",
     "equivalent_diameters_px",
     "equivalent_diameters_um",
+    "complete_plug_flags",
     "accepted",
 )
 
@@ -201,6 +202,7 @@ def row_from_payload(packet: FramePacket, phase: PhaseSpec, payload: dict[str, A
             f"{v:.3f}" for v in payload.get("equivalent_diameters_px", [])),
         "equivalent_diameters_um": "|".join(
             f"{v:.3f}" for v in payload.get("equivalent_diameters_um", [])),
+        "complete_plug_flags": "|".join(str(bool(value)) for value in payload.get('complete_plug_flags', [])),
         "accepted": accepted,
     }
 
@@ -390,6 +392,17 @@ def _truthy(value: Any) -> bool:
     return str(value).strip().lower() == "true"
 
 
+def _accepted_size_values(row: dict) -> list[float]:
+    values = [float(value) for value in str(row['equivalent_diameters_um']).split('|') if value]
+    recorded_flags = row.get('complete_plug_flags', '')
+    if not recorded_flags:
+        return values
+    flags = str(recorded_flags).split('|')
+    if len(flags) != len(values) or any(flag.strip().lower() not in {'true', 'false'} for flag in flags):
+        raise ValueError('Recorded size inclusion flags must match the raw diameter observations')
+    return [value for value, flag in zip(values, flags) if _truthy(flag)]
+
+
 def _finite_positive(value: Any) -> float | None:
     try:
         parsed = float(value)
@@ -531,7 +544,7 @@ def analyse_steady(path: Path, *, window_s: float = 120.0, cadence_s: float = 10
         sample_times: list[float] = []
         sample_values: list[float] = []
         for row in accepted:
-            values = [float(v) for v in str(row["equivalent_diameters_um"]).split("|") if v]
+            values = _accepted_size_values(row)
             if not values:
                 continue
             moment = float(row["capture_monotonic"]) - origin

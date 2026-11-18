@@ -39,8 +39,11 @@ class OrchestratorConfig:
     response_guard_retry_step: float = 1.0
     response_guard_retry_budget: float = 4.0
     calibration_unstable_timeout_s: float = 180.0
+    pid_recovery_enabled: bool = False
 
     def __post_init__(self) -> None:
+        if not isinstance(self.pid_recovery_enabled, bool):
+            raise ValueError("pid_recovery_enabled must be boolean")
         for name in (
             "response_guard_tolerance_um", "response_guard_recovery_s",
             "response_guard_timeout_s", "response_guard_retry_step",

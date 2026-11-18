@@ -14,11 +14,21 @@ dependencies = [
     "opencv-python>=4.8",
     "pyserial>=3.5",
     "PySide6>=6.8",
+    "ultralytics==8.4.213",
+    "torch>=2.14,<3",
+    "torchvision>=0.29,<0.30",
+    "transformers==5.20.2",
+    "pillow>=12,<13",
 ]
 
 [project.optional-dependencies]
 research-optimization = [
     "botorch==0.18.1",
+]
+research-library = [
+    "torch>=2.14,<3",
+    "do-mpc==5.1.2",
+    "casadi==3.7.2",
 ]
 offline-analysis = [
     "matplotlib>=3.7",

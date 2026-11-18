@@ -1,0 +1,15 @@
+{
+  "annotation": "Assistant visual centre checks on raw images before candidate overlay; approximate centres only, not user-certified phase/endpoint truth.",
+  "cases": [
+    {"hardware_frame_id":12694,"centres_px":[65,195,325],"ignore_centres_above":425},
+    {"hardware_frame_id":13994,"centres_px":[50,180,310],"ignore_centres_above":410},
+    {"hardware_frame_id":14994,"centres_px":[120,245,375]},
+    {"hardware_frame_id":17992,"centres_px":[60,185,310,437]},
+    {"hardware_frame_id":18992,"centres_px":[50,165,285,405]},
+    {"hardware_frame_id":22992,"centres_px":[110,225,345],"ignore_centres_below":40},
+    {"hardware_frame_id":23992,"centres_px":[125,235,355],"ignore_centres_below":50},
+    {"hardware_frame_id":24992,"centres_px":[170,280,395],"ignore_centres_below":100},
+    {"hardware_frame_id":25992,"centres_px":[160,265,380],"ignore_centres_below":95},
+    {"hardware_frame_id":26992,"centres_px":[210,325,440],"ignore_centres_below":150}
+  ]
+}

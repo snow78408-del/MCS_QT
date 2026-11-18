@@ -28,7 +28,7 @@ def encoded_neighborhood(current: Sequence[float], desired: Sequence[float],
     """Nearest encoded requests and edge candidates inside the actual step box.
 
     RSP profiles define a reciprocal time grid. A fixed decimal rounding rule
-    is wrong at high flow, and independently rounded channels can break Q1>=2Q2.
+    is wrong at high flow, and independently rounded channels can violate the oil/water safety gap.
     """
     if len(profiles)!=2 or not domain.contains(current) or not domain.contains(desired):
         raise ValueError('two verified profiles and feasible flows required')

@@ -3,13 +3,15 @@ from __future__ import annotations
 import copy
 import json
 import math
+import sqlite3
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import asdict, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from statistics import median, mean, stdev
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 from ..disturbance_model import DisturbanceModelConfig, DisturbanceModelService
 from ..optimization import BayesianOptimizationConfig, OptimizationObservation, SafeBayesianOptimizer
@@ -36,7 +38,9 @@ from ..pump_hardware.models import FlowUpdateResult
 from ..pump_hardware.service import FlowReadbackUnavailableError
 from ..pump_hardware.invariants import effective_q1_q2_gap, q1_is_strictly_above_q2
 from . import calibration_windows
+from .cycle_timing import ControlCycleTiming, require_dispatch_time
 from .target_workflow import target_workflow_status
+from .private_chip import PrivateChipWorkflow
 from .config import OrchestratorConfig
 from .drift import DriftSupervisor
 from .feedback_hold import FeedbackHold
@@ -77,8 +81,10 @@ class OrchestratorService:
         pid_config: PIDConfig | None = None,
         disturbance_service: DisturbanceModelService | None = None,
         disturbance_config: DisturbanceModelConfig | None = None,
+        model_library_path: str | Path | None = None,
     ) -> None:
         self._log = logger or (lambda _msg: None)
+        self._private_chip_workflow = PrivateChipWorkflow(model_library_path)
 
         if vision_adapter is not None:
             self.vision_service = vision_service
@@ -160,7 +166,11 @@ class OrchestratorService:
             last_update_reason="",
         )
         self._control: ControlSnapshot | None = None
-        self._pid_data_recorder = PIDSessionRecorder()
+        self._pid_data_recorder = PIDSessionRecorder(
+            recovery_directory=(
+                ensure_user_subdir("recovery") / "pid" if getattr(self.runtime, "pid_recovery_enabled", False) else None
+            ),
+        )
         self._message = ""
         self._error = ""
 
@@ -197,7 +207,7 @@ class OrchestratorService:
         self._refresh_pump_channels(communication_ok=False, error="not connected")
 
     def _safety_stop_pump(self) -> bool:
-        if not self._is_realtime_mode():
+        if not self._is_realtime_mode() and not self._pump_state.running:
             return True
         try:
             result = self.pump_service.stop_system_and_verify()
@@ -422,6 +432,7 @@ class OrchestratorService:
 
     def close_background_services(self) -> None:
         """Flush persistent queues and stop bounded background workers."""
+        self._pid_data_recorder.close_recovery()
         self.disturbance_service.close()
 
     def _is_realtime_mode(self) -> bool:
@@ -1528,10 +1539,111 @@ class OrchestratorService:
             saved_path=saved["path"],
             measurements_path=saved["measurements_path"],
         )
+        workflow = getattr(self, "_private_chip_workflow", None)
+        if workflow is not None:
+            try:
+                archived = workflow.archive_calibration(result, saved)
+                if archived is not None:
+                    saved["private_library_archive"] = archived
+            except (ValueError, OSError, sqlite3.Error) as exc:
+                # Saving the calibration succeeded; expose the separate archive failure.
+                saved["private_library_archive_error"] = str(exc)
+                self._log(f"[PRIVATE_CHIP][ARCHIVE_ERROR] {exc}")
         return saved
+
+    def _private_chip_action(self, method: str, *args) -> dict:
+        with self._lock:
+            if self._state not in {SystemState.IDLE, SystemState.CONFIGURED, SystemState.VIDEO_READY,
+                                   SystemState.INITIALIZED, SystemState.STOPPED, SystemState.ERROR}:
+                raise RuntimeError("请先停止控制或辨识，再修改私库／准备控制模型")
+            if self._start_in_progress or self._plant_calibration_in_progress:
+                raise RuntimeError("设备流程正在切换，暂不能修改私库")
+            generation = self._lifecycle_generation
+            previous = self._private_chip_workflow.snapshot()
+            self._start_in_progress = True
+        try:
+            result = getattr(self._private_chip_workflow, method)(*args)
+            with self._lock:
+                if generation != self._lifecycle_generation:
+                    self._private_chip_workflow.restore_status(previous)
+                    raise RuntimeError("模型库操作期间设备流程已变化；归档结果保留，请重新刷新状态")
+                if (method in {'create','select'}
+                        and result.get('status',{}).get('context_key') != previous.get('context_key')
+                        and callable(getattr(self.vision_service,'invalidate_reviewed_recognition',None))):
+                    self.vision_service.invalidate_reviewed_recognition('current private chip or measurement context changed')
+            return result
+        finally:
+            with self._lock:
+                self._start_in_progress = False
+
+    def get_private_chip_catalog(self) -> dict:
+        """Call from a worker; snapshot polling does not open the database."""
+        return self._private_chip_action("catalog")
+
+    def create_private_chip(self, context: dict) -> dict:
+        from ..pid_control.model_library import ChipContext
+
+        values = dict(context)
+        if values.get("geometry") is not None:
+            values["geometry"] = tuple(values["geometry"])
+        return self._private_chip_action("create", ChipContext(**values))
+
+    def select_private_chip(self, context_key: str) -> dict:
+        return self._private_chip_action("select", context_key)
+
+    def import_private_chip_experiments(self, path: str) -> dict:
+        return self._private_chip_action("import_records", path)
+
+    def differentiate_private_chip(self, campaign_path: str) -> dict:
+        """Worker-side shared framework plus private responses; no device discovery."""
+        return self._private_chip_action("import_dynamic_campaign", campaign_path)
+
+    def apply_private_recognition_profile(self, path: str) -> dict:
+        """Worker API: bind reviewed recognition to this chip without opening devices."""
+        with self._lock:
+            if (self._state not in {SystemState.IDLE,SystemState.CONFIGURED,SystemState.VIDEO_READY,
+                                   SystemState.INITIALIZED,SystemState.STOPPED,SystemState.ERROR}
+                    or self._start_in_progress or self._plant_calibration_in_progress):
+                raise RuntimeError('请先停止控制或辨识，再应用本片识别模型')
+            generation = self._lifecycle_generation
+            self._start_in_progress = True
+        try:
+            prepared = self.vision_service.prepare_reviewed_recognition(path)
+            chip = self._private_chip_workflow.snapshot().get('chip_id')
+            if prepared['profile']['chip_id'] != chip:
+                raise ValueError('识别配置与当前私库芯片不同')
+            with self._lock:
+                if generation != self._lifecycle_generation:
+                    raise RuntimeError('加载识别模型期间设备流程已变化，请重新应用')
+                self.vision_service.install_reviewed_recognition(prepared)
+            return dict(status=self._private_chip_workflow.snapshot(),recognition_profile=path,
+                        model_sources=prepared['binding']['sources'],hardware_started=False)
+        finally:
+            with self._lock:
+                self._start_in_progress = False
+
+    def assess_private_chip(self) -> dict:
+        return self._private_chip_action("assess")
+
+    def export_private_chip_preparation(self, path: str, start_flows=None) -> dict:
+        return self._private_chip_action("export_preparation", path, start_flows)
+
+    def preview_private_chip_survey(self, config: dict, resume_path: str = "") -> dict:
+        """Worker-side numerical preview; never opens hardware."""
+        return self._private_chip_action("prepare_survey", config, resume_path)
+
+    def run_private_chip_survey(self, config: dict, resume_path: str = "", expected_campaign_id: str = "") -> dict:
+        from .chip_survey_live import run_private_survey
+        return run_private_survey(self, config, resume_path, expected_campaign_id)
+
+    def get_private_chip_survey_status(self) -> dict:
+        with self._lock:
+            return copy.deepcopy(getattr(self, "_private_survey_status", {"status": "idle"}))
 
     def configure(self, system_config: SystemConfig) -> None:
         with self._lock:
+            if self._start_in_progress:
+                raise RuntimeError("another workflow operation is in progress")
             state = self._state
         if state not in {
             SystemState.IDLE,
@@ -1888,6 +2000,64 @@ class OrchestratorService:
                 f"当前 Q1={float(q1):.6f}, Q2={float(q2):.6f}"
             )
 
+    @contextmanager
+    def _pump_diagnostic_session(
+        self, *, port: str, address: int, baudrate: int, parity: str,
+    ) -> Iterator[int]:
+        port = str(port or "").strip().upper()
+        address, baudrate = int(address), int(baudrate)
+        parity = str(parity or "E").strip().upper()
+        if not port:
+            raise ValueError("泵串口号不能为空")
+        if not 1 <= address <= 31 or baudrate <= 0:
+            raise ValueError("泵地址或波特率无效")
+        if parity not in {"E", "N"}:
+            raise ValueError("校验位仅支持 E 或 N")
+        with self._lock:
+            if self._state in {
+                SystemState.INITIALIZING, SystemState.CALIBRATING, SystemState.OPTIMIZING,
+                SystemState.STABILIZING, SystemState.RUNNING, SystemState.STOPPING,
+            } or self._start_in_progress or self._plant_calibration_in_progress:
+                raise RuntimeError("设备流程正在运行或切换，请先停止后再读写泵机")
+            if self._pump_state.running or not self._safety.snapshot().stop_verified:
+                raise RuntimeError("请先确认安全停泵，再读写泵机")
+            generation = self._lifecycle_generation
+            self._start_in_progress = True
+        try:
+            serial_cfg = self.pump_service.serial_config
+            serial_cfg.port, serial_cfg.address = port, address
+            serial_cfg.baudrate, serial_cfg.parity = baudrate, parity
+            yield generation
+            with self._lock:
+                if generation != self._lifecycle_generation:
+                    raise RuntimeError("泵机读写期间设备流程已变化，请重新核验")
+        finally:
+            with self._lock:
+                self._start_in_progress = False
+
+    def read_pump_configuration(
+        self, *, port: str, address: int, baudrate: int, parity: str,
+    ) -> dict[str, Any]:
+        """Probe and read pump settings from a worker under workflow exclusion."""
+        with self._pump_diagnostic_session(port=port, address=address, baudrate=baudrate, parity=parity):
+            service = self.pump_service
+            service.disconnect()
+            state = service.connect_and_probe()
+            connected = bool(state.comm_established)
+            run_state = service.read_rse() if connected else None
+            if run_state is not None and run_state.ok and run_state.parsed_reply is not None:
+                observed = run_state.parsed_reply
+                with self._lock:
+                    self._pump_state.running = bool(observed.system_running or any(observed.channel_running))
+            return {
+                "recognized_as_pump": connected,
+                "connection": asdict(state),
+                "system_setup": asdict(service.read_rss()) if connected else None,
+                "run_state": asdict(run_state) if run_state is not None else None,
+                "channels": {str(ch): asdict(service.read_rsp(ch)) for ch in (1, 2, 3, 4)} if connected else {},
+                "connected_parity": service.client.connected_parity,
+            }
+
     def run_pump_interaction_test(
         self,
         *,
@@ -1900,20 +2070,11 @@ class OrchestratorService:
     ) -> dict[str, Any]:
         """Exercise pump communication without initializing camera/control."""
         self._require_valid_phase_flows(q1, q2)
-        serial_cfg = self.pump_service.serial_config
-        serial_cfg.port = str(port or "").strip().upper()
-        serial_cfg.address = int(address)
-        serial_cfg.baudrate = int(baudrate)
-        serial_cfg.parity = str(parity or "E").strip().upper()
-        if not serial_cfg.port:
-            raise ValueError("泵串口号不能为空")
-        if serial_cfg.parity not in {"E", "N"}:
-            raise ValueError("校验位仅支持 E 或 N")
-        if float(q1) <= 0.0 or float(q2) <= 0.0:
-            raise ValueError("Q1 和 Q2 必须大于 0")
-        if self._state in {SystemState.OPTIMIZING, SystemState.STABILIZING, SystemState.RUNNING}:
-            raise RuntimeError("系统正在运行，不能执行泵机交互测试")
+        with self._pump_diagnostic_session(port=port, address=address, baudrate=baudrate, parity=parity) as generation:
+            return self._run_pump_interaction_test(q1, q2, generation)
 
+    def _run_pump_interaction_test(self, q1: float, q2: float, generation: int) -> dict[str, Any]:
+        serial_cfg = self.pump_service.serial_config
         steps: list[dict[str, Any]] = []
         start_attempted = False
         stop_verified = False
@@ -1955,6 +2116,11 @@ class OrchestratorService:
             # A connected start command can have taken effect even when its
             # verification reply is lost. Always protectively stop it unless
             # a verified stop has already completed.
+            with self._lock:
+                if generation != self._lifecycle_generation:
+                    raise RuntimeError("泵机交互测试启动已取消")
+                # A lost start reply leaves the physical pump state uncertain.
+                self._pump_state.running = True
             start_attempted = True
             start_result = self.pump_service.start_infusion_and_verify([1, 2])
             infusion_started = bool(start_result.ok)
@@ -1975,6 +2141,7 @@ class OrchestratorService:
             stop_ok = bool(stop_result.ok)
             if stop_ok:
                 stop_verified = True
+                self._pump_state.running = False
             record(
                 "关闭灌注",
                 stop_ok,
@@ -1988,8 +2155,12 @@ class OrchestratorService:
             }
         finally:
             if start_attempted and not stop_verified:
+                self._pump_state.running = True
                 try:
                     emergency_stop = self.pump_service.stop_system_and_verify()
+                    if emergency_stop.ok:
+                        self._pump_state.running = False
+                        stop_verified = True
                     record(
                         "异常保护停止",
                         bool(emergency_stop.ok),
@@ -1997,6 +2168,10 @@ class OrchestratorService:
                     )
                 except Exception as exc:
                     record("异常保护停止", False, str(exc))
+                if not stop_verified:
+                    reason = "泵机交互测试结束时尚未确认安全停泵"
+                    self._safety.trip(reason)
+                    self._set_state(SystemState.ERROR, error=reason)
 
     def _default_channel_params(self, channel: int, q: float) -> ChannelParams:
         return self.pump_service.channel_params_for_flow(channel, q)
@@ -2226,10 +2401,20 @@ class OrchestratorService:
             token, timeout_s=transaction_watchdog_s
         ):
             raise RuntimeError("pump update rejected by safety supervisor")
-        self._log_command_event(command_id, "dispatching")
         dispatched_at = time.monotonic()
+        cycle = getattr(self, '_active_control_cycle', None)
+        if cycle is not None:
+            try:
+                require_dispatch_time(cycle, dispatched_at)
+            except ValueError as exc:
+                cycle.update(actuation_on_time=False, rejection=str(exc))
+                raise _FlowCommandRejected(str(exc)) from exc
+        self._log_command_event(command_id, "dispatching")
         update_res = self.pump_service.update_flow_while_running(float(q1), float(q2))
         completed_at = time.monotonic()
+        if cycle is not None:
+            cycle.update(pump_started_monotonic=dispatched_at, pump_completed_monotonic=completed_at,
+                         actuation_on_time=completed_at <= cycle['actuation_deadline'], pump_verified=bool(update_res.ok))
         update_res.command_id = command_id
         if not getattr(update_res, "command_started_monotonic", 0.0):
             update_res.command_started_monotonic = dispatched_at
@@ -2334,6 +2519,17 @@ class OrchestratorService:
         return stop_ok
 
     def initialize_system(self) -> None:
+        with self._lock:
+            if self._start_in_progress:
+                raise RuntimeError("another workflow operation is in progress")
+            self._start_in_progress = True
+        try:
+            self._initialize_system_impl()
+        finally:
+            with self._lock:
+                self._start_in_progress = False
+
+    def _initialize_system_impl(self) -> None:
         with self._lock:
             cfg = self._cfg
             state = self._state
@@ -2829,7 +3025,7 @@ class OrchestratorService:
 
         self._pid_data_recorder.finish_session()
         self._loop_thread = None if thread_stopped else t
-        if stopped and thread_stopped:
+        if stopped and thread_stopped and not adapter_error:
             self._set_state(SystemState.STOPPED, message="stopped and pump stop verified")
             return
 
@@ -2843,6 +3039,20 @@ class OrchestratorService:
         reason = "; ".join(failures)
         self._safety.trip(reason)
         self._set_state(SystemState.ERROR, error=reason)
+
+    def get_shutdown_status(self) -> dict[str, Any]:
+        """Read shutdown readiness without I/O while cleanup workers finish."""
+        with self._lock:
+            reasons: list[str] = []
+            if not self._safety.snapshot().stop_verified or self._pump_state.running:
+                reasons.append("尚未确认安全停泵")
+            if self._loop_thread is not None and self._loop_thread.is_alive():
+                reasons.append("控制线程正在退出")
+            if self._start_in_progress or self._plant_calibration_in_progress:
+                reasons.append("设备或采集任务正在结束并归档")
+            if self._state != SystemState.STOPPED:
+                reasons.append(self._error or "停止流程尚未完成")
+            return {"ready": not reasons, "reasons": reasons}
 
     def get_pid_session_data_status(self) -> dict[str, Any]:
         return self._pid_data_recorder.status()
@@ -2952,6 +3162,10 @@ class OrchestratorService:
                         getattr(self, "_plant_calibration_experiment", {}) or {}
                     ),
                     drift_supervisor=self._get_drift_supervisor().status().to_dict(),
+                    private_chip_workflow=(
+                        self._private_chip_workflow.snapshot()
+                        if getattr(self, "_private_chip_workflow", None) is not None else None
+                    ),
                 )
             )
 
@@ -3219,8 +3433,12 @@ class OrchestratorService:
         wait = getattr(self.vision_service, "wait_for_control_batch", None)
         if cfg is None or not callable(request) or not callable(wait):
             raise RuntimeError("当前视觉服务不支持按帧批次控制")
-        request_id = request(cfg.control_capture_frames, cfg.control_analysis_frames)
         started = time.monotonic()
+        cycle = ControlCycleTiming.for_period(interval_s).deadlines(started)
+        configure_timing = getattr(self.vision_service, 'configure_control_cycle', None)
+        if callable(configure_timing):
+            configure_timing(cycle)
+        request_id = request(cfg.control_capture_frames, cfg.control_analysis_frames)
         self._log(f"[CONTROL][BATCH] id={request_id} capture={cfg.control_capture_frames} analyze={cfg.control_analysis_frames}")
         while not self._stop_event.is_set() and not self._pause_event.is_set():
             with self._lock:
@@ -3229,6 +3447,13 @@ class OrchestratorService:
             if not self._safety.heartbeat(token, timeout_s=self._control_heartbeat_timeout_s(interval_s)):
                 raise RuntimeError("frame batch lost its safety run token")
             rec = wait(request_id, timeout=0.1)
+            if time.monotonic() > cycle['review_deadline']:
+                cancel = getattr(self.vision_service, 'cancel_control_batch', None)
+                if callable(cancel):
+                    cancel()
+                self._last_control_cycle = dict(cycle, complete=False, reason='recognition_deadline_missed')
+                self._log('[CONTROL][CYCLE] ' + json.dumps(self._last_control_cycle))
+                return
             if rec.control_batch_id == request_id:
                 with self._lock:
                     if (generation != self._lifecycle_generation or self._state != SystemState.RUNNING
@@ -3237,6 +3462,7 @@ class OrchestratorService:
                 # The adapter holds this completed batch until the next request.
                 # The normal path still owns quality checks, PID and pump writes.
                 try:
+                    self._active_control_cycle = cycle
                     self.run_control_step()
                 except RuntimeError:
                     with self._lock:
@@ -3244,6 +3470,15 @@ class OrchestratorService:
                                 and self._state in {SystemState.PAUSED, SystemState.STOPPING, SystemState.STOPPED}):
                             return
                     raise
+                finally:
+                    self._active_control_cycle = None
+                    completed = time.monotonic()
+                    deadline = cycle['actuation_deadline'] if 'pump_started_monotonic' in cycle else cycle['solve_deadline']
+                    self._last_control_cycle = dict(cycle, completed_monotonic=completed,
+                        complete=completed <= deadline and cycle.get('actuation_on_time', True)
+                            and cycle.get('pump_verified', True)
+                            and bool(getattr(rec, 'valid_for_control', False)))
+                    self._log('[CONTROL][CYCLE] ' + json.dumps(self._last_control_cycle))
                 return
             if time.monotonic() - started > 120.0:
                 raise RuntimeError("采集/分析批次超过 120 秒未完成")

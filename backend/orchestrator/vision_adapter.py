@@ -173,11 +173,14 @@ class GenericVisionAdapter:
 
 
 class PipelineVisionService:
-    def __init__(self, logger: Callable[[str], None] | None = None) -> None:
+    def __init__(self, logger: Callable[[str], None] | None = None, *, recognition_backend: str = 'yolo_reviewed') -> None:
         from ..vision.service import VisionCameraService
 
         self._log = logger or (lambda _msg: None)
         self._pipeline = None
+        if recognition_backend not in ('yolo_reviewed','legacy'):
+            raise ValueError('Unknown recognition backend')
+        self._recognition_backend=recognition_backend
         self._camera_service = VisionCameraService(logger=self._log)
         self._video_source_type = "camera"
         self._video_source = "0"
@@ -221,6 +224,11 @@ class PipelineVisionService:
         self._process_worker: threading.Thread | None = None
         self._preview_worker: threading.Thread | None = None
         self._sampling_worker: threading.Thread | None = None
+        self._candidate_worker: threading.Thread | None = None
+        self._candidate_queue = queue.Queue(maxsize=64)
+        self._prepared_control_frames: dict[int, dict] = {}
+        self._candidate_failure: Exception | None = None
+        self._candidate_first_frame = 0
         # Preserve consecutive frames inside each motion-analysis batch. If the
         # detector falls behind, an entire old batch is replaced.
         self._frame_queue: queue.Queue[list[tuple[int, float, Any]]] = queue.Queue(
@@ -310,6 +318,8 @@ class PipelineVisionService:
             config.tracker.confirmation_window = 1
             config.tracker.confirmation_min_hits = 1
             self._pipeline = VisionPipeline(config, logger=self._log)
+            if self._recognition_backend=='yolo_reviewed':
+                self._pipeline.enable_default_recognition()
         return self._pipeline
 
     def wait_for_recognition_snapshot(
@@ -405,7 +415,15 @@ class PipelineVisionService:
         self._camera_service.set_mvs_sdk_path(sdk_path)
 
     def set_selected_backend(self, backend_name: str) -> None:
-        self._selected_backend = str(backend_name or "").strip()
+        value = str(backend_name or "").strip()
+        if value != self._selected_backend:
+            self.invalidate_reviewed_recognition('camera backend changed')
+        self._selected_backend = value
+
+    def invalidate_reviewed_recognition(self, reason: str) -> None:
+        if self._pipeline is not None:
+            with self._pipeline_lock:
+                self._pipeline.invalidate_reviewed_recognition(reason)
 
     def set_camera_parameters(self, parameters: dict[str, Any] | None) -> None:
         allowed = {"exposure", "gain", "frame_rate", "width", "height"}
@@ -414,7 +432,83 @@ class PipelineVisionService:
             if name not in allowed or value in (None, ""):
                 continue
             normalized[name] = value
+        if normalized != self._camera_parameters and self._pipeline is not None:
+            with self._pipeline_lock:
+                self._pipeline.invalidate_reviewed_recognition('camera exposure, gain or acquisition parameters changed')
         self._camera_parameters = normalized
+
+    def prepare_reviewed_recognition(self, profile_path: str) -> dict:
+        """Load immutable source bindings/weights before acquiring any device."""
+        import hashlib
+        import json
+        from pathlib import Path
+        from ..vision.model_bundle import load_reviewed_bundle
+        from ..vision.review_coordinates import bounded_channel_view
+        path = Path(profile_path)
+        profile = json.loads(path.read_text(encoding='utf-8-sig'))
+        if (profile.get('schema') != 'private-chip-recognition-profile-v1' or not profile.get('chip_id')
+                or profile.get('camera_parameters') != self._camera_parameters
+                or profile.get('camera_source') != self._video_source
+                or profile.get('camera_backend') != self._selected_backend):
+            raise ValueError('recognition profile requires chip identity and matching camera parameters')
+        sources = profile.get('source_sha256',{})
+        required = [profile['model_bundle'],profile['reference_image']]
+        if profile.get('artifact_mask'):required.append(profile['artifact_mask'])
+        if profile.get('endpoint_calibration'):required.append(profile['endpoint_calibration'])
+        if not all(p in sources for p in required) or any(
+                hashlib.sha256(Path(p).read_bytes()).hexdigest()!=v for p,v in sources.items()):
+            raise ValueError('recognition reference, mask or model bundle changed')
+        model,weights = load_reviewed_bundle(Path(profile['model_bundle']))
+        if profile.get('endpoint_calibration'):
+            from ..vision.endpoint_calibration import EndpointCalibration
+            from ..vision.calibrated_recognition import CalibratedRecognition
+            if profile.get('calibration_base_bundle_sha256')!=sources[profile['model_bundle']]:
+                raise ValueError('Private endpoint calibration must bind its exact base model bundle')
+            calibration=EndpointCalibration.load(profile['endpoint_calibration'])
+            model=CalibratedRecognition(model,calibration,context_id=profile['endpoint_calibration_context_id'])
+        direction = profile.get('flow_direction')
+        if direction is not None and (
+                direction not in ('left_to_right', 'right_to_left')
+                or direction != model.metadata.get('flow_direction')):
+            raise ValueError('recognition profile and model flow directions differ')
+        reference = cv2.imread(profile['reference_image'],0)
+        if reference is None:raise ValueError('recognition source image unreadable')
+        view,transform,_ = bounded_channel_view(reference,profile['walls'])
+        ignored = []
+        if profile.get('artifact_mask'):
+            mask = cv2.imread(profile['artifact_mask'],0)
+            if mask is None or mask.shape!=reference.shape:raise ValueError('artifact mask source dimensions differ')
+            mapped = cv2.warpPerspective(mask,transform,(view.shape[1],view.shape[0]),flags=cv2.INTER_NEAREST)
+            change=np.diff(np.r_[False,np.any(mapped>0,axis=0),False].astype(np.int8))
+            ignored=[[float(a),float(b)] for a,b in zip(np.flatnonzero(change==1),np.flatnonzero(change==-1))]
+        binding=dict(walls=profile['walls'],source_shape=reference.shape,ignored_ranges=ignored,
+                     sources={**sources,**weights,str(path):hashlib.sha256(path.read_bytes()).hexdigest()})
+        # Recheck after slow model loading, including the profile itself.
+        if any(hashlib.sha256(Path(p).read_bytes()).hexdigest()!=v for p,v in binding['sources'].items()):
+            raise ValueError('recognition profile sources changed during loading')
+        return dict(model=model,binding=binding,profile=profile,path=str(path))
+
+    def install_reviewed_recognition(self, prepared: dict) -> None:
+        """Atomic in-memory install; caller owns the stopped lifecycle check."""
+        with self._pipeline_lock:
+            pipeline=self._ensure_pipeline()
+            previous_direction = pipeline.config.metrics.flow_direction
+            direction = prepared['profile'].get('flow_direction')
+            if direction is not None:
+                if direction != prepared['model'].metadata.get('flow_direction'):
+                    raise ValueError('recognition profile and model flow directions differ')
+                pipeline.config.metrics.flow_direction = {
+                    'left_to_right': 'positive', 'right_to_left': 'negative',
+                }[direction]
+            try:
+                pipeline.configure_reviewed_recognition(prepared['model'],**prepared['binding'])
+            except Exception:
+                pipeline.config.metrics.flow_direction = previous_direction
+                raise
+            # The loaded profile defines the observation geometry used by the
+            # ordinary frame path, as well as the model's provenance binding.
+            pipeline.config.roi.enabled=True
+            pipeline.config.roi.wall_lines=[dict(w) for w in prepared['binding']['walls']]
 
     def set_run_context(self, session_id: str, generation: int) -> None:
         """Bind subsequently captured frames to one control run."""
@@ -537,6 +631,10 @@ class PipelineVisionService:
             f"control_interval_ms={pipeline.config.metrics.realtime_window_ms}"
         )
 
+    def configure_control_cycle(self, deadlines: dict[str, float]) -> None:
+        with self._lock:
+            self._configured_cycle_deadlines = dict(deadlines)
+
     def request_control_batch(self, capture_frames: int, analysis_frames: int) -> int:
         """Arm one fresh batch; the control worker requests the next after PID."""
         validate_control_batch(capture_frames, analysis_frames)
@@ -548,10 +646,13 @@ class PipelineVisionService:
             self._control_analysis_frames = analysis_frames
             self._control_batch_processed = 0
             self._control_batch_not_before = time.monotonic()
+            self._control_cycle_deadlines = dict(getattr(self, '_configured_cycle_deadlines', {}))
+            self._configured_cycle_deadlines = {}
             self._capture_batch.clear()
             self._next_analysis_batch_time = 0.0
             self._control_batch_assignments.clear()
             self._queued_batch_metadata.clear()
+            self._reset_candidate_cycle()
             while not self._frame_queue.empty():
                 try:
                     self._frame_queue.get_nowait()
@@ -568,12 +669,46 @@ class PipelineVisionService:
             self._capture_batch.clear()
             self._control_batch_assignments.clear()
             self._queued_batch_metadata.clear()
+            self._reset_candidate_cycle()
             while not self._frame_queue.empty():
                 try:
                     self._frame_queue.get_nowait()
                 except queue.Empty:
                     break
             self._recognition_condition.notify_all()
+
+    def _reset_candidate_cycle(self) -> None:
+        self._prepared_control_frames.clear()
+        self._candidate_failure = None
+        self._candidate_first_frame = 0
+        while True:
+            try:
+                self._candidate_queue.get_nowait()
+            except queue.Empty:
+                break
+
+    def _candidate_loop(self) -> None:
+        while not self._stop_event.is_set():
+            try:
+                request_id, frame_id, frame, metadata = self._candidate_queue.get(timeout=.05)
+            except queue.Empty:
+                continue
+            with self._lock:
+                if not self._control_batch_active or request_id != self._control_batch_id:
+                    continue
+            try:
+                prepared = self._process_visual_frame(
+                    frame, frame_id, self._acquisition_time(metadata), candidates_only=True)
+                with self._recognition_condition:
+                    if (request_id == self._control_batch_id and self._control_batch_active
+                            and frame_id >= self._candidate_first_frame):
+                        self._prepared_control_frames[frame_id] = prepared
+                        self._recognition_condition.notify_all()
+            except Exception as exc:
+                with self._recognition_condition:
+                    if request_id == self._control_batch_id and frame_id >= self._candidate_first_frame:
+                        self._candidate_failure = exc
+                        self._recognition_condition.notify_all()
 
     def wait_for_control_batch(self, request_id: int, timeout: float = 0.1) -> RecognitionSnapshot:
         with self._recognition_condition:
@@ -838,6 +973,8 @@ class PipelineVisionService:
         verify_walls_on_this_frame: bool = True,
         duct_depth_um: float | None = None,
         duct_depth_source: str | None = None,
+        reviewed_measurement: dict | None = None,
+        localization_evidence: dict | None = None,
     ) -> dict[str, Any] | None:
         """在原始帧上做生成区物理测量，并带上标尺、几何、帧身份与拒绝理由。
 
@@ -870,13 +1007,16 @@ class PipelineVisionService:
         if self._localization_enabled:
             # 同一帧只能观测一次：重复喂入同一张图会把“管内在变”抹成零变化，
             # 运动证据随即消失。调用方先观测过就复用它。
-            previous = self._last_localization_observation or {}
-            if int(previous.get("frame_id", -1)) != resolved_frame_id:
-                self.localize_parallel_walls(frame, frame_id=resolved_frame_id,
-                                            capture_monotonic=float(capture_monotonic))
-            localization_payload = self.current_wall_localization(
-                now_monotonic=float(capture_monotonic))
-            if localization_payload is not None:
+            if localization_evidence is not None:
+                localization_payload = localization_evidence
+            else:
+                previous = self._last_localization_observation or {}
+                if int(previous.get("frame_id", -1)) != resolved_frame_id:
+                    self.localize_parallel_walls(frame, frame_id=resolved_frame_id,
+                                                capture_monotonic=float(capture_monotonic))
+                localization_payload = self.current_wall_localization(
+                    now_monotonic=float(capture_monotonic))
+            if localization_payload:
                 from ..vision.parallel_walls import WallLocalization
 
                 localization = WallLocalization.from_geometry(
@@ -907,6 +1047,13 @@ class PipelineVisionService:
                 and str(wall_source) == "reused" and verify_walls_on_this_frame):
             consistency = verify_reused_walls(frame, selected_walls, frame_id=resolved_frame_id)
 
+        if reviewed_measurement is None and self._recognition_backend == 'yolo_reviewed':
+            with self._pipeline_lock:
+                recognized = self._ensure_pipeline().process_frame(
+                    frame, timestamp=float(capture_monotonic), current_wall_lines=selected_walls)
+            reviewed_measurement = self._reviewed_measurement_payload(
+                recognized, resolved_frame_id, int(hardware_frame_id))
+
         result = measure_generation_plugs(
             frame,
             detector=self._ensure_pipeline().detector,
@@ -936,6 +1083,7 @@ class PipelineVisionService:
             ),
             wall_source=str(wall_source if localization is None else "localized"),
             wall_consistency=consistency,
+            reviewed_measurement=reviewed_measurement,
         )
         payload = result.to_dict()
         payload["source"] = "vision_adapter.measure_generation_zone"
@@ -1346,6 +1494,8 @@ class PipelineVisionService:
 
     def prepare_video(self, video_source_type: str, video_source: str, pixel_to_micron: float) -> None:
         self.stop()
+        if (str(video_source_type or 'camera'),str(video_source)) != (self._video_source_type,self._video_source):
+            self.invalidate_reviewed_recognition('camera or video source changed')
         with self._lock:
             self._video_source_type = str(video_source_type or "camera")
             self._video_source = str(video_source or "0")
@@ -1452,6 +1602,7 @@ class PipelineVisionService:
             self._frame_queue = queue.Queue(maxsize=PROCESSING_BATCH_QUEUE_SIZE)
             self._preview_queue = queue.Queue(maxsize=PREVIEW_QUEUE_SIZE)
             self._sampling_queue = queue.Queue(maxsize=SAMPLING_QUEUE_SIZE)
+            self._reset_candidate_cycle()
             self._capture_batch = []
             self._analysis_batch_started_at = 0.0
             self._next_analysis_batch_time = 0.0
@@ -1468,6 +1619,9 @@ class PipelineVisionService:
             self._process_worker = threading.Thread(target=self._process_loop, name="vision-processing-loop", daemon=True)
             self._preview_worker = threading.Thread(target=self._preview_loop, name="vision-preview-loop", daemon=True)
             self._sampling_worker = threading.Thread(target=self._sampling_loop, name="vision-sampling-loop", daemon=True)
+            if self._recognition_backend == 'yolo_reviewed':
+                self._candidate_worker = threading.Thread(target=self._candidate_loop, name='vision-candidate-loop', daemon=True)
+                self._candidate_worker.start()
             self._worker.start()
             self._process_worker.start()
             self._preview_worker.start()
@@ -1475,6 +1629,8 @@ class PipelineVisionService:
 
     def stop(self) -> None:
         self._stop_event.set()
+        with self._recognition_condition:
+            self._recognition_condition.notify_all()
         # 定位证据与本次采集绑定：停止后不清空就可能被下一次会话的测量复用。
         self.reset_wall_localization()
         worker = self._worker
@@ -1482,13 +1638,20 @@ class PipelineVisionService:
             worker.join(timeout=1.0)
         process_worker = self._process_worker
         if process_worker is not None and process_worker.is_alive() and process_worker is not threading.current_thread():
-            process_worker.join(timeout=1.0)
+            process_worker.join(timeout=5.0)
+            if process_worker.is_alive():
+                raise RuntimeError('Control-cycle model review worker did not stop')
         preview_worker = self._preview_worker
         if preview_worker is not None and preview_worker.is_alive() and preview_worker is not threading.current_thread():
             preview_worker.join(timeout=1.0)
         sampling_worker = self._sampling_worker
         if sampling_worker is not None and sampling_worker.is_alive() and sampling_worker is not threading.current_thread():
             sampling_worker.join(timeout=1.0)
+        candidate_worker = self._candidate_worker
+        if candidate_worker is not None and candidate_worker.is_alive() and candidate_worker is not threading.current_thread():
+            candidate_worker.join(timeout=5.)
+            if candidate_worker.is_alive():
+                raise RuntimeError('Candidate detection worker did not stop')
         with self._lock:
             cap = self._cap
             self._cap = None
@@ -1496,6 +1659,8 @@ class PipelineVisionService:
             self._process_worker = None
             self._preview_worker = None
             self._sampling_worker = None
+            self._candidate_worker = None
+            self._reset_candidate_cycle()
         if cap is not None:
             cap.release()
         try:
@@ -1597,6 +1762,53 @@ class PipelineVisionService:
             return False, None, "本地视频读取结束"
         return True, frame, ""
 
+    @staticmethod
+    def _reviewed_measurement_payload(result, frame_id: int, hardware_frame_id: int) -> dict:
+        geometry = result.detection_geometry
+        reported = geometry.get('detector_reported', {})
+        recognition = reported.get('recognition_review', {})
+        ratios = recognition.get('source_channel_length_ratios')
+        if ratios is None:
+            span = float(geometry.get('channel_width_px') or 0.)
+            ratios = [float(length) / span for length in recognition.get('metric_lengths_px', [])] if span > 0 else []
+        return dict(
+            source_frame_sha256=geometry.get('source_frame_sha256'),
+            source_shape=geometry.get('source_shape'),
+            capture_monotonic=geometry.get('capture_monotonic'),
+            frame_id=frame_id,
+            hardware_frame_id=hardware_frame_id,
+            walls=geometry.get('recognition_walls', []),
+            length_width_ratios=ratios,
+            complete_flags=list(result.detections.diameter_valid) if recognition else [],
+            model_calls=recognition.get('model_calls', {}),
+            volume_correction=recognition.get('volume_correction', 1.),
+            interval_source=recognition.get('interval_source'),
+            within_frame_size_consensus=reported.get('within_frame_size_consensus'),
+        )
+
+    def _process_visual_frame(self, frame, frame_id: int, measurement_time: float, *, candidates_only: bool = False):
+        started = time.perf_counter()
+        with self._pipeline_lock:
+            wall_kwargs: dict[str, Any] = {}
+            geometry = None
+            if self._strict_detection_localization or (candidates_only and self._localization_enabled):
+                self.localize_parallel_walls(frame, frame_id=frame_id, capture_monotonic=measurement_time)
+                geometry = self.current_wall_localization(now_monotonic=measurement_time) or {}
+            if self._strict_detection_localization:
+                usable = geometry.get('status') == 'localized' and len(geometry.get('wall_lines', [])) == 2
+                wall_kwargs = dict(current_wall_lines=geometry['wall_lines'] if usable else [],
+                    wall_rejection_reason=str(geometry.get('reason', 'localization_not_ready')))
+            else:
+                with self._lock:
+                    self._try_channel_calibration(frame)
+            pipeline = self._ensure_pipeline()
+            operation = pipeline.prepare_frame if candidates_only else pipeline.process_frame
+            result = operation(frame, timestamp=measurement_time, **wall_kwargs)
+            if candidates_only:
+                result['localization_evidence'] = geometry
+                result['candidate_processing_ms'] = (time.perf_counter() - started) * 1000
+            return result
+
     def _snapshot_from_frame(
         self,
         frame,
@@ -1607,29 +1819,19 @@ class PipelineVisionService:
         frame_id: int | None = None,
         timestamp: float | None = None,
         encode_frame: bool = False,
+        prepared_frame: dict | None = None,
+        recognition_result: dict | None = None,
     ) -> RecognitionSnapshot:
         with self._lock:
             acquisition_meta = dict(self._pinned_batch_metadata.get(
                 int(frame_id or 0), self._frame_metadata.get(int(frame_id or 0), {})
             ))
         measurement_time = self._acquisition_time(acquisition_meta)
-        with self._pipeline_lock:
-            wall_kwargs: dict[str, Any] = {}
-            if self._strict_detection_localization:
-                resolved_frame_id = int(frame_id or 0)
-                self.localize_parallel_walls(frame, frame_id=resolved_frame_id,
-                                            capture_monotonic=measurement_time)
-                geometry = self.current_wall_localization(now_monotonic=measurement_time) or {}
-                usable = geometry.get("status") == "localized" and len(geometry.get("wall_lines", [])) == 2
-                wall_kwargs = {
-                    "current_wall_lines": geometry["wall_lines"] if usable else [],
-                    "wall_rejection_reason": str(geometry.get("reason", "localization_not_ready")),
-                }
-            if not self._strict_detection_localization:
-                with self._lock:
-                    self._try_channel_calibration(frame)
-            result = self._ensure_pipeline().process_frame(frame, timestamp=measurement_time,
-                                                           **wall_kwargs)
+        if prepared_frame is None:
+            result = self._process_visual_frame(frame, int(frame_id or 0), measurement_time)
+        else:
+            with self._pipeline_lock:
+                result = self._ensure_pipeline().finish_prepared_frame(prepared_frame, recognition_result)
         observed_ids = {int(track_id) for track_id, _ in result.tracking.matched_pairs}
         observed_ids.update(int(track_id) for track_id in result.tracking.new_track_ids)
         with self._lock:
@@ -1708,6 +1910,9 @@ class PipelineVisionService:
             if control.frame_diameter_std is not None
             else None
         )
+        frame_diameter_cv = control.frame_diameter_cv
+        raw_frame_diameter_cv = control.raw_frame_diameter_cv
+        filtering_rule = control.filtering_rule
         diagnostics = self._diagnostics()
         resolved_frame_id = int(frame_id if frame_id is not None else result.frame_index)
         frame_meta = acquisition_meta
@@ -1757,12 +1962,18 @@ class PipelineVisionService:
         valid_size_sample_count = control.sample_size if quality_valid else 0
         generation_measurement = None
         if self._generation_measurement_enabled:
+            recognition = result.detection_geometry.get('detector_reported', {}).get('recognition_review')
+            reviewed_payload = self._reviewed_measurement_payload(
+                result, resolved_frame_id, int(frame_meta.get('hardware_frame_id', 0) or 0)
+            ) if recognition is not None or self._recognition_backend == 'yolo_reviewed' else None
             generation_measurement = self.measure_generation_zone(
                 frame,
                 frame_id=resolved_frame_id,
                 hardware_frame_id=int(frame_meta.get("hardware_frame_id", 0) or 0),
                 capture_monotonic=float(capture_monotonic),
                 time_source="host_clock_proxy",
+                reviewed_measurement=reviewed_payload,
+                localization_evidence=(prepared_frame.get('localization_evidence') if prepared_frame else None),
             )
         # 启用新路径时，尺寸列与质量门槛由它决定：拒绝就写出空尺寸并标记为不可用，
         # 不允许旧管线尺寸继续参与记录与标定。
@@ -1787,10 +1998,20 @@ class PipelineVisionService:
             else:
                 measured = [float(value) for value
                             in measurement.get("equivalent_diameters_um", [])]
+                complete_flags = measurement.get('complete_plug_flags', [])
+                raw_frame_diameters = list(measured)
+                measured = [value for value, accepted in zip(measured, complete_flags) if accepted]
                 frame_diameters = measured
                 frame_avg_diameter = float(np.mean(measured)) if measured else None
                 frame_diameter_std = (float(np.std(measured)) if len(measured) > 1 else None)
                 frame_diameter_sum = float(np.sum(measured))
+                frame_diameter_cv = (100. * float(np.std(measured)) / frame_avg_diameter
+                                     if measured and frame_avg_diameter else None)
+                raw_average = float(np.mean(raw_frame_diameters)) if raw_frame_diameters else None
+                raw_frame_diameter_cv = (100. * float(np.std(raw_frame_diameters)) / raw_average
+                                         if raw_average else None)
+                filtering_rule = ('reviewed_same_frame_size_consensus'
+                                  if len(measured) < len(raw_frame_diameters) else 'reviewed_complete_objects')
                 quality_valid = True
                 quality_reason = "生成区完整柱塞等效直径（定位+全分辨率扶正）"
                 valid_size_sample_count = int(measurement.get("complete_plug_count", 0) or 0)
@@ -1825,10 +2046,10 @@ class PipelineVisionService:
             frame_avg_diameter=frame_avg_diameter,
             frame_single_cell_rate=control.frame_single_cell_rate,
             frame_diameter_std=frame_diameter_std,
-            frame_diameter_cv=control.frame_diameter_cv,
+            frame_diameter_cv=frame_diameter_cv,
             raw_frame_diameters=raw_frame_diameters,
-            raw_frame_diameter_cv=control.raw_frame_diameter_cv,
-            filtering_rule=control.filtering_rule,
+            raw_frame_diameter_cv=raw_frame_diameter_cv,
+            filtering_rule=filtering_rule,
             session_id=str(frame_meta.get("session_id", "") or ""),
             run_generation=int(frame_meta.get("run_generation", 0) or 0),
             capture_monotonic=capture_monotonic,
@@ -2223,30 +2444,55 @@ class PipelineVisionService:
                     self._processing_busy = True
                     if request_id:
                         self._pinned_batch_metadata = self._queued_batch_metadata.pop(batch[-1][0], {})
+                prepared_batch = None
+                reviewed_batch = None
+                cycle_review_ms = 0.
+                if request_id and self._recognition_backend == 'yolo_reviewed':
+                    with self._recognition_condition:
+                        while not all(item[0] in self._prepared_control_frames for item in batch):
+                            if (self._stop_event.is_set() or request_id != self._control_batch_id
+                                    or not self._control_batch_active):
+                                break
+                            if self._candidate_failure is not None:
+                                raise RuntimeError('Cycle candidate detection failed') from self._candidate_failure
+                            self._recognition_condition.wait(timeout=.05)
+                        if self._stop_event.is_set() or request_id != self._control_batch_id or not self._control_batch_active:
+                            continue
+                        if self._candidate_failure is not None:
+                            raise RuntimeError('Cycle candidate detection failed') from self._candidate_failure
+                        prepared_batch = [self._prepared_control_frames[item[0]] for item in batch]
+                    with self._pipeline_lock:
+                        review_started = time.perf_counter()
+                        reviewed_batch = self._ensure_pipeline().review_prepared_frames(prepared_batch,
+                            cancelled=lambda: self._stop_event.is_set() or request_id != self._control_batch_id
+                                or not self._control_batch_active
+                                or time.monotonic() > getattr(self, '_control_cycle_deadlines', {}).get('review_deadline', float('inf')))
+                        cycle_review_ms = (time.perf_counter() - review_started) * 1000
+                        if time.monotonic() > getattr(self, '_control_cycle_deadlines', {}).get('review_deadline', float('inf')):
+                            raise RuntimeError('Control-cycle model review deadline missed')
                 with self._pipeline_lock:
+                    # Candidate preparation can reset metrics when walls change.
+                    # Open the aggregation transaction after all source geometry is resolved.
                     metrics = self._ensure_pipeline().metrics
                     if request_id:
                         self._batch_gallery_period = metrics.begin_frame_batch(len(batch))
                         with self._lock:
-                            # Discard an unfinished continuous window or a
-                            # cancelled batch before recording this batch.
                             self._droplet_gallery_periods.clear()
                     elif previous_control_batch:
                         metrics.cancel_frame_batch()
                     previous_control_batch = bool(request_id)
                 batch_snapshot = None
-                for frame_id, timestamp, frame in batch:
+                for index, (frame_id, timestamp, frame) in enumerate(batch):
                     if self._stop_event.is_set() or (
                         request_id and (not self._control_batch_active or request_id != self._control_batch_id)
                     ):
                         batch_snapshot = None
                         break
                     processing_started = time.perf_counter()
-                    batch_snapshot = self._snapshot_from_frame(
-                        frame,
-                        frame_id=frame_id,
-                        timestamp=timestamp,
-                    )
+                    options = dict(frame_id=frame_id, timestamp=timestamp)
+                    if prepared_batch is not None:
+                        options.update(prepared_frame=prepared_batch[index], recognition_result=reviewed_batch[index])
+                    batch_snapshot = self._snapshot_from_frame(frame, **options)
                     with self._lock:
                         completed_at = time.monotonic()
                         frame_meta = self._pinned_batch_metadata.get(
@@ -2254,6 +2500,9 @@ class PipelineVisionService:
                         )
                         capture_monotonic = float(frame_meta.get("capture_monotonic", 0.0) or 0.0)
                         self._algorithm_processing_ms = max(0.0, (time.perf_counter() - processing_started) * 1000.0)
+                        if prepared_batch is not None:
+                            self._algorithm_processing_ms += (prepared_batch[index].get('candidate_processing_ms', 0.)
+                                                             + cycle_review_ms / len(batch))
                         self._processing_times.append(completed_at)
                         self._processed_frame_count += 1
                         if request_id:
@@ -2300,6 +2549,8 @@ class PipelineVisionService:
                     self._processing_busy = False
                     self._pinned_batch_metadata.clear()
                     self._batch_gallery_period = 0
+                    if request_id and request_id == self._control_batch_id:
+                        self._prepared_control_frames.clear()
 
     @staticmethod
     def _acquisition_time(metadata: dict[str, Any]) -> float:
@@ -2391,6 +2642,13 @@ class PipelineVisionService:
         if self._control_batch_active:
             if not self._control_batch_pending:
                 return
+            deadline = getattr(self, '_control_cycle_deadlines', {}).get('acquisition_deadline')
+            if deadline is not None and now > deadline:
+                self._control_batch_pending = False
+                self._latest = replace(self._snapshot_with_error('Control-cycle acquisition deadline missed'),
+                                       control_batch_id=self._control_batch_id)
+                self._recognition_condition.notify_all()
+                return
             try:
                 acquired = self._acquisition_time(self._frame_metadata.get(int(frame_id), {}))
             except ValueError:
@@ -2426,7 +2684,21 @@ class PipelineVisionService:
                 self._next_analysis_batch_time = now + ANALYSIS_BUSY_RETRY_S
                 return
             self._analysis_batch_started_at = now
+            if self._control_batch_active and self._recognition_backend == 'yolo_reviewed':
+                self._reset_candidate_cycle()
+                self._candidate_first_frame = int(frame_id)
         self._capture_batch.append((int(frame_id), float(timestamp), frame))
+        if self._control_batch_active and self._recognition_backend == 'yolo_reviewed':
+            try:
+                self._candidate_queue.put_nowait((self._control_batch_id, int(frame_id), frame,
+                                                 dict(self._frame_metadata.get(int(frame_id), {}))))
+            except queue.Full as exc:
+                self._candidate_failure = exc
+                self._control_batch_pending = False
+                self._latest = replace(self._snapshot_with_error('Control-cycle candidate queue is full'),
+                                       control_batch_id=self._control_batch_id)
+                self._recognition_condition.notify_all()
+                return
         capture_count = self._control_capture_frames if self._control_batch_active else MOTION_WINDOW_FRAMES
         if len(self._capture_batch) < capture_count:
             return

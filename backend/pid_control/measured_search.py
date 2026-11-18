@@ -109,7 +109,7 @@ class MeasuredResponseSearchController(HistoricalPredictionFeedbackController):
     def _allowed(self, q, flow) -> bool:
         c=self.config
         return bool(np.isfinite(q).all() and c.q1_min<=q[0]<=c.q1_max
-            and c.q2_min<=q[1]<=c.q2_max and q[0]>=2*q[1]
+            and c.q2_min<=q[1]<=c.q2_max
             and q[0]-q[1]>=c.min_q1_q2_gap and sum(q)<=c.total_flow_max
             and np.max(abs(q-flow))<=c.max_flow_change_per_cycle+1e-8
             and self.adapter.supports(q))

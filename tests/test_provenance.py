@@ -33,6 +33,10 @@ def test_untracked_tool_sources_and_the_live_chain_are_in_the_manifest() -> None
                      "backend/vision/pipeline.py",
                      "backend/orchestrator/vision_adapter.py",
                      "backend/orchestrator/service.py",
+                     "tools/run_fixed_q2_survey.py",
+                     "backend/vision/online_observer.py",
+                     "backend/vision/yolo_recognition.py",
+                     "backend/orchestrator/cycle_timing.py",
                      "backend/vision/parallel_walls.py"):
         assert relative in prov.SOURCE_MANIFEST, relative
     assert "backend/provenance.py" in prov.SOURCE_MANIFEST

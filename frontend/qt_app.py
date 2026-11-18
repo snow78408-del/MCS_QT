@@ -1237,6 +1237,8 @@ class PlantCalibrationExperimentDialog(QDialog):
         self.app.task(lambda:self.app.orchestrator.save_plant_calibration_experiment(self.result,str(path)),self._saved)
 
     def _saved(self,saved):
+        from .private_chip_dialog import calibration_archive_note
+
         use_mpc=False
         if self.app.frontend_config.get("bo_identification_for_mpc",False):
             record=PlantCalibrationRecord.from_mapping(dict(saved["record"]))
@@ -1254,7 +1256,8 @@ class PlantCalibrationExperimentDialog(QDialog):
             self,"标定文件已保存",
             f"可加载标定：\n{saved['path']}\n\n原始阶跃测量：\n{saved['measurements_path']}\n\n"
             f"MPC 训练数据：\n{saved.get('mpc_training_path') or '本次未导出'}\n\n"
-            "已自动选入标定参数。请点击“初始化”加载，通过设备检查后可开始闭环。参数页可选择 PI/PID 或 MPC；MPC 要求正式标定通过独立动态验证，训练数据包不能直接启用。",
+            "已自动选入标定参数。请点击“初始化”加载，通过设备检查后可开始闭环。参数页可选择 PI/PID 或 MPC；MPC 要求正式标定通过独立动态验证，训练数据包不能直接启用。"
+            +calibration_archive_note(saved),
         )
 
     def refresh_status(self):
@@ -1378,10 +1381,10 @@ class PumpPage(Page):
         except ValueError as exc: return self.app.error("泵机参数错误",str(exc))
         self.result.setPlainText("正在打开串口并用 RSS/RSE/RSP 协议识别泵机…")
         def operation():
-            service=self.app.orchestrator.pump_service; service.disconnect(); cfg=service.serial_config; cfg.port=values["port"]; cfg.address=values["address"]; cfg.baudrate=values["baudrate"]; cfg.parity=values["parity"]
-            state=service.connect_and_probe()
-            channels={str(ch):jsonable(service.read_rsp(ch)) for ch in (1,2,3,4)} if state.comm_established else {}
-            return {"recognized_as_pump":bool(state.comm_established),"connection":jsonable(state),"system_setup":jsonable(service.read_rss()) if state.comm_established else None,"run_state":jsonable(service.read_rse()) if state.comm_established else None,"channels":channels,"connected_parity":service.client.connected_parity}
+            return self.app.orchestrator.read_pump_configuration(
+                port=values["port"], address=values["address"],
+                baudrate=values["baudrate"], parity=values["parity"],
+            )
         self.app.task(operation,lambda result:self.pump_done("读取",values,result),lambda exc:self.result.setPlainText(f"泵机读取失败: {exc}"))
 
     def write_pump(self):
@@ -1610,6 +1613,10 @@ class MonitorPage(Page):
         self.plant_calibration_button=QPushButton("打开标定窗口"); set_button_role(self.plant_calibration_button,"warning"); self.plant_calibration_button.clicked.connect(self._open_plant_calibration); calibration_tools.addWidget(self.plant_calibration_button)
         self.bo_identification_button=QPushButton("BO后辨识与MPC准备"); set_button_role(self.bo_identification_button,"secondary"); self.bo_identification_button.clicked.connect(self._prepare_bo_identification); calibration_tools.addWidget(self.bo_identification_button)
         self.plant_calibration_button.setToolTip("打开非模态标定窗口；运行监控视频会继续实时刷新")
+        self.private_chip_button=QPushButton("新芯片／共库适配")
+        set_button_role(self.private_chip_button,"secondary")
+        self.private_chip_button.clicked.connect(self._open_private_chip)
+        calibration_tools.addWidget(self.private_chip_button)
         self.plant_calibration_summary=QLabel("Q1/Q2 写入回读后可启动；视频将在左侧持续显示"); self.plant_calibration_summary.setObjectName("mutedText"); self.plant_calibration_summary.setWordWrap(True); calibration_tools.addWidget(self.plant_calibration_summary,1)
         tools=QHBoxLayout(); tools.setSpacing(7); tools.addWidget(QLabel("实验工具"))
         self.preflight_button=QPushButton("实验前检查"); set_button_role(self.preflight_button,"secondary"); self.preflight_button.clicked.connect(self._run_preflight); tools.addWidget(self.preflight_button)
@@ -2114,7 +2121,10 @@ class MonitorPage(Page):
             and bool(optimization.get("failed"))
             and optimization.get("failure_kind")=="target_not_found"
         )
-        self.stop_button.setEnabled(state in {"CALIBRATING","OPTIMIZING","STABILIZING","RUNNING","PAUSED","INITIALIZING","ERROR"})
+        pump_running = bool(getattr(getattr(snapshot, "pump_state", None), "running", False))
+        self.stop_button.setEnabled(
+            pump_running or state in {"CALIBRATING", "OPTIMIZING", "STABILIZING", "RUNNING", "PAUSED", "INITIALIZING", "ERROR"}
+        )
         self.target_button.setEnabled(state in {"CONFIGURED","VIDEO_READY","INITIALIZED","RUNNING","PAUSED","STOPPED"})
         self.disturbance_context_button.setEnabled(state in {"INITIALIZED","OPTIMIZING","STABILIZING","RUNNING","PAUSED","STOPPED"})
         disturbance=dict(getattr(snapshot,"disturbance_model",None) or {})
@@ -2347,6 +2357,19 @@ class MonitorPage(Page):
             "【泵机状态】\n" + MonitorPage._pump_text(snap),
             "【PID 控制】\n" + MonitorPage._pid_text(snap),
         ])
+
+
+    def _open_private_chip(self):
+        from .private_chip_dialog import PrivateChipDialog
+
+        dialog=getattr(self,"_private_chip_dialog",None)
+        if dialog is None:
+            dialog=PrivateChipDialog(self.app,self)
+            self._private_chip_dialog=dialog
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
+        dialog.reload()
 
 
 class StatusPage(Page):
@@ -2650,8 +2673,21 @@ class FrontendApp(QMainWindow):
         tuning_page = self.pages.get("tuning")
         if isinstance(tuning_page, TuningPage) and tuning_page.workbench is not None:
             tuning_page.workbench.close()
-        try: self.orchestrator.stop()
-        except Exception: pass
+        try:
+            self.orchestrator.stop()
+            shutdown = self.orchestrator.get_shutdown_status()
+        except Exception as exc:
+            self.runtime_logger(f"[APP][SHUTDOWN][ERROR] {exc}")
+            QMessageBox.warning(self, "停止失败", f"停止流程发生错误，请核对设备状态后重试。\n{exc}")
+            event.ignore()
+            return
+        if not shutdown["ready"] or self.workers:
+            reasons = list(shutdown["reasons"])
+            if self.workers:
+                reasons.append("后台任务正在完成，请稍后再次关闭窗口")
+            QMessageBox.warning(self, "正在安全停止", "\n".join(reasons))
+            event.ignore()
+            return
         if self.orchestrator.has_unsaved_pid_session_data():
             status=self.orchestrator.get_pid_session_data_status(); count=int(status.get("record_count",0) or 0)
             answer=QMessageBox.question(

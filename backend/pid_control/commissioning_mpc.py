@@ -250,23 +250,20 @@ class HistoricalCommissioningMPCController(DiameterPIDController):
         matrix, error = response / output_scale, (free - target) / output_scale
         hessian = matrix.T @ matrix + self.settings.move_weight * np.eye(2 * n)
         linear = matrix.T @ error
-        phase = np.kron(np.eye(n), [[1.0, -2.0]]) @ cumulative
         gap_a = np.kron(np.eye(n), [[1.0, -1.0]]) @ cumulative
         summed = np.kron(np.eye(n), [[1.0, 1.0]]) @ cumulative
         support = np.kron(np.eye(n), self._domain_a) @ cumulative
         domain_current = self._domain_a @ flows
         constraint = LinearConstraint(
-            np.vstack([cumulative, phase, gap_a, summed, support]),
+            np.vstack([cumulative, gap_a, summed, support]),
             np.r_[
                 np.tile(lower - flows, n),
-                np.full(n, -flows[0] + 2 * flows[1]),
                 np.full(n, gap - flows[0] + flows[1]),
                 np.full(n, -np.inf),
                 np.tile(self._domain_low - domain_current, n),
             ],
             np.r_[
                 np.tile(upper - flows, n),
-                np.full(n, np.inf),
                 np.full(n, np.inf),
                 np.full(n, self.config.total_flow_max - sum(flows)),
                 np.tile(self._domain_high - domain_current, n),
@@ -293,7 +290,6 @@ class HistoricalCommissioningMPCController(DiameterPIDController):
         if (
             np.any(plan < lower - 1e-7)
             or np.any(plan > upper + 1e-7)
-            or np.any(plan[:, 0] < 2 * plan[:, 1] - 1e-7)
             or np.any(plan[:, 0] - plan[:, 1] < gap - 1e-7)
             or np.any(plan.sum(axis=1) > self.config.total_flow_max + 1e-7)
             or np.any(abs(moves) > self.config.max_flow_change_per_cycle + 1e-7)
@@ -309,12 +305,11 @@ class HistoricalCommissioningMPCController(DiameterPIDController):
         first = plan[0] - flows
         fraction = min(1.0, self.config.max_flow_change_per_cycle / max(1e-12, float(np.max(abs(first)))))
         first_a = np.vstack(
-            [np.eye(2), -np.eye(2), [-1.0, 2.0], [-1.0, 1.0], [1.0, 1.0], self._domain_a, -self._domain_a]
+            [np.eye(2), -np.eye(2), [-1.0, 1.0], [1.0, 1.0], self._domain_a, -self._domain_a]
         )
         first_b = np.r_[
             upper - flows,
             flows - lower,
-            flows[0] - 2 * flows[1],
             flows[0] - flows[1] - gap,
             self.config.total_flow_max - sum(flows),
             self._domain_high - self._domain_a @ flows,
@@ -326,7 +321,6 @@ class HistoricalCommissioningMPCController(DiameterPIDController):
         q = flows + fraction * first
         if (
             not self.adapter.supports(q)
-            or q[0] < 2 * q[1]
             or q[0] - q[1] < gap
             or sum(q) > self.config.total_flow_max
             or np.any(q < lower)

@@ -58,7 +58,7 @@ def test_online_search_hands_current_measured_workpoint_to_mpc_without_resetting
                 for i in range(max(0,count-12),count)]
     worker.sink=SimpleNamespace(observer=SimpleNamespace(scale=1.5,
         set_workpoint=lambda *args:origins.append(args),periods=current_periods,
-        snapshot=lambda:dict(processed_frame_id=int(clock[0]*100))))
+        snapshot=lambda:dict(valid=True,processed_frame_id=int(clock[0]*100))))
     worker._run_segments()
     handoff=saved['workpoint_handoff.json']
     assert handoff['handoff_completed']

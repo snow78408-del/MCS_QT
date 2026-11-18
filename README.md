@@ -2,6 +2,11 @@
 
 微流控液滴控制系统。桌面界面使用 PySide6（Qt 6），项目按职责拆成 `frontend/` 与 `backend/`，顶层 `run.py` 是统一启动入口。
 
+桌面默认识别采用YOLO、CNN与DINO组合。训练权重保存在用户数据目录，独立于源码和安装包；
+使用项目虚拟环境执行`tools/install_default_recognition.py --bundle <经过验证的bundle.json>`安装默认模型。
+软件在后台按当前内壁定位运行模型，同帧孤立尺寸保留原始记录并从控制尺寸统计中单独排除。
+算法、模型绑定和离群规则见[视觉模块](backend/vision/README.md)。
+
 参数页可选择 PI/PID 或 **MPC 液滴尺寸预测控制**。MPC 使用独立验证通过的动态标定，联合约束 Q1/Q2 并滚动优化尺寸；使用方式与验证边界见 [液滴尺寸 MPC](docs/diameter_mpc.md)。
 
 ## 目录结构

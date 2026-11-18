@@ -303,3 +303,4 @@ class SystemSnapshot:
     plant_calibration: Optional[dict[str, Any]] = None
     plant_calibration_experiment: Optional[dict[str, Any]] = None
     drift_supervisor: Optional[dict[str, Any]] = None
+    private_chip_workflow: Optional[dict[str, Any]] = None

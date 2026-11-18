@@ -9,6 +9,8 @@ from scipy.linalg import cho_factor, cho_solve, solve_triangular
 from scipy.special import ndtr
 from scipy.stats import qmc
 
+from ..pump_hardware.invariants import effective_q1_q2_gap, q1_is_strictly_above_q2
+
 
 @dataclass(frozen=True)
 class FlowDomain:
@@ -22,10 +24,12 @@ class FlowDomain:
 
     def __post_init__(self) -> None:
         if (not all(math.isfinite(v) for v in vars(self).values())
-                or not 0 < self.q1_min < self.q1_max or not 0 < self.q2_min < self.q2_max
+                or not 0 < self.q1_min <= self.q1_max or not 0 < self.q2_min <= self.q2_max
+                or (self.q1_min == self.q1_max and self.q2_min == self.q2_max)
                 or self.max_step <= 0 or self.minimum_gap < 0):
             raise ValueError('finite positive flow bounds and step required')
-        q1=max(self.q1_min,2*self.q2_min,self.q2_min+self.minimum_gap)
+        object.__setattr__(self, 'minimum_gap', effective_q1_q2_gap(self.minimum_gap))
+        q1=max(self.q1_min,self.q2_min+self.minimum_gap)
         if q1>self.q1_max or q1+self.q2_min>self.total_max:
             raise ValueError('experimental domain contains no feasible point')
 
@@ -41,11 +45,14 @@ class FlowDomain:
         q=np.asarray(flow,float)
         return bool(q.shape==(2,) and np.isfinite(q).all()
             and np.all(q>=self.lower-1e-8) and np.all(q<=self.upper+1e-8)
-            and q[0]>=2*q[1]-1e-8 and q[0]-q[1]>=self.minimum_gap-1e-8
+            and q1_is_strictly_above_q2(q[0],q[1],self.minimum_gap)
             and q.sum()<=self.total_max+1e-8)
 
     def normalize(self, flows) -> np.ndarray:
-        return (np.asarray(flows,float)-self.lower)/(self.upper-self.lower)
+        # A fixed channel is a declared scalar experiment, not a second
+        # independently excited input. Keep its normalized coordinate zero.
+        span = self.upper-self.lower
+        return (np.asarray(flows,float)-self.lower)/np.where(span > 0., span, 1.)
 
     def next_step(self, current, goal) -> np.ndarray:
         if not self.contains(current) or not self.contains(goal):
@@ -136,10 +143,9 @@ class WideRangeTargetPlanner:
         unit=sobol.random_base2(9)
         grid=np.array([[a,b] for a in np.linspace(0,1,17) for b in np.linspace(0,1,17)])
         pool=self.domain.lower+np.vstack((unit,grid))*(self.domain.upper-self.domain.lower)
-        # Include the phase-ratio boundary explicitly (e.g. 40/20), not just
-        # points which happen to occur in a random draw or the historical hull.
+        # Include the encoded-flow safety boundary in the search pool.
         water=np.linspace(self.domain.q2_min,self.domain.q2_max,33)
-        boundary=np.column_stack((2*water,water))
+        boundary=np.column_stack((water+self.domain.minimum_gap,water))
         pool=np.unique(np.vstack((pool,boundary)),axis=0)
         return np.asarray([q for q in pool if self.domain.contains(q)])
 
