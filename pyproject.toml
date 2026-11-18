@@ -30,6 +30,10 @@ research-library = [
     "do-mpc==5.1.2",
     "casadi==3.7.2",
 ]
+research-vision = [
+    "scikit-learn>=1.3,<2",
+    "PyYAML>=6,<7",
+]
 offline-analysis = [
     "matplotlib>=3.7",
 ]

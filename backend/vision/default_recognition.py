@@ -44,6 +44,16 @@ def bundle_sources(path: Path):
         if _sha(source) != component["sha256"]:
             raise ValueError(f"Recognition component changed: {name}")
         sources[str(source)] = component["sha256"]
+        if name == 'dino_backbone':
+            auxiliary = component.get('auxiliary_sha256', {})
+            if not isinstance(auxiliary, dict) or set(auxiliary) - {'config.json', 'preprocessor_config.json'}:
+                raise ValueError('Unsupported DINO auxiliary source declaration')
+            for filename in ('config.json', 'preprocessor_config.json'):
+                path = source.parent / filename
+                if filename in auxiliary and (not path.is_file() or _sha(path) != auxiliary[filename]):
+                    raise ValueError('DINO auxiliary source changed')
+                if path.is_file():
+                    sources[str(path)] = _sha(path)
     validation = bundle.get('validation', {})
     if 'path' in validation or 'sha256' in validation:
         source = Path(validation['path'])
@@ -119,7 +129,9 @@ def load_yolo_bundle(path: Path, *, flow_direction: str | None = None):
                     or evidence['selection']['config'] != bundle['parameters']):
                 raise ValueError('Recognition uncertainty must describe the installed selection')
             model.metadata['optical_error_model'] = dict(relative_length_allowance=allowance,
-                statistic='historical_validation_p95_absolute_relative_length_error',
+                statistic=('cross_chip_optical_p95_absolute_relative_length_error'
+                    if evidence.get('schema') == 'recognition-release-assessment-v1'
+                    else 'historical_validation_p95_absolute_relative_length_error'),
                 source_sha256=bundle['validation']['sha256'], physical_accuracy_validated=False)
     if any(_sha(p) != expected for p, expected in sources.items()):
         raise ValueError("Weights changed while loading")

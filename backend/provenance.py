@@ -58,6 +58,7 @@ SOURCE_MANIFEST: tuple[str, ...] = (
     "backend/vision/capsule_profile.py",
     "backend/vision/default_recognition.py",
     "backend/vision/yolo_recognition.py",
+    "backend/vision/recognition_observation.py",
     "backend/vision/model_review.py",
     "backend/vision/model_bundle.py",
     "backend/vision/learned_phase.py",

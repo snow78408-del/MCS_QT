@@ -414,6 +414,8 @@ class VisionPipeline:
             result['source_channel_measurements'] = measurements
             result['measurement_scale_source'] = 'configured channel width with source-image inner walls'
         result['metric_lengths_px'] = metric_lengths
+        from .recognition_observation import observation_summary
+        result['observation'] = observation_summary(result)
         centers, lengths, diameters = [], [], []
         mask = np.zeros(gray.shape,np.uint8)
         for (left,right),metric_length in zip(result['intervals'],metric_lengths):

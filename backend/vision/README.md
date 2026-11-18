@@ -1,5 +1,14 @@
 # vision 模块
 
+2026-11-19工程整理：离线研究统一入口为`tools/recognition_workflow.py`，提供
+`plan/train/replay/assess/publish/rollback/status`。训练、评分与验收拆入独立研究模块，
+不从UI或在线控制线程执行。`recognition_scoring`成为共用评分实现，旧审计工具继续导出同名函数。
+`recognition_observation.observation_summary`在`VisionPipeline`追溯中提供统一的对象／完整性／
+尺寸／反馈字段，不改变原区间、跟踪或控制决策；空候选及遮罩交叉不自动解释为遮挡。
+精确权重的跨组验收与训练方法的交叉验证分开，发布时重新核对原图、实现和权重哈希，
+旧安装入口需提供`--assessment`，`--verify-only`继续兼容。现有默认注册无需迁移。
+详细格式、兼容性及操作入口见[识别工作流整理](../../docs/recognition_workflow.md)。
+
 2026-11-19普适识别评估改用整实验日外层留出、其他整实验日内层选参。不同日期的候选芯片组
 以及明确的当天换片分别追溯，外层测试组不参与YOLO/CNN/DINO头的训练、检查点或阈值选择。
 已有共享权重的训练来源可能包含外层组，不能以仅微调时留出来宣称整模型未见；
