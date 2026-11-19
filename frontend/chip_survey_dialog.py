@@ -166,7 +166,19 @@ class ChipSurveyDialog(QDialog):
         self.preview_button.setEnabled(True)
         self._invalidate()
         text = {"partial": "本轮结束，可补液后续测", "complete": "计划节点已测完", "failed": "本轮未完成"}.get(payload["status"], payload["status"])
-        self.output.setPlainText(f"{text}\n停泵确认：{'是' if payload['pump_stop_verified'] else '否'}\n"
+        checkpoint = payload.get("checkpoint") or {}
+        summary = checkpoint.get("summary", {})
+        observed = summary.get("private_library_measured_range_um")
+        if observed is None:
+            # Earlier saved checkpoints already carry the measured node values.
+            values = summary.get("observed_stable_diameters_um", [])
+            observed = [min(values), max(values)] if values else None
+        if observed is not None:
+            outline = (f"本片私库实测范围（稳定节点均值）：{observed[0]:.2f}–{observed[1]:.2f} μm\n"
+                       "请从实测范围选目标；档间目标由本片模型规划后验证。\n")
+        else:
+            outline = "本片私库实测范围：暂无可报告的稳定节点。\n"
+        self.output.setPlainText(f"{outline}{text}\n停泵确认：{'是' if payload['pump_stop_verified'] else '否'}\n"
                                  f"{payload.get('reason', '')}\n结果：{payload['result_path']}\n"
                                  f"{payload.get('archive_error', '')}\n原始记录仍需图像审核；不会自动作为正式MPC标定。")
         if payload["pump_stop_verified"] and payload.get("checkpoint") and payload["status"] != "complete":

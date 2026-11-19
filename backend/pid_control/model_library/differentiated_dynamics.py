@@ -1,8 +1,7 @@
 """Absolute-workpoint dynamics with private identification and capture validation.
 
-Shared inputs constrain the prior's provenance, not the chip's independently
-observed domain. Physical limits, private coverage, feature identifiability,
-uncertainty and independent action validation remain separate requirements.
+The shared framework supplies candidate dynamics structures. The current chip
+supplies the fitted response and the independently observed domain.
 """
 from __future__ import annotations
 
@@ -22,6 +21,7 @@ from .trajectory_learning import RecordedSequence
 
 SHARED_SCHEMA = "shared-chip-dynamic-framework-v2"
 PRIVATE_SCHEMA = "specialized-chip-dynamic-model-v2"
+PRIVATE_PARAMETER_SOURCE = "private_calibration_only"
 _NODES, _WEIGHTS = np.polynomial.legendre.leggauss(5)
 
 
@@ -151,6 +151,16 @@ def train_framework(records: list[RecordedSequence], specs: list[DynamicsSpec] |
     return dict(**payload,version=digest(payload))
 
 
+def _structure_prior(config: dict) -> dict:
+    spec = config['spec']
+    taus = config.get('basis_taus', [])
+    size = (5 if spec['quadratic'] else 2) * max(1, len(taus))
+    # Retain the engine's existing conservative likelihood scale without
+    # importing gain, covariance or noise estimates from other chips.
+    return dict(spec=spec, basis_taus=taus, mean=[0.] * size,
+                covariance=np.eye(size).tolist(), noise_variance=.03**2)
+
+
 def structural_transfer(shared: dict, measurement_domain: str, quality_scope: str) -> dict:
     """Reuse dynamic families across optical definitions, without transferring gains.
 
@@ -164,12 +174,8 @@ def structural_transfer(shared: dict, measurement_domain: str, quality_scope: st
         raise ValueError('explicit target measurement definition and quality required')
     if (measurement_domain, quality_scope) == (shared['measurement_domain'], shared['quality_scope']):
         return shared
-    models=[]
-    for source in shared['models']:
-        size=len(source['mean'])
-        models.append(dict(spec=source['spec'],basis_taus=source.get('basis_taus',[]),
-            mean=[0.]*size,covariance=np.eye(size).tolist(),noise_variance=source['noise_variance'],
-            whole_chip_log_rmse=source['whole_chip_log_rmse']))
+    models = [dict(_structure_prior(source), whole_chip_log_rmse=source['whole_chip_log_rmse'])
+              for source in shared['models']]
     payload=dict(schema=SHARED_SCHEMA,artifact_role='model_generator',requires_private_data=True,
         direct_mpc_supported=False,feature_schema='absolute-log-flow-block-v2',models=models,
         measurement_domain=measurement_domain,quality_scope=quality_scope,
@@ -245,14 +251,15 @@ def specialize(shared, calibration, *, through_s=300.):
                          for e in s.inputs if e["at_s"]<=through_s])
     rank=np.linalg.matrix_rank(directions,tol=1e-8)
     candidates=[]
-    for prior in shared["models"]:
+    for framework_model in shared["models"]:
+        prior = _structure_prior(framework_model)
         spec=DynamicsSpec(**prior["spec"])
         x=np.vstack([model_arrays(s,prior,through_s)[0] for s in calibration])
         needed=int(((2 if rank==1 else 5) if spec.quadratic else rank)*len(prior.get('basis_taus') or [spec.tau_s]))
         if np.linalg.matrix_rank(x,tol=1e-8)<needed:
             continue
-        # Fit the sharing strength using private captures only. No independent
-        # validation or query labels influence dynamics/regularization choice.
+        # Select regularization using private captures only. Independent
+        # validation and query labels never influence this choice.
         for scale in (1.,10.,100.):
             losses=[]
             if len(changed)>=2:
@@ -272,10 +279,12 @@ def specialize(shared, calibration, *, through_s=300.):
                 adaptation_score=float(np.mean(losses)),feature_projector=projector.tolist(),private_feature_rank=needed))
     if not candidates:
         raise ValueError("no privately identified candidate")
-    candidates.sort(key=lambda c:(c["adaptation_score"],c["covariance_scale"]))
+    candidates.sort(key=lambda c:(c['adaptation_score'], c['covariance_scale'],
+                                  digest(dict(spec=c['spec'], basis_taus=c['basis_taus']))))
     payload=dict(schema=PRIVATE_SCHEMA,artifact_role="chip_specific_model",parent_version=shared["version"],
         chip_id=calibration[0].chip_group,measurement_domain=shared["measurement_domain"],quality_scope=shared["quality_scope"],
         feature_schema="absolute-log-flow-block-v2",support_policy="private_identification_and_uncertainty",
+        parameter_source=PRIVATE_PARAMETER_SOURCE,
         candidates=candidates,selected_index=0,adaptation_ids=[s.sequence_id for s in calibration],
         adaptation_sessions=[s.source_session for s in calibration],source_versions={s.sequence_id:s.version for s in calibration},
         shared_training_chips=shared["training_chips"],shared_training_sessions=shared["training_sessions"],

@@ -73,3 +73,13 @@ def test_plan_changed_while_worker_running_is_not_enabled_for_execution(survey_a
     dialog.close()
     dialog.deleteLater()
     QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+
+
+def test_finished_survey_shows_legacy_checkpoint_measured_range_before_completion_status(survey_application):
+    dialog = ChipSurveyDialog(SimpleNamespace())
+    dialog._finished(dict(status='partial', pump_stop_verified=True, result_path='survey.json',
+                          checkpoint=dict(summary=dict(observed_stable_diameters_um=[74.39, 70.97, 71.79]))))
+    assert dialog.output.toPlainText().splitlines()[0] == '本片私库实测范围（稳定节点均值）：70.97–74.39 μm'
+    dialog.close()
+    dialog.deleteLater()
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)

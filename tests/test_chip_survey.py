@@ -149,6 +149,19 @@ def test_relaxed_stability_does_not_relax_five_percent_prediction_validation():
     assert result['reference_consistency_passed']
     assert all(row['relative_error'] > .05 for row in result['validation'])
     assert not result['forward_validation_passed']
+    assert result['private_library_measured_range_um'] == [70., 74.2]
+
+
+def test_measured_range_uses_stable_nodes_only_and_exists_before_model_fit():
+    nodes = make_survey_plan(config(), 'test-context')['nodes']
+    records = [
+        dict(nodes[0], endpoint=dict(steady=True, diameter_um=74.4)),
+        dict(nodes[1], endpoint=dict(steady=False, diameter_um=89.)),
+        dict(nodes[2], endpoint=dict(steady=True, diameter_um=71.2)),
+    ]
+    result = summarize_survey(records, None)
+    assert result['private_library_measured_range_um'] == [71.2, 74.4]
+    assert result['continuous_reachable_range'] is None
 
 
 def test_multi_peak_model_and_cv_not_a_gate():

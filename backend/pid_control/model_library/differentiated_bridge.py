@@ -22,7 +22,7 @@ from . import differentiated_dynamics as dd
 from .chip_specialization import verify_model_version, verify_sequence_sources
 from .recorded_experts import FlowCoverage
 from .trajectory_learning import RecordedSequence
-from .private_goal import plan_goal
+from .private_goal import PRIVATE_GOAL_PRIORITIES, plan_goal
 
 
 class DifferentiatedResponseAdapter:
@@ -51,6 +51,7 @@ class DifferentiatedResponseAdapter:
         self.library_lineage = dict(context_key=context.key, chip_id=context.chip_id,
             shared_version=self.model['parent_version'], private_version=self.model['version'],
             match_snapshot=self.model['version'], independent_validation=self.validation,
+            parameter_source=self.model.get('parameter_source', 'historical_prior_adapted'),
             model_family=dd.PRIVATE_SCHEMA, formal_mpc_qualified=False)
 
     def supports(self, flows: Sequence[float]) -> bool:
@@ -84,12 +85,18 @@ class DifferentiatedMPCController(DiameterPIDController):
         priority_control = options.pop('priority_control', None)
         reviewed = (adapter.model.get('private_dynamic_refinement')
                     or adapter.model.get('private_dynamic_review') or {})
-        automatic_priority = reviewed.get('status') in ('private_dynamics_refined','heldout_no_improvement')
-        self.priority_activation = ('explicit_policy' if priority_control is not None else
-            'independently_validated_private_dynamics_review' if automatic_priority else
-            'legacy_frozen_model_without_dynamic_review')
-        if priority_control is None:
-            priority_control = automatic_priority
+        if priority_control is not None:
+            self.priority_activation = 'explicit_policy'
+        elif reviewed.get('status') in ('private_dynamics_refined', 'heldout_no_improvement'):
+            priority_control = True
+            self.priority_activation = 'independently_validated_private_dynamics_review'
+        elif adapter.model.get('parameter_source') == dd.PRIVATE_PARAMETER_SOURCE:
+            # The adapter already verified the independently captured response.
+            priority_control = True
+            self.priority_activation = 'independently_validated_private_calibration'
+        else:
+            priority_control = False
+            self.priority_activation = 'legacy_frozen_model_without_dynamic_review'
         if type(priority_control) is not bool:
             raise ValueError('Explicit boolean private priority policy required')
         if any(k not in allowed or v != allowed[k] for k, v in options.items()):
@@ -143,23 +150,31 @@ class DifferentiatedMPCController(DiameterPIDController):
         margin = .25*min(math.log(target/lower),math.log(upper/target))
         residual = math.log(measured/at_now['predicted_length_px'])
         changed_target = self._priority_target != item.target_diameter_um
+        chosen = self.adapter.model['candidates'][self.adapter.model['selected_index']]
+        taus = chosen.get('basis_taus') or [chosen['spec']['tau_s']]
+        last_applied_at = self.history.records[-1].committed_at_s-self.baseline_completed_at
+        response_minimum = chosen['spec']['delay_s'] + max(taus)
+        applied_response_ready = measured_end-last_applied_at>=response_minimum
+        noise = getattr(item,'measurement_mean_noise_um',None)
+        if noise is not None and math.isfinite(noise) and noise > 0:
+            noise_length = self.anchor.length_for_target(item.target_diameter_um+noise)
+            margin = max(margin,2*abs(math.log(noise_length/target)))
+        carry_offset = (changed_target and self._priority_target is not None and applied_response_ready
+            and len(self._goal_residuals)>=2 and np.ptp([*self._goal_residuals,residual])<=2.*margin)
+        carried_offset = float(np.median([*self._goal_residuals,residual])) if carry_offset else self._goal_offset
         if changed_target:
             self._goal_residuals.clear()
             self._goal_errors.clear()
         self._goal_residuals.append(residual)
         self._goal_errors.append(abs(item.current_diameter_um-item.target_diameter_um))
-        offset = self._goal_offset if changed_target else float(np.median(self._goal_residuals))
-        noise = getattr(item,'measurement_mean_noise_um',None)
-        if noise is not None and math.isfinite(noise) and noise > 0:
-            noise_length = self.anchor.length_for_target(item.target_diameter_um+noise)
-            margin = max(margin,2*abs(math.log(noise_length/target)))
+        offset = carried_offset if changed_target else float(np.median(self._goal_residuals))
         progress_threshold = max(.25*tolerance,2*noise if noise is not None and math.isfinite(noise) and noise>0 else 0.)
         outside_band = len(self._goal_errors)==3 and min(self._goal_errors)>tolerance
         improving = len(self._goal_errors)==3 and self._goal_errors[0]-self._goal_errors[-1]>progress_threshold
         response_wait_complete = (self._last_goal_correction_at is None
             or elapsed-self._last_goal_correction_at>=self.adapter.tau)
         correction = (not changed_target and len(self._goal_residuals)==3 and outside_band and not improving
-                      and response_wait_complete and abs(offset-self._goal_offset)>margin)
+                      and applied_response_ready and response_wait_complete and abs(offset-self._goal_offset)>margin)
         if changed_target or self._nominal_goal is None or correction:
             goal = plan_goal(self.adapter.model,self.adapter.validation,sequence,target,actual,self.domain,
                 offset_log=offset,length_interval=(lower,upper),
@@ -176,8 +191,6 @@ class DifferentiatedMPCController(DiameterPIDController):
             else:
                 self.nominal_target_plans += 1
         goal = np.asarray(self._nominal_goal['goal'])
-        chosen = self.adapter.model['candidates'][self.adapter.model['selected_index']]
-        taus = chosen.get('basis_taus') or [chosen['spec']['tau_s']]
         horizon = min(30,max(6,math.ceil((chosen['spec']['delay_s']+3*max(taus))/10),
                               math.ceil(float(np.max(abs(goal-actual)))/self.domain.max_step)))
         cursor = actual.copy()
@@ -217,11 +230,13 @@ class DifferentiatedMPCController(DiameterPIDController):
             cursor = next_flow
         return dict(selected=dict(flow=path[0],predicted_lengths_px=predictions),horizon_steps=horizon,
             goal=self._nominal_goal,planned_flows=path,
-            priorities=['target_center','nominal_move_count','q1_over_q2'],
+            priorities=list(PRIVATE_GOAL_PRIORITIES),
             nominal_goal_version=self.nominal_goal_version,feedback_goal_corrections=self.feedback_goal_corrections,
             correction_triggered=correction,feedback_residual_log=residual,
+            carried_settled_offset_on_target_change=bool(carry_offset),
             feedback_gate=dict(three_windows_outside_band=outside_band,still_improving=improving,
                 previous_correction_response_wait_complete=response_wait_complete,
+                applied_response_ready=applied_response_ready, minimum_response_after_applied_s=response_minimum,
                 source_absolute_errors_um=list(self._goal_errors),progress_threshold_um=progress_threshold),
             correction_threshold_log=margin,measurement_window_s=duration,
             first_prediction_end_s=measured_end+10.,model_version=self.adapter.model['version'],
@@ -336,6 +351,8 @@ class DifferentiatedMPCController(DiameterPIDController):
             raise ValueError('successful in-domain differentiated transaction readback required')
         self.history.commit(AppliedInput(transaction_id, completed_at, *actual))
         self._proposal = None
+        self._goal_residuals.clear()
+        self._goal_errors.clear()
 
     @property
     def evidence(self) -> dict:
@@ -347,6 +364,6 @@ class DifferentiatedMPCController(DiameterPIDController):
                 activation=self.priority_activation,
                 nominal_target_plans=self.nominal_target_plans,feedback_goal_corrections=self.feedback_goal_corrections,
                 goal=copy.deepcopy(self._nominal_goal),
-                priorities=['target_center','nominal_move_count','q1_over_q2']),
+                priorities=list(PRIVATE_GOAL_PRIORITIES)),
             shared_hull_limits_private_control=False, formal_mpc_qualified=False,
             prediction_source='frozen private absolute-log-flow dynamic model; source-window offset correction')

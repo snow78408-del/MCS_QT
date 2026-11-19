@@ -102,6 +102,21 @@ def test_control_uses_full_qualified_centre_instead_of_last_period():
     assert item.frame_id==123
 
 
+@pytest.mark.parametrize('historical_allowance', [None, 4.63, 30.])
+def test_feedback_noise_uses_only_current_reviewed_window_scatter(historical_allowance):
+    from tools.run_live_historical_mpc_trial import period_measurement_noise, settled_control_input
+
+    values = [dict(p, mean_um=80., cv_percent=1., optical_error_allowance_um=historical_allowance)
+              for p in periods()]
+    assert period_measurement_noise(values[:1]) == pytest.approx(.8)
+    assert period_measurement_noise([dict(values[0], cv_percent=None)]) is None
+    values[-1]['cv_percent'] = 2.
+    settled = qualify(values)
+    item = settled_control_input(77., (50., 20.), settled, 123)
+    assert item.measurement_mean_noise_um == pytest.approx(1.6)
+    assert settled['periods'][-1]['optical_error_allowance_um'] == historical_allowance
+
+
 def test_explicit_diagnostic_probe_preserves_original_hold_and_never_claims_pi():
     from tools.run_live_historical_mpc_trial import diagnostic_probe_on_hold
     from test_prediction_feedback import hybrid

@@ -44,7 +44,7 @@ def test_exact_private_steady_limit_matches_dynamic_prediction():
     assert math.exp(static['log_length']) == pytest.approx(dynamic['predicted_length_px'],rel=1e-10)
 
 
-def test_target_center_precedes_movement_and_ratio_and_model_is_immutable():
+def test_target_center_precedes_moves_and_ratio_and_model_is_immutable():
     model, validation, history = ideal_model()
     original = deepcopy(model)
     domain = FlowDomain(90.,110.,18.,22.,132.,5.)
@@ -54,16 +54,48 @@ def test_target_center_precedes_movement_and_ratio_and_model_is_immutable():
     assert result['predicted_length_px'] == pytest.approx(target,rel=1e-7)
     assert result['goal'][1] == pytest.approx(22.,abs=1e-5)
     assert result['q1_over_q2'] < 4.8
+    assert result['priorities']==['target_center','nominal_move_count','q1_over_q2']
     assert model == original
 
 
-def test_fewer_required_moves_precedes_a_lower_ratio():
+def test_fewer_required_moves_precedes_lower_ratio_at_equal_target():
     model, validation, history = ideal_model()
     domain = FlowDomain(90.,110.,18.,22.,132.,1.)
     result = plan_goal(model,validation,history,50.*math.exp(.015),[100.,20.],domain)
     assert result['nominal_minimum_moves'] == 1
-    assert max(abs(a-b) for a,b in zip(result['goal'],[100.,20.])) <= 1.+1e-6
-    assert result['goal'][1] <= 21.+1e-6
+    assert result['goal'][1] == pytest.approx(21.)
+    assert result['predicted_length_px'] == pytest.approx(50.*math.exp(.015))
+
+
+def test_stays_at_current_target_even_if_another_root_lowers_ratio():
+    model, validation, history = ideal_model()
+    goal = plan_goal(model,validation,history,50.,[100.,20.],FlowDomain(90.,110.,18.,22.,132.,5.))
+    assert goal['goal'] == [100.,20.]
+    assert goal['nominal_minimum_moves'] == 0
+
+
+def test_contour_refinement_recovers_a_one_move_solution_between_grid_lines():
+    model, validation, history = ideal_model()
+    current = [100.4,20.]
+    domain = FlowDomain(90.,110.,18.,22.,132.,.16)
+    target = 50.*math.exp(-.7*math.log(current[0]/100.)+.0035)
+    goal = plan_goal(model,validation,history,target,current,domain)
+    assert goal['nominal_minimum_moves'] == 1
+    assert goal['predicted_length_px'] == pytest.approx(target)
+    assert max(abs(a-b) for a,b in zip(goal['goal'],current)) <= .16+1e-8
+
+
+def test_private_goal_accepts_sub_two_ratio_inside_current_flow_gap():
+    model, validation, history = ideal_model(fixed_water=True)
+    model.update(private_support_flows=[[28.,20.],[39.,20.]], shared_support_flows=[[28.,20.],[39.,20.]])
+    model.pop('version')
+    model['version'] = digest(model)
+    validation.update(model_version=model['version'])
+    history = replace(history, initial_flow=(35.,20.))
+    target = 50.*(32./35.)**-.7
+    result = plan_goal(model,validation,history,target,[35.,20.],FlowDomain(28.,39.,20.,20.,59.,2.))
+    assert result['goal'] == pytest.approx([32.,20.])
+    assert result['q1_over_q2'] == pytest.approx(1.6)
 
 
 def test_one_input_model_cannot_invent_water_phase_authority():
@@ -98,3 +130,18 @@ def test_encoded_target_accuracy_precedes_the_lower_ratio():
         length_interval=(target*.99,target*1.01),encode=encode)
     assert result['goal'] == [100.,20.8]
     assert result['q1_over_q2'] > 104./22.
+
+
+def test_encoded_one_move_wins_over_a_lower_ratio_at_equal_target():
+    model,validation,history = ideal_model()
+    current = [100.,20.]
+    target = 50.*math.exp(.015)
+
+    def encode(flow):
+        q2 = 22. if flow[1]>21.5 else 21.
+        return [100.*math.exp((.4*math.log(q2/20.)-.015)/.7),q2]
+
+    result = plan_goal(model,validation,history,target,current,FlowDomain(90.,110.,18.,22.,132.,1.),
+        length_interval=(target*.99,target*1.01),encode=encode)
+    assert result['goal'] == pytest.approx(encode([100.,21.]))
+    assert result['nominal_minimum_moves'] == 1

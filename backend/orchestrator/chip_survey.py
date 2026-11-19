@@ -275,9 +275,12 @@ def summarize_survey(records: list[dict], frozen: dict | None, block_references:
     reference_ok = bool(any(r["label"] == "C4" for r in references) and len(reference_values) == len(references)
                         and (max(reference_values)-min(reference_values))/mean(reference_values) <= .05)
     passed = passed and reference_ok
+    measured_diameters = [r["endpoint"]["diameter_um"] for r in stable]
     return dict(stable_nodes=len(stable), measured_nodes=len(records), validation=errors,
                 reference_consistency_passed=reference_ok,
                 forward_validation_passed=passed, extrema_candidates=turns,
-                observed_stable_diameters_um=[r["endpoint"]["diameter_um"] for r in stable],
+                observed_stable_diameters_um=measured_diameters,
+                private_library_measured_range_um=[min(measured_diameters), max(measured_diameters)]
+                if measured_diameters else None,
                 continuous_reachable_range=None, phase_map_complete=False, control_authorized=False,
                 next_step="独立MPC目标跟踪实测" if passed else "补测、分支建模或检查测量质量")

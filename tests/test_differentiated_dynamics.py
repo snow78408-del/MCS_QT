@@ -55,6 +55,33 @@ def test_private_identified_region_can_differ_from_shared_prior_region():
     assert not dd.predict(m,record('new','second',after=(105.,21.)),60,known_through_s=0)['model_supported']
 
 
+def test_private_fit_is_invariant_to_conflicting_shared_numeric_priors():
+    from backend.pid_control.model_library.models import digest
+
+    parent = shared()
+    conflicting = {key: value for key, value in parent.items() if key != 'version'}
+    conflicting['models'] = [dict(m, mean=[-20., 50.], covariance=[[30., 1.], [1., 40.]],
+                                 noise_variance=.25, whole_chip_log_rmse=10.) for m in parent['models']]
+    conflicting['version'] = digest(conflicting)
+    adaptation = [record('new', 'a', after=(90.,20.)), record('new', 'b')]
+    validation = record('new', 'validation', after=(105.,20.))
+    original = dd.specialize(parent, adaptation)
+    refitted = dd.specialize(conflicting, adaptation)
+
+    assert original['candidates'] == refitted['candidates']
+    assert original['parameter_source'] == refitted['parameter_source'] == dd.PRIVATE_PARAMETER_SOURCE
+    assert dd.predict(original, validation, 60, known_through_s=0) == dd.predict(refitted, validation, 60, known_through_s=0)
+    history = record('new', 'control', after=(100., 20.))
+    actions = []
+    for model in (original, refitted):
+        evidence = dd.validate(model, [validation])
+        assert evidence['passed']
+        result = dd.propose(model, evidence, history, now_s=30., measured_length_px=50.,
+                            target_length_px=49., candidates=[[100., 20.], [105., 20.]])
+        actions.append(result['selected']['flow'])
+    assert actions == [[105., 20.], [105., 20.]]
+
+
 def test_reference_hold_never_certifies_action_control():
     parent=shared()
     with pytest.raises(ValueError,match='nonconstant'):

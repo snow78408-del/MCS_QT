@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
 from backend.pump_hardware.models import PumpOperationResult, RunState
@@ -87,6 +89,86 @@ def test_first_group_has_three_complete_source_windows_and_verified_transitions(
     assert all(r["observation_finished_monotonic"] - r["observation_started_monotonic"] == 180.
                for r in session.segment_records)
     assert all(r["actual_q2"] == 20. for r in session.segment_records)
+
+
+def diagnostic_plan():
+    return dict(private_context_key="test", capture_plan=dict(diagnostic_burst_s=1.), flow_plan=dict(
+        baseline_q1_ul_min=60., baseline_q2_ul_min=20., steps=[], transaction_budget_s=30.,
+        max_step_ul_min=10., q1_allowed_range_ul_min=[40., 70.], q2_allowed_range_ul_min=[10., 30.],
+        max_cumulative_delivery_each_ul=600., usable_confirmed_ul=dict(oil=1000., water=1000.)),
+        identification_stages=[dict(label=kind, stage_kind=kind, q1_ul_min=q1, q2_ul_min=20., duration_s=180.)
+                               for kind, q1 in [("reference", 60.), ("adaptation", 50.)]])
+
+
+def test_diagnostic_plan_validates_descending_step_and_apparatus_limit(monkeypatch):
+    monkeypatch.setattr(survey.live, "validate_session_plan", lambda _: [])
+    plan = diagnostic_plan()
+    assert not survey.validate(plan)
+    plan['flow_plan']['max_step_ul_min'] = 9.
+    assert any('step limit' in error for error in survey.validate(plan))
+    del plan['capture_plan']['diagnostic_burst_s']
+    assert any('ascend' in error for error in survey.validate(plan))
+
+
+def test_diagnostic_burst_persists_consecutive_frames_with_decimated_observer(tmp_path):
+    recorder = survey.OnlineSurveyRecorder(directory=tmp_path, interval_s=1., walls=[],
+                                            diagnostic_bursts=survey.diagnostic_bursts(diagnostic_plan()))
+    received = []
+    recorder.observer = SimpleNamespace(submit=lambda frame: received.append(frame.hardware_frame_id),
+                                        close=lambda: None, check=lambda: None)
+    image = np.arange(36, dtype=np.uint8).reshape(6, 6)
+    recorder.prepare(SimpleNamespace(image=image))
+    recorder.set_phase('adaptation', 5.)
+    for i in range(14):
+        recorder.submit(SimpleNamespace(image=image, host_monotonic_timestamp=5.90 + i / 100.,
+                                         hardware_frame_id=i + 1))
+    recorder.close()
+
+    rows = [json.loads(line) for line in (tmp_path / 'frame_manifest.ndjson').read_text().splitlines()]
+    assert [row['hardware_frame_id'] for row in rows if row['burst']] == list(range(1, 11))
+    assert received == [1, 6, 11]
+    assert all((tmp_path / row['image']).is_file() for row in rows)
+    assert recorder.full_rate('reference', 174.) and not recorder.full_rate('reference', 175.)
+
+
+@pytest.mark.parametrize('stable_reference', [False, True])
+def test_diagnostic_step_requires_stable_reference_before_actuating(tmp_path, monkeypatch, stable_reference):
+    now = [1.]
+    actual = [60., 20.]
+    updates = []
+    periods = [dict(index=i, epoch=1, complete=True, invalid_fraction=0., mean_um=72., mean_length_px=65.,
+                    q1=60., q2=20., cv_percent=1., valid_frames=5, frames=5)
+               for i in range(6 if stable_reference else 0)]
+
+    def update(q1, q2):
+        assert stable_reference and not periods
+        updates.append((q1, q2))
+        actual[:] = [q1, q2]
+        return SimpleNamespace(ok=True, still_running=True, stop_verified_before_write=True, restart_verified=True,
+                               restart_call_started_monotonic=now[0] + 2., readback_completed_monotonic=now[0] + 4.)
+
+    pump = SimpleNamespace(get_current_q_state=lambda: tuple(actual), update_flow_while_running=update)
+    observer = SimpleNamespace(periods=lambda: list(periods), suspend_feedback=periods.clear,
+                               set_workpoint=lambda *_: None)
+    sink = SimpleNamespace(observer=observer, set_phase=lambda *_: None)
+    session = FixedQ2SurveySession(plan=diagnostic_plan(), pump=pump, camera=object(), locks=[], sink=sink,
+                                  output_dir=tmp_path, log=lambda _: None, clock=lambda: now[0])
+    session._geometry_registered = True
+    monkeypatch.setattr(session, '_require_measurement_readiness', lambda: None)
+    monkeypatch.setattr(session, '_check_geometry', lambda: None)
+    monkeypatch.setattr(survey.ResponseSession, '_record', lambda self, event: None)
+    monkeypatch.setattr(session, '_record_command', lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(session, '_wait_segment', lambda seconds: now.__setitem__(0, now[0] + seconds))
+    if stable_reference:
+        session._run_segments()
+        assert updates == [(50., 20.)]
+        timing = session.segment_records[-1]['pump_transaction_monotonic']
+        assert timing['readback_completed_monotonic'] - timing['restart_call_started_monotonic'] == 2.
+    else:
+        with pytest.raises(survey.CaptureLifecycleError, match='six stable reference windows'):
+            session._run_segments()
+        assert not updates
+    assert json.loads((tmp_path / 'step_reference_gate.json').read_text())['qualified'] == stable_reference
 
 
 def test_30_over_20_reaches_existing_verified_pump_transaction(monkeypatch):

@@ -13,6 +13,9 @@ from .recorded_experts import FlowCoverage
 from . import differentiated_dynamics as dd
 
 
+PRIVATE_GOAL_PRIORITIES = ('target_center', 'nominal_move_count', 'q1_over_q2')
+
+
 def steady_prediction(model: dict, history, flows, *, offset_log: float = 0.) -> dict:
     """Exact stable-block limit, using the same absolute-flow features as dd.
 
@@ -43,9 +46,9 @@ def steady_prediction(model: dict, history, flows, *, offset_log: float = 0.) ->
 
 
 def _domain_constraints(domain):
-    return (np.array([[1.,0.],[-1.,0.],[0.,1.],[0.,-1.],[1.,1.],[-1.,2.],[-1.,1.]]),
+    return (np.array([[1.,0.],[-1.,0.],[0.,1.],[0.,-1.],[1.,1.],[-1.,1.]]),
         np.array([domain.q1_max,-domain.q1_min,domain.q2_max,-domain.q2_min,
-                  domain.total_max,0.,-domain.minimum_gap]))
+                  domain.total_max,-domain.minimum_gap]))
 
 
 def _line_interval(start, end, matrix, bounds):
@@ -171,23 +174,41 @@ def plan_goal(model: dict, validation: dict, history, target_length: float, curr
     if not roots:
         return dict(status='no_supported_target_root',goal=None,model_version=model['version'],execute=False)
     steps = lambda q:max(0,math.ceil(float(np.max(abs(q-current)))/domain.max_step-1e-7))
-    minimum_steps = min(map(steps,roots))
-    best_roots = [q for q in roots if steps(q)==minimum_steps]
+    best_roots = list(roots)
     if coverage.rank == 2 and exact_center:
-        step_limit = minimum_steps*domain.max_step
-        lower = np.asarray(current)-step_limit
-        upper = np.asarray(current)+step_limit
-        for seed in sorted(best_roots,key=lambda q:q[0]/q[1])[:5]:
+        # A sparse contour grid can miss roots inside the smallest move box.
+        # Refine distance to the acknowledged input before optimizing the ratio.
+        distance = lambda q: float(np.max(abs(q-current)))
+        nearest = min(roots,key=distance)
+        if steps(nearest)>1:
+            flow_and_move = np.column_stack((matrix,np.zeros(len(bounds))))
+            move_box = np.array([[1.,0.,-1.],[-1.,0.,-1.],[0.,1.,-1.],[0.,-1.,-1.]])
+            move_limits = [current[0],-current[0],current[1],-current[1]]
+            nearest_fit = minimize(lambda point:point[2],np.r_[nearest,distance(nearest)],
+                jac=lambda point:np.array([0.,0.,1.]),method='SLSQP',
+                bounds=[*zip(domain.lower,domain.upper),(0.,None)],
+                constraints=[LinearConstraint(np.vstack((flow_and_move,move_box)),-np.inf,np.r_[bounds,move_limits]),
+                    dict(type='eq',fun=lambda point:float(error(point[:2])),
+                         jac=lambda point:np.r_[gradient(point[:2]),0.])],
+                options={'maxiter':60,'ftol':1e-12})
+            if nearest_fit.success and supported(nearest_fit.x[:2]) and abs(error(nearest_fit.x[:2]))<1e-8:
+                best_roots.append(nearest_fit.x[:2])
+        minimum_moves = min(map(steps,best_roots))
+        step_span = minimum_moves*domain.max_step
+        lower,upper = np.maximum(domain.lower,np.asarray(current)-step_span),np.minimum(domain.upper,np.asarray(current)+step_span)
+        same_moves = [q for q in best_roots if minimum_moves and steps(q)==minimum_moves
+                      and np.all(q>=lower-1e-8) and np.all(q<=upper+1e-8)]
+        for seed in sorted(same_moves,key=lambda q:q[0]/q[1])[:5]:
             fitted = minimize(lambda q:q[0]/q[1],seed,
                 jac=lambda q:np.array([1/q[1],-q[0]/q[1]**2]),method='SLSQP',
-                bounds=list(zip(np.maximum(domain.lower,lower),np.minimum(domain.upper,upper))),
+                bounds=list(zip(lower,upper)),
                 constraints=[LinearConstraint(matrix,-np.inf,bounds),
                     dict(type='eq',fun=lambda q:float(error(q)),jac=gradient)],
                 options={'maxiter':60,'ftol':1e-12})
-            if fitted.success and supported(fitted.x) and abs(error(fitted.x))<1e-7 and steps(fitted.x)<=minimum_steps:
+            if fitted.success and supported(fitted.x) and steps(fitted.x)==minimum_moves and abs(error(fitted.x))<1e-8:
                 best_roots.append(fitted.x)
     if encode is not None:
-        encoded = [np.asarray(encode(q),float) for q in [*roots,*best_roots]]
+        encoded = [np.asarray(encode(q),float) for q in best_roots]
         encoded = [q for q in encoded if supported(q) and (length_interval is None and abs(error(q))<1e-7
             or length_interval is not None and math.log(length_interval[0]/target_length)<=error(q)<=math.log(length_interval[1]/target_length))]
         if not encoded:
@@ -195,13 +216,15 @@ def plan_goal(model: dict, validation: dict, history, target_length: float, curr
         closest = min(abs(error(q)) for q in encoded)
         best_roots = [q for q in encoded if abs(error(q))<=closest+1e-8]
         exact_center = closest<1e-7
-    chosen = min(best_roots,key=lambda q:(steps(q),q[0]/q[1],float(np.linalg.norm(q-current))))
+    minimum_moves = min(map(steps,best_roots))
+    chosen = min((q for q in best_roots if steps(q)==minimum_moves),
+                 key=lambda q:(q[0]/q[1],float(np.linalg.norm(q-current))))
     prediction = steady_prediction(model,history,chosen,offset_log=offset_log)
     return dict(status='supported_nominal_target',goal=chosen.tolist(),
         predicted_length_px=math.exp(prediction['log_length']),
         nominal_minimum_moves=steps(chosen),q1_over_q2=float(chosen[0]/chosen[1]),
         model_parameter_std_log=prediction['parameter_std_log'],model_version=model['version'],
-        priorities=['target_center','nominal_move_count','q1_over_q2'],
+        priorities=list(PRIVATE_GOAL_PRIORITIES),
         root_candidates=len(roots),search_scope='supported private contours with bounded local ratio refinement',
         target_center_exact=exact_center,
         execute=False,physical_precision_verified=False)
