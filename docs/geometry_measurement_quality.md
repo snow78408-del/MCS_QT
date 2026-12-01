@@ -42,7 +42,7 @@ F_val/R_val各13张样本中分别2/3张超过2像素。此结果仅说明参数
 ## 运行与查看
 
 ```powershell
-.\.venv\Scripts\python.exe tools/annotate_geometry_quality.py --suite <固定suite.json> --baseline <固定评测results.json> --output <新目录>
+.\.venv\Scripts\python.exe archive/legacy_tools/annotate_geometry_quality.py --suite <固定suite.json> --baseline <固定评测results.json> --output <新目录>
 ```
 
 工具验证清单哈希与案例完整性，读取原图并检查哈希，输出逐候选JSON及 `gallery.html`。
@@ -60,7 +60,7 @@ F_val/R_val各13张样本中分别2/3张超过2像素。此结果仅说明参数
 消除行边界取整跳变；不改载液完整性、信噪比、边缘与端点支撑守卫。
 
 ```powershell
-.\.venv\Scripts\python.exe tools/evaluate_fractional_phase.py --suite <固定suite.json> --output <新目录>
+.\.venv\Scripts\python.exe archive/legacy_tools/evaluate_fractional_phase.py --suite <固定suite.json> --output <新目录>
 ```
 
 本次敏感帧仅从98/116降到97/116，7张变好、6张变差，原516候选变为514候选。

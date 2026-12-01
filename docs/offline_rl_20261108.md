@@ -76,7 +76,7 @@ Torch为神经网络实验依赖；经验记忆型读取和评估仅需NumPy。�
 复现：
 
 ```powershell
-.venv\Scripts\python.exe tools/optimize_offline_steady_rl.py --dataset E:/MCS_QT_Data/experiments/offline_rl_20261108_v3/dataset.json --output E:/MCS_QT_Data/experiments/offline_rl_optimized_new_run
+.venv\Scripts\python.exe archive/legacy_tools/optimize_offline_steady_rl.py --dataset E:/MCS_QT_Data/experiments/offline_rl_20261108_v3/dataset.json --output E:/MCS_QT_Data/experiments/offline_rl_optimized_new_run
 .venv\Scripts\python.exe -m pytest tests/test_offline_steady_policy.py tests/test_steady_response_policy.py -q
 ```
 

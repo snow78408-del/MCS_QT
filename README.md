@@ -106,6 +106,6 @@ microfluidic-control
 
 - [跨领域模型离线验证](docs/foundation_research.md)：DINOv2难例与特征差异、ARX/NARX/Chronos预测对比、SAM 2提示标注与人工复核；不改变生产测量或控制授权。
 - [跨日期响应、停启对照与采样相位离线审计](docs/response_transfer_audit.md)：统一原图重测、整块预测隔离与事前基线比较，不连接硬件。
-- [2026-09-19 周期液滴离线复算与使用边界](docs/offline_flow_review_20260919.md)：修复相位平均越界，保留速度混叠候选与异常窗口，附旧结果审计。
-- [2026-09-07 泵机与相机实机读取验证](docs/live_hardware_validation_20260907.md)：偶校验通信、12 秒采集、帧号缺口及待验证事项。
-- [2026-09-07 背景纹理误检离线验证](docs/background_texture_validation_20260907.md)。
+- [2026-09-19 周期液滴离线复算与使用边界](docs/archive/offline_flow_review_20260919.md)：修复相位平均越界，保留速度混叠候选与异常窗口，附旧结果审计。
+- [2026-09-07 泵机与相机实机读取验证](docs/archive/live_hardware_validation_20260907.md)：偶校验通信、12 秒采集、帧号缺口及待验证事项。
+- [2026-09-07 背景纹理误检离线验证](docs/archive/background_texture_validation_20260907.md)。

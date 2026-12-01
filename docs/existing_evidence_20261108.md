@@ -1,6 +1,6 @@
 # 使用已有数据修正识别并核验控制调用链
 
-本轮不新增硬件实验。入口`tools/advance_existing_evidence.py`使用四批已有人工图，
+本轮不新增硬件实验。入口`archive/legacy_tools/advance_existing_evidence.py`使用四批已有人工图，
 核对原图SHA、按整次采集分组，训练研究候选并比较原模型。
 
 ## 识别

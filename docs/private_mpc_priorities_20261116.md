@@ -84,7 +84,7 @@ Q1 是连续油相，Q2 是分散水相；比例降低提高分散相占比、�
 ## 复现与产物
 
 ```powershell
-.venv\Scripts\python.exe tools/benchmark_private_priorities.py --single-source <单输入私库流程产物> --two-input-source <双输入私库流程产物> --priority-only --refine-models --seed 202611167 --target-log-lengths 0.035 -0.03 0.02 --output <新的输出目录>
+.venv\Scripts\python.exe archive/legacy_tools/benchmark_private_priorities.py --single-source <单输入私库流程产物> --two-input-source <双输入私库流程产物> --priority-only --refine-models --seed 202611167 --target-log-lengths 0.035 -0.03 0.02 --output <新的输出目录>
 .venv\Scripts\python.exe -m pytest -q
 ```
 
