@@ -18,7 +18,7 @@
 相差很大，不能靠新建反馈类或残差训练声称已经解决。数值搜索不是全局最优证明，
 也不能据此认定真实装置不可达；流量量化、时滞和重启泄压尚未包含在该静态范围内。
 
-可复现工具 `tools/audit_archived_control_authority.py` 只读档案，不连接设备。
+可复现工具 `archive/legacy_tools/audit_archived_control_authority.py` 只读档案，不连接设备。
 归档 `archived_control_authority_72p5_v1.json` 带输入SHA256和明确的离线标记。
 
 ## 已连接的执行链

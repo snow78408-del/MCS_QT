@@ -22,13 +22,26 @@ YOLO_PREPROCESS_MODES = frozenset(
 )
 
 
-def axial_yolo_image(gray, *, preprocess_mode: str = "percentile_1_99", normalized=None):
+def axial_yolo_input(
+    gray,
+    *,
+    preprocess_mode: str = "percentile_1_99",
+    normalized=None,
+    matrix=None,
+):
+    """Build YOLO BGR input AND return exact horizontal scale factor from native coordinates.
+
+    For ``percentile_1_99`` and ``robust_interior_iqr``, width equals ``gray.shape[1]`` and
+    ``x_scale == 1.0``. For ``channel_model_view``, the isotropic width produced by
+    ``model_view`` is preserved and ``x_scale == matrix[0, 0]`` must be used to map YOLO
+    horizontal boxes back to native coordinates via ``x_native = x_yolo / x_scale``.
+    """
     if preprocess_mode not in YOLO_PREPROCESS_MODES:
         raise ValueError(f"Unsupported YOLO preprocess_mode: {preprocess_mode!r}")
     if preprocess_mode == "percentile_1_99":
         low, high = np.percentile(gray, [1, 99])
         image = np.clip((gray.astype(np.float32) - low) * 255 / max(float(high - low), 2.0), 0, 255).astype(np.uint8)
-        return cv2.cvtColor(cv2.resize(image, (gray.shape[1], 128)), cv2.COLOR_GRAY2BGR)
+        return cv2.cvtColor(cv2.resize(image, (gray.shape[1], 128)), cv2.COLOR_GRAY2BGR), 1.0
     if preprocess_mode == "robust_interior_iqr":
         height = int(gray.shape[0])
         margin = max(1, int(round(0.10 * height))) if height >= 10 else 0
@@ -39,12 +52,20 @@ def axial_yolo_image(gray, *, preprocess_mode: str = "percentile_1_99", normaliz
         low = med - 2.5 * iqr
         high = med + 2.5 * iqr
         image = np.clip((gray.astype(np.float32) - low) * 255 / max(high - low, 2.0), 0, 255).astype(np.uint8)
-        return cv2.cvtColor(cv2.resize(image, (gray.shape[1], 128)), cv2.COLOR_GRAY2BGR)
-    # channel_model_view aligns YOLO normalization with the CNN/DINO row-centered view.
-    view = normalized if normalized is not None else model_view(gray, dict(channel_span_px=31, row_center=True))[0]
+        return cv2.cvtColor(cv2.resize(image, (gray.shape[1], 128)), cv2.COLOR_GRAY2BGR), 1.0
+    # channel_model_view preserves model_view width and reports exact horizontal scale matrix[0, 0].
+    if normalized is not None and matrix is not None:
+        view, mat = normalized, matrix
+    else:
+        view, mat = model_view(gray, dict(channel_span_px=31, row_center=True))
+    x_scale = float(mat[0, 0])
     low, high = np.percentile(view, [2, 98])
     image = np.clip((view.astype(np.float32) - low) * 255 / max(float(high - low), 1e-3), 0, 255).astype(np.uint8)
-    return cv2.cvtColor(cv2.resize(image, (gray.shape[1], 128)), cv2.COLOR_GRAY2BGR)
+    return cv2.cvtColor(cv2.resize(image, (view.shape[1], 128)), cv2.COLOR_GRAY2BGR), x_scale
+
+
+def axial_yolo_image(gray, *, preprocess_mode: str = "percentile_1_99", normalized=None):
+    return axial_yolo_input(gray, preprocess_mode=preprocess_mode, normalized=normalized)[0]
 
 
 def overlap(a, b):
@@ -138,12 +159,14 @@ class YoloReviewedRecognition:
         normalized, matrix = model_view(gray, dict(channel_span_px=31, row_center=True))
         with self._lock:
             probability = self.cnn.probability(normalized)
+            yolo_img, yolo_x_scale = axial_yolo_input(
+                gray,
+                preprocess_mode=self.parameters.get("preprocess_mode", "percentile_1_99"),
+                normalized=normalized,
+                matrix=matrix,
+            )
             output = self.yolo.predict(
-                axial_yolo_image(
-                    gray,
-                    preprocess_mode=self.parameters.get("preprocess_mode", "percentile_1_99"),
-                    normalized=normalized,
-                ),
+                yolo_img,
                 imgsz=640,
                 conf=0.001,
                 iou=0.5,
@@ -157,7 +180,7 @@ class YoloReviewedRecognition:
             maps = self._correction_maps(gray, normalized)
         kept = []
         for box, score in sorted(zip(boxes, confidence), key=lambda v: -float(v[1])):
-            pair = [float(box[0]), float(box[2])]
+            pair = [float(box[0]) / yolo_x_scale, float(box[2]) / yolo_x_scale]
             if (
                 float(score) >= 0.1
                 and 0 < pair[0] < pair[1] < gray.shape[1] - 1

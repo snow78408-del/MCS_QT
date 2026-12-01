@@ -56,9 +56,9 @@ score只读人工答案和冻结预测，不训练、不调阈值；不完整标
 .\.venv\Scripts\python.exe tools/complete_vision_evidence.py run `
   --model <上轮precision_vision目录> --previous <上轮28图冻结包> `
   --correction <本批离线修正根目录> --output <新视觉结果目录>
-.\.venv\Scripts\python.exe tools/moving_horizon_history_lab.py `
+.\.venv\Scripts\python.exe archive/legacy_tools/moving_horizon_history_lab.py `
   --audit <已核对来源的历史审计目录> --output <新状态估计目录>
-.\.venv\Scripts\python.exe tools/offline_search_control_benchmark.py --output <新合成验证目录>
+.\.venv\Scripts\python.exe archive/legacy_tools/offline_search_control_benchmark.py --output <新合成验证目录>
 ```
 
 当前总报告由`tools/offline_completion_report.py`汇总命名的三个子目录，含每项完成状态、

@@ -40,7 +40,7 @@
 
 ## 3. 92,436帧的波动诊断
 
-`backend/vision/fluctuation_spectrum.py`与`tools/remaining_literature_lab.py`
+`backend/vision/fluctuation_spectrum.py`与`archive/legacy_tools/remaining_literature_lab.py`
 核对选定完成轮次登记、原始manifest、扶正缓存SHA及单调时钟对应关系，分析七档全部
 92,436帧。按实际burst标签把100Hz段和20Hz段分开，段内长缺口再次切分；保留末尾
 不足样本段并标记不足，不把它混入前一段。
@@ -63,9 +63,9 @@
 ## 复现与产物
 
 ```powershell
-.\.venv\Scripts\python.exe tools/remaining_literature_lab.py `
+.\.venv\Scripts\python.exe archive/legacy_tools/remaining_literature_lab.py `
   --experiments <项目外实验根目录> --output <新结果目录>
-.\.venv\Scripts\python.exe tools/remaining_literature_report.py --root <结果目录>
+.\.venv\Scripts\python.exe archive/legacy_tools/remaining_literature_report.py --root <结果目录>
 ```
 
 最终目录`remaining_literature_20261107_v4`含逐段功率谱、原时间轴代理NPZ、真实身份

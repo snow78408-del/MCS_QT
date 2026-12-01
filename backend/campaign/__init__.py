@@ -5,6 +5,7 @@ from .bundle import write_campaign_bundle
 from .gates import (
     check_baseline_ready,
     check_span_feasibility,
+    check_steady_windows,
     compare_paired_win_ratio,
     evaluate_hold_qualification,
 )
@@ -35,6 +36,7 @@ __all__ = [
     "WindowObservation",
     "check_baseline_ready",
     "check_span_feasibility",
+    "check_steady_windows",
     "compare_paired_win_ratio",
     "evaluate_hold_qualification",
     "run_isolated_restart",

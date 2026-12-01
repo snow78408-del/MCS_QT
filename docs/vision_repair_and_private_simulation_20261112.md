@@ -41,7 +41,7 @@
 
 `counterfactual_survey_study`单独保存假设私库建立成功的范围、协议和模拟；不写成真实`ResponseExperiment`，也不新增正式`ResponseModel`。登记前后现有37条合格共库响应与5个模型保持不变，数据库有备份。
 
-`tools/survey_repair_study.py`准备原图哈希索引、修复后的评估回归和第一版条件模拟；`tools/refine_survey_counterfactual.py`运行有事务/停机预算、时间加权保持评分的修订模拟。使用项目`.venv/Scripts/python.exe`，输入显式包括分析根目录、原图根目录、数据库、上下文、宽度和深度。
+`tools/survey_repair_study.py`准备原图哈希索引、修复后的评估回归和第一版条件模拟；`archive/legacy_tools/refine_survey_counterfactual.py`运行有事务/停机预算、时间加权保持评分的修订模拟。使用项目`.venv/Scripts/python.exe`，输入显式包括分析根目录、原图根目录、数据库、上下文、宽度和深度。
 
 共库登记通过`--register-only`执行，要求完整修订模拟已经存在。实际尺寸仍不合格，原有控制模型保持原版本。
 

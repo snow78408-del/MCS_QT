@@ -82,7 +82,7 @@
 
 ## 复现与交付
 
-工具：`tools/post_pump_unified_model.py`、`tools/report_post_pump_unified.py`。
+工具：`tools/post_pump_unified_model.py`、`archive/legacy_tools/report_post_pump_unified.py`。
 
 ```powershell
 .\.venv\Scripts\python.exe tools/post_pump_unified_model.py --root <实验根目录> --output <新目录>

@@ -7,7 +7,27 @@ from typing import Any, Sequence
 
 import numpy as np
 
-from .models import WindowObservation
+from .models import FlowPair, WindowObservation
+
+
+def _windows_contiguous(
+    prev: WindowObservation,
+    cur: WindowObservation,
+    *,
+    max_gap_s: float = 1.0,
+    flow_tol_ul_min: float = 0.05,
+) -> bool:
+    if cur.epoch != prev.epoch:
+        return False
+    if cur.window_index != prev.window_index + 1:
+        return False
+    gap = cur.source_start_s - prev.source_end_s
+    if gap < -1e-6 or gap > max_gap_s:
+        return False
+    if prev.flow_readback is not None and cur.flow_readback is not None:
+        if not prev.flow_readback.matches(cur.flow_readback, tol_ul_min=flow_tol_ul_min):
+            return False
+    return True
 
 
 def check_span_feasibility(
@@ -44,15 +64,126 @@ def check_span_feasibility(
     }
 
 
+def check_steady_windows(
+    windows: Sequence[WindowObservation],
+    *,
+    expected_flow: FlowPair | None = None,
+    min_coverage: float = 0.9,
+    max_spread_um: float = 1.50,
+    max_trend_um: float = 1.00,
+    max_gap_s: float = 1.0,
+    flow_tol_ul_min: float = 0.05,
+) -> dict[str, Any]:
+    """Audit steadiness under identical flow, contiguous epoch/time, spread, and drift caps."""
+    seq = list(windows)
+    if not seq:
+        return {
+            "steady": False,
+            "status": "stability_unconfirmed_no_windows",
+            "valid_windows": 0,
+            "total_windows": 0,
+            "median_um": None,
+            "spread_um": None,
+            "trend_um": None,
+            "regime_counts": {},
+        }
+    regime_counts: dict[str, int] = {}
+    for w in seq:
+        regime_counts[w.regime_label] = regime_counts.get(w.regime_label, 0) + 1
+
+    valid = [w for w in seq if w.is_valid(min_coverage) and w.center_um is not None]
+    centers = [float(w.center_um) for w in valid if w.center_um is not None]
+    med = float(median(centers)) if centers else None
+    spread = float(max(centers) - min(centers)) if len(centers) >= 2 else (0.0 if centers else None)
+    trend: float | None = None
+    if len(centers) >= 2:
+        half = max(1, len(centers) // 2)
+        trend = float(abs(median(centers[-half:]) - median(centers[:half])))
+
+    # Priority 1: Non-droplet observed regimes vs low-coverage unresolved measurement.
+    if len(valid) < len(seq):
+        non_complete = [w.regime_label for w in seq if w.regime_label != "complete_droplet"]
+        if non_complete:
+            dominant = max(set(non_complete), key=non_complete.count)
+            status = f"regime_{dominant}"
+        else:
+            status = "stability_unconfirmed_low_coverage"
+        return {
+            "steady": False,
+            "status": status,
+            "valid_windows": len(valid),
+            "total_windows": len(seq),
+            "median_um": med,
+            "spread_um": spread,
+            "trend_um": trend,
+            "regime_counts": regime_counts,
+        }
+
+    # Priority 2: Contiguous epoch, window index, timestamp, and flow readback match.
+    if expected_flow is not None:
+        for w in seq:
+            if w.flow_readback is not None and not w.flow_readback.matches(expected_flow, tol_ul_min=flow_tol_ul_min):
+                return {
+                    "steady": False,
+                    "status": "flow_readback_mismatch",
+                    "valid_windows": len(valid),
+                    "total_windows": len(seq),
+                    "median_um": med,
+                    "spread_um": spread,
+                    "trend_um": trend,
+                    "regime_counts": regime_counts,
+                }
+    for prev, cur in zip(seq, seq[1:]):
+        if not _windows_contiguous(prev, cur, max_gap_s=max_gap_s, flow_tol_ul_min=flow_tol_ul_min):
+            return {
+                "steady": False,
+                "status": "window_discontinuity",
+                "valid_windows": len(valid),
+                "total_windows": len(seq),
+                "median_um": med,
+                "spread_um": spread,
+                "trend_um": trend,
+                "regime_counts": regime_counts,
+            }
+
+    # Priority 3: Dispersion & drift bounds (AGENTS.md: size_variation_unstable).
+    if (spread is not None and spread > max_spread_um) or (trend is not None and trend > max_trend_um):
+        return {
+            "steady": False,
+            "status": "size_variation_unstable",
+            "valid_windows": len(valid),
+            "total_windows": len(seq),
+            "median_um": med,
+            "spread_um": spread,
+            "trend_um": trend,
+            "regime_counts": regime_counts,
+        }
+
+    return {
+        "steady": True,
+        "status": "admitted_steady",
+        "valid_windows": len(valid),
+        "total_windows": len(seq),
+        "median_um": med,
+        "spread_um": spread,
+        "trend_um": trend,
+        "regime_counts": regime_counts,
+    }
+
+
 def check_baseline_ready(
     windows: Sequence[WindowObservation],
     *,
     required_windows: int = 6,
     min_coverage: float = 0.9,
+    expected_flow: FlowPair | None = None,
     reference_um: float | None = None,
     max_drift_um: float | None = None,
+    max_spread_um: float = 1.50,
+    max_trend_um: float = 1.00,
+    max_gap_s: float = 1.0,
 ) -> dict[str, Any]:
-    """Verify baseline steadiness, optical coverage, and cross-arm drift budget."""
+    """Verify baseline steadiness, identical flow, contiguity, and cross-arm drift."""
     tail = list(windows[-required_windows:])
     if len(tail) < required_windows:
         return {
@@ -63,37 +194,47 @@ def check_baseline_ready(
             "baseline_median_um": None,
             "drift_um": None,
         }
-    valid_centers = [float(w.center_um) for w in tail if w.is_valid(min_coverage) and w.center_um is not None]
-    if len(valid_centers) < required_windows:
+    steady = check_steady_windows(
+        tail,
+        expected_flow=expected_flow,
+        min_coverage=min_coverage,
+        max_spread_um=max_spread_um,
+        max_trend_um=max_trend_um,
+        max_gap_s=max_gap_s,
+    )
+    if not steady["steady"]:
         return {
             "ready": False,
-            "reason": "baseline_coverage_below_threshold",
-            "valid_windows": len(valid_centers),
+            "reason": steady["status"],
+            "valid_windows": steady["valid_windows"],
             "required_windows": required_windows,
-            "baseline_median_um": float(median(valid_centers)) if valid_centers else None,
+            "baseline_median_um": steady["median_um"],
+            "window_spread_um": steady["spread_um"],
+            "window_trend_um": steady["trend_um"],
             "drift_um": None,
         }
-    center = float(median(valid_centers))
-    spread = float(max(valid_centers) - min(valid_centers))
+    center = float(steady["median_um"])
     drift = None if reference_um is None else abs(center - reference_um)
     if drift is not None and max_drift_um is not None and drift > max_drift_um:
         return {
             "ready": False,
             "reason": "baseline_drift_exceeded",
-            "valid_windows": len(valid_centers),
+            "valid_windows": steady["valid_windows"],
             "required_windows": required_windows,
             "baseline_median_um": center,
-            "window_spread_um": spread,
+            "window_spread_um": steady["spread_um"],
+            "window_trend_um": steady["trend_um"],
             "drift_um": float(drift),
             "max_drift_um": float(max_drift_um),
         }
     return {
         "ready": True,
         "reason": "ok",
-        "valid_windows": len(valid_centers),
+        "valid_windows": steady["valid_windows"],
         "required_windows": required_windows,
         "baseline_median_um": center,
-        "window_spread_um": spread,
+        "window_spread_um": steady["spread_um"],
+        "window_trend_um": steady["trend_um"],
         "drift_um": None if drift is None else float(drift),
     }
 
@@ -105,25 +246,36 @@ def evaluate_hold_qualification(
     tolerance_um: float,
     required_windows: int = 6,
     min_coverage: float = 0.9,
+    max_gap_s: float = 1.0,
+    flow_tol_ul_min: float = 0.05,
 ) -> dict[str, Any]:
-    """Evaluate contiguous hold qualification (never dropping invalid windows from denominator)."""
+    """Evaluate strictly contiguous same-epoch, same-flow, accepted-quality hold windows."""
     if required_windows < 1:
         raise ValueError("required_windows must be >= 1")
     total = len(windows)
     first_hold_end_index: int | None = None
     streak = 0
+    prev_win: WindowObservation | None = None
+
     for idx, win in enumerate(windows):
         in_band = (
             win.is_valid(min_coverage)
             and win.center_um is not None
             and abs(win.center_um - target_um) <= tolerance_um
         )
-        if in_band:
-            streak += 1
-            if streak >= required_windows and first_hold_end_index is None:
-                first_hold_end_index = idx
-        else:
+        if not in_band:
             streak = 0
+            prev_win = None
+            continue
+        if prev_win is not None and _windows_contiguous(
+            prev_win, win, max_gap_s=max_gap_s, flow_tol_ul_min=flow_tol_ul_min
+        ):
+            streak += 1
+        else:
+            streak = 1
+        prev_win = win
+        if streak >= required_windows and first_hold_end_index is None:
+            first_hold_end_index = idx
 
     qualified = first_hold_end_index is not None
     if qualified and first_hold_end_index is not None:
@@ -164,13 +316,16 @@ def compare_paired_win_ratio(
     time_threshold_s: float = 20.0,
     ratio_threshold: float = 0.10,
 ) -> dict[str, Any]:
-    """Hierarchical paired comparison aligned with AGENTS.md 2026-11-28 priorities.
+    """Hierarchical paired comparison aligned with AGENTS.md 2026-11-28 priorities."""
+    a_entered = bool(arm_a.get("entered_closed_loop", True))
+    b_entered = bool(arm_b.get("entered_closed_loop", True))
+    if not (a_entered and b_entered):
+        return {
+            "winner": "incomparable",
+            "decided_at_tier": 0,
+            "criterion": "baseline_or_reset_mismatch",
+        }
 
-    Tier 1: Active arrival + contiguous hold success
-    Tier 2: Fewer confirmed restarts / feedback corrections
-    Tier 3: Shorter time to first confirmed hold (difference > time_threshold_s)
-    Tier 4: Lower final Q1/Q2 ratio (difference > ratio_threshold)
-    """
     a_ok = bool(arm_a.get("achieved_and_held", False))
     b_ok = bool(arm_b.get("achieved_and_held", False))
     if a_ok != b_ok:
