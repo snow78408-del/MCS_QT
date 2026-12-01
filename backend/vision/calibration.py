@@ -20,6 +20,111 @@ VALID_DEPTH_SOURCES = frozenset(
 )
 
 
+@dataclass(frozen=True, slots=True)
+class OpticalScaleReconciliation:
+    """Reconcile nominal camera-microscope optics against known channel width W.
+
+    Nominal optics (pixel_pitch_um / (objective_mag * relay_mag)) often deviate
+    from true image scale due to objective/relay tolerance and C-mount mismatch.
+    Comparing nominal scale against ``channel_width_um / measured_channel_span_px``
+    exposes optical drift immediately while honestly tracking fabrication
+    tolerance on nominal W (and NEVER silently setting physical_scale_verified=True).
+    """
+
+    sensor_pixel_pitch_um: float
+    objective_magnification: float
+    relay_magnification: float
+    channel_width_um: float
+    measured_channel_span_px: float
+    nominal_um_per_px: float
+    channel_derived_um_per_px: float
+    effective_magnification: float
+    relative_discrepancy: float
+    channel_width_tolerance_um: float
+    estimated_scale_uncertainty_um_per_px: float
+    recommended_um_per_px: float
+    status: str
+    independent_physical_verification_required: bool = True
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def reconcile_optical_scale(
+    *,
+    sensor_pixel_pitch_um: float,
+    objective_magnification: float,
+    channel_width_um: float,
+    measured_channel_span_px: float,
+    relay_magnification: float = 1.0,
+    channel_span_std_px: float = 0.0,
+    channel_width_tolerance_um: float = 2.0,
+    max_nominal_discrepancy: float = 0.05,
+    max_plausible_discrepancy: float = 0.25,
+) -> OpticalScaleReconciliation:
+    """Compute nominal vs channel-width-derived um/px scale and flag mismatch.
+
+    Uses standard first-order error propagation combining wall-detection jitter
+    (``channel_span_std_px``) and nominal mold/PDMS channel-width fabrication
+    tolerance (``channel_width_tolerance_um``). Even when channel-derived scale
+    is recommended over inaccurate nominal microscope optics, independent
+    micrometer-reticle + offline free-sphere validation remains required before
+    claiming verified physical metrology.
+    """
+    for name, val in (
+        ("sensor_pixel_pitch_um", sensor_pixel_pitch_um),
+        ("objective_magnification", objective_magnification),
+        ("relay_magnification", relay_magnification),
+        ("channel_width_um", channel_width_um),
+        ("measured_channel_span_px", measured_channel_span_px),
+    ):
+        if not math.isfinite(val) or val <= 0.0:
+            raise ValueError(f"{name} must be finite and positive")
+    for name, val in (
+        ("channel_span_std_px", channel_span_std_px),
+        ("channel_width_tolerance_um", channel_width_tolerance_um),
+    ):
+        if not math.isfinite(val) or val < 0.0:
+            raise ValueError(f"{name} must be finite and non-negative")
+
+    nominal_scale = sensor_pixel_pitch_um / (objective_magnification * relay_magnification)
+    channel_scale = channel_width_um / measured_channel_span_px
+    eff_mag = sensor_pixel_pitch_um / channel_scale
+    rel_disc = (channel_scale - nominal_scale) / nominal_scale
+
+    # First-order relative uncertainty propagation: sqrt((dW/W)^2 + (dS/S)^2)
+    rel_unc = math.hypot(
+        channel_width_tolerance_um / channel_width_um,
+        channel_span_std_px / measured_channel_span_px,
+    )
+    est_unc = channel_scale * rel_unc
+
+    abs_disc = abs(rel_disc)
+    if abs_disc <= max_nominal_discrepancy:
+        status = "consistent_within_tolerance"
+    elif abs_disc <= max_plausible_discrepancy:
+        status = "nominal_optics_mismatch_use_channel_scale"
+    else:
+        status = "large_mismatch_verify_objective_relay_and_wall_width"
+
+    return OpticalScaleReconciliation(
+        sensor_pixel_pitch_um=float(sensor_pixel_pitch_um),
+        objective_magnification=float(objective_magnification),
+        relay_magnification=float(relay_magnification),
+        channel_width_um=float(channel_width_um),
+        measured_channel_span_px=float(measured_channel_span_px),
+        nominal_um_per_px=float(nominal_scale),
+        channel_derived_um_per_px=float(channel_scale),
+        effective_magnification=float(eff_mag),
+        relative_discrepancy=float(rel_disc),
+        channel_width_tolerance_um=float(channel_width_tolerance_um),
+        estimated_scale_uncertainty_um_per_px=float(est_unc),
+        recommended_um_per_px=float(channel_scale),
+        status=status,
+        independent_physical_verification_required=True,
+    )
+
+
 def _is_sha256_hex(value: str) -> bool:
     return len(value) == 64 and all(char in "0123456789abcdef" for char in value)
 
