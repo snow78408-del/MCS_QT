@@ -40,16 +40,24 @@ def confined_path(root: Path, name: str) -> Path:
 
 
 def discover_sessions(root: Path) -> list[Path]:
+    base = Path(root).resolve()
+    if not base.exists():
+        raise FileNotFoundError(f"Session root does not exist: {base}")
     rg_bin = shutil.which("rg")
     if rg_bin is not None:
         result = subprocess.run(
-            [rg_bin, "--files", str(root), "-g", "session_summary.json", "-g", "frame_manifest.ndjson"],
+            [rg_bin, "--files", str(base), "-g", "session_summary.json", "-g", "frame_manifest.ndjson"],
             capture_output=True,
             text=True,
-            check=True,
+            check=False,
         )
+        if result.returncode == 1:
+            return []
+        if result.returncode != 0:
+            raise subprocess.CalledProcessError(
+                result.returncode, result.args, output=result.stdout, stderr=result.stderr
+            )
         return sorted({Path(line).resolve().parent for line in result.stdout.splitlines() if line.strip()})
-    base = Path(root).resolve()
     found: set[Path] = set()
     for name in ("session_summary.json", "frame_manifest.ndjson"):
         for path in base.rglob(name):

@@ -234,7 +234,7 @@ FIR后段RMSE为1.21px。5Hz口径下Chronos F2后段RMSE为1.16px，排名随�
 ```powershell
 .venv/Scripts/python.exe -m pip install -e ".[research-models,offline-analysis]"
 .venv/Scripts/python.exe tools/download_research_models.py --output <数据目录/cache/research_models>
-.venv/Scripts/python.exe tools/run_foundation_research.py --source <source_manifest_curated.json> --labels <dataset_manifest.json> --dataset <cross_date_1hz_curated.json> --evaluation-dataset <primary_5hz_curated.json> --models <数据目录/cache/research_models> --output <新的结果目录>
+.venv/Scripts/python.exe archive/legacy_tools/run_foundation_research.py --source <source_manifest_curated.json> --labels <dataset_manifest.json> --dataset <cross_date_1hz_curated.json> --evaluation-dataset <primary_5hz_curated.json> --models <数据目录/cache/research_models> --output <新的结果目录>
 ```
 
 全部输出目录必须新建，拒绝覆盖。入口结果为 `index.html`、`report.md` 和 `delivery.json`；HTML可在本机浏览器打开。

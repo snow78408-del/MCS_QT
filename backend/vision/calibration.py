@@ -24,6 +24,12 @@ def _is_sha256_hex(value: str) -> bool:
     return len(value) == 64 and all(char in "0123456789abcdef" for char in value)
 
 
+def _parse_strict_bool(value: Any, *, field_name: str) -> bool:
+    if isinstance(value, bool):
+        return value
+    raise ValueError(f"{field_name} must be a JSON boolean (True/False), got {value!r}")
+
+
 @dataclass(frozen=True, slots=True)
 class PhysicalMetrologyRecord:
     """Independent physical geometry & offline free-sphere validation metadata."""
@@ -38,6 +44,8 @@ class PhysicalMetrologyRecord:
     offline_sphere_loa_um: tuple[float, float] | None = None
     offline_sphere_n_droplets: int = 0
     offline_validation_sha256: str | None = None
+    max_allowed_abs_bias_um: float = 2.0
+    max_allowed_loa_half_width_um: float = 2.5
     physical_scale_verified: bool = False
 
     def __post_init__(self) -> None:
@@ -53,6 +61,8 @@ class PhysicalMetrologyRecord:
             loa = (float(raw_loa[0]), float(raw_loa[1]))
         raw_digest = values.get("offline_validation_sha256")
         digest = None if raw_digest is None else str(raw_digest).lower().strip()
+        raw_verified = values.get("physical_scale_verified", False)
+        verified = _parse_strict_bool(raw_verified, field_name="physical_scale_verified")
         record = cls(
             channel_width_um=float(values.get("channel_width_um", 0.0)),
             channel_depth_um=float(values.get("channel_depth_um", 0.0)),
@@ -68,12 +78,16 @@ class PhysicalMetrologyRecord:
             offline_sphere_loa_um=loa,
             offline_sphere_n_droplets=int(values.get("offline_sphere_n_droplets", 0)),
             offline_validation_sha256=digest,
-            physical_scale_verified=bool(values.get("physical_scale_verified", False)),
+            max_allowed_abs_bias_um=float(values.get("max_allowed_abs_bias_um", 2.0)),
+            max_allowed_loa_half_width_um=float(values.get("max_allowed_loa_half_width_um", 2.5)),
+            physical_scale_verified=verified,
         )
         record.validate()
         return record
 
     def validate(self) -> None:
+        if not isinstance(self.physical_scale_verified, bool):
+            raise ValueError("physical_scale_verified must be a boolean")
         if not math.isfinite(self.channel_width_um) or self.channel_width_um <= 0.0:
             raise ValueError("channel_width_um must be finite and positive")
         if not math.isfinite(self.channel_depth_um) or self.channel_depth_um <= 0.0:
@@ -86,6 +100,10 @@ class PhysicalMetrologyRecord:
             raise ValueError("volume_correction_factor must be finite and positive")
         if not math.isfinite(self.end_correction_widths) or self.end_correction_widths < 0.0:
             raise ValueError("end_correction_widths must be finite and non-negative")
+        if not math.isfinite(self.max_allowed_abs_bias_um) or self.max_allowed_abs_bias_um <= 0.0:
+            raise ValueError("max_allowed_abs_bias_um must be finite and positive")
+        if not math.isfinite(self.max_allowed_loa_half_width_um) or self.max_allowed_loa_half_width_um <= 0.0:
+            raise ValueError("max_allowed_loa_half_width_um must be finite and positive")
         if self.offline_sphere_bias_um is not None and not math.isfinite(self.offline_sphere_bias_um):
             raise ValueError("offline_sphere_bias_um must be finite")
         if self.offline_sphere_loa_um is not None:
@@ -105,6 +123,17 @@ class PhysicalMetrologyRecord:
                 raise ValueError("physical_scale_verified requires offline Bland-Altman bias and LoA")
             if not self.offline_validation_sha256:
                 raise ValueError("physical_scale_verified requires offline_validation_sha256")
+            if abs(self.offline_sphere_bias_um) > self.max_allowed_abs_bias_um:
+                raise ValueError(
+                    f"offline_sphere_bias_um ({self.offline_sphere_bias_um:.3f}) exceeds "
+                    f"max_allowed_abs_bias_um ({self.max_allowed_abs_bias_um:.3f})"
+                )
+            loa_half = 0.5 * (self.offline_sphere_loa_um[1] - self.offline_sphere_loa_um[0])
+            if loa_half > self.max_allowed_loa_half_width_um:
+                raise ValueError(
+                    f"offline_sphere_loa half-width ({loa_half:.3f}) exceeds "
+                    f"max_allowed_loa_half_width_um ({self.max_allowed_loa_half_width_um:.3f})"
+                )
 
     def to_dict(self) -> dict[str, Any]:
         payload = asdict(self)

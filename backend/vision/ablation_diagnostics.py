@@ -145,7 +145,14 @@ def decompose_window_variance(
     *,
     target_tolerance_um: float,
 ) -> dict[str, Any]:
-    """Orthogonally separate algorithm bias, measurement scatter, and true droplet scatter."""
+    """Decompose auto window variance WITH explicit covariance between measurement error and true size.
+
+    Exact identity:
+      Var(auto) = Var(auto - manual) + Var(manual) + 2 * Cov(auto - manual, manual).
+    Reports both the exact observed scatter (``sigma_auto_observed_um``) and the
+    zero-covariance quadrature bound (``sigma_quadrature_independent_um``), flagging
+    strong correlation so correlated errors cannot silently distort tolerance sizing.
+    """
     if len(auto_windows_um) != len(manual_windows_um) or len(auto_windows_um) < 2:
         raise ValueError("At least 2 matched auto/manual windows are required")
     if target_tolerance_um <= 0.0 or not math.isfinite(target_tolerance_um):
@@ -158,8 +165,14 @@ def decompose_window_variance(
     sigma_meas = float(np.std(meas_diff, ddof=1))
     sigma_drop = float(np.std(manual, ddof=1))
     sigma_auto = float(np.std(auto, ddof=1))
+    cov_matrix = np.cov(meas_diff, manual, ddof=1)
+    cov_meas_drop = float(cov_matrix[0, 1])
+    denom = sigma_meas * sigma_drop
+    corr_meas_drop = float(cov_meas_drop / denom) if denom > 1e-12 else 0.0
     sigma_quadrature = float(math.hypot(sigma_meas, sigma_drop))
-    three_sigma = 3.0 * sigma_quadrature
+    three_sigma_observed = 3.0 * sigma_auto
+    three_sigma_independent = 3.0 * sigma_quadrature
+    cov_warning = abs(corr_meas_drop) > 0.30
     dominant = "measurement_noise" if sigma_meas >= sigma_drop else "droplet_fluctuation"
 
     return {
@@ -168,9 +181,14 @@ def decompose_window_variance(
         "sigma_meas_um": sigma_meas,
         "sigma_drop_um": sigma_drop,
         "sigma_auto_observed_um": sigma_auto,
-        "sigma_combined_um": sigma_quadrature,
-        "three_sigma_um": three_sigma,
+        "cov_meas_drop_um2": cov_meas_drop,
+        "corr_meas_drop": corr_meas_drop,
+        "covariance_warning": bool(cov_warning),
+        "sigma_quadrature_independent_um": sigma_quadrature,
+        "three_sigma_observed_um": three_sigma_observed,
+        "three_sigma_independent_um": three_sigma_independent,
         "target_tolerance_um": float(target_tolerance_um),
-        "feasible_at_3sigma": bool(three_sigma <= target_tolerance_um),
+        "feasible_at_3sigma_observed": bool(three_sigma_observed <= target_tolerance_um),
+        "feasible_at_3sigma_independent": bool(three_sigma_independent <= target_tolerance_um),
         "dominant_scatter_source": dominant,
     }
