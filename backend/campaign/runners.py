@@ -2,11 +2,11 @@
 from __future__ import annotations
 
 import math
-from statistics import median
 from typing import Any, Sequence
 
 from .gates import (
     check_baseline_ready,
+    check_steady_windows,
     compare_paired_win_ratio,
     evaluate_hold_qualification,
 )
@@ -37,13 +37,32 @@ def _collect_windows(gateway: BenchGateway, count: int) -> list[WindowObservatio
     return [gateway.observe_window() for _ in range(count)]
 
 
-class SealedScanOracle:
-    """Blind query interface over a sealed single-pass chip scan (Scheme B)."""
+def _stop_is_verified(stop_record: dict[str, Any] | None) -> bool:
+    return bool(stop_record is not None and stop_record.get("verified") is True)
 
-    def __init__(self, stations: Sequence[dict[str, Any]], *, max_budget: int = 3) -> None:
+
+class SealedScanOracle:
+    """Blind query interface over a sealed single-pass chip scan (Scheme B).
+
+    Enforces strict separation between exploration stations and reserved
+    validation stations, deduplicates unique admitted nodes, and tracks
+    repeat queries separately while charging every query to the budget.
+    """
+
+    def __init__(
+        self,
+        stations: Sequence[dict[str, Any]],
+        *,
+        max_budget: int = 3,
+        reserved_validation_flows: Sequence[FlowPair] = (),
+    ) -> None:
         if max_budget < 1:
             raise ValueError("max_budget must be >= 1")
-        self._by_key = {self._key(row["requested"]): dict(row) for row in stations}
+        self._reserved_keys = {self._key(f) for f in reserved_validation_flows}
+        self._all_by_key = {self._key(row["requested"]): dict(row) for row in stations}
+        self._exploration_by_key = {
+            k: v for k, v in self._all_by_key.items() if k not in self._reserved_keys
+        }
         self._max_budget = max_budget
         self._arm_logs: dict[str, list[dict[str, Any]]] = {}
 
@@ -58,17 +77,24 @@ class SealedScanOracle:
         if len(log) >= self._max_budget:
             raise RuntimeError(f"Arm {arm_name!r} exceeded exploration budget ({self._max_budget})")
         key = self._key(flow)
-        if key not in self._by_key:
+        if key in self._reserved_keys:
+            raise PermissionError(
+                f"Flow {flow.as_tuple()} is reserved for independent validation and cannot be queried during calibration"
+            )
+        seen_keys = {self._key(item["requested"]) for item in log}
+        is_repeat = key in seen_keys
+        if key not in self._exploration_by_key:
             record = {
                 "attempt_index": len(log) + 1,
                 "requested": flow.to_dict(),
                 "status": "out_of_sealed_grid",
                 "admitted": False,
                 "median_um": None,
+                "is_repeat_query": is_repeat,
             }
             log.append(record)
             return dict(record)
-        station = self._by_key[key]
+        station = self._exploration_by_key[key]
         record = {
             "attempt_index": len(log) + 1,
             "requested": flow.to_dict(),
@@ -77,18 +103,34 @@ class SealedScanOracle:
             "median_um": station["median_um"],
             "coverage": station["coverage"],
             "regime_label": station["regime_label"],
+            "is_repeat_query": is_repeat,
         }
         log.append(record)
         return dict(record)
 
+    def evaluate_reserved(self, flow: FlowPair) -> dict[str, Any]:
+        """Evaluator-only readback for a reserved validation flow (never called by arms)."""
+        key = self._key(flow)
+        if key not in self._reserved_keys:
+            raise ValueError(f"Flow {flow.as_tuple()} is not in reserved_validation_flows")
+        station = self._all_by_key.get(key)
+        if station is None:
+            return {"requested": flow.to_dict(), "status": "reserved_missing", "admitted": False, "median_um": None}
+        return dict(station)
+
     def accounting(self, arm_name: str) -> dict[str, Any]:
         log = list(self._arm_logs.get(arm_name, []))
-        admitted = sum(1 for item in log if item["admitted"])
+        unique_admitted_keys = {
+            self._key(item["requested"]) for item in log if item["admitted"]
+        }
+        repeats = sum(1 for item in log if item.get("is_repeat_query"))
+        failed = sum(1 for item in log if not item["admitted"])
         return {
             "arm": arm_name,
             "exploration_attempts": len(log),
-            "admitted_nodes": admitted,
-            "failed_or_low_coverage_attempts": len(log) - admitted,
+            "repeat_attempts": repeats,
+            "admitted_nodes": len(unique_admitted_keys),
+            "failed_or_low_coverage_attempts": failed,
             "history": log,
         }
 
@@ -101,7 +143,7 @@ def run_sealed_scan(
     reverse_check_flow: FlowPair | None = None,
     dwell_windows: int = 6,
 ) -> dict[str, Any]:
-    """Scan a pre-registered 1D or 2D grid once with optional reverse-path hysteresis check."""
+    """Scan a pre-registered 1D or 2D grid once with strict steadiness & stop verification."""
     if not grid_flows:
         raise ValueError("grid_flows must not be empty")
     stations: list[dict[str, Any]] = []
@@ -133,40 +175,56 @@ def run_sealed_scan(
                 )
                 continue
             windows = _collect_windows(gateway, dwell_windows)
-            valid = [w for w in windows if w.is_valid(protocol.min_window_coverage) and w.center_um is not None]
-            coverage = len(valid) / len(windows)
-            admitted = len(valid) == len(windows)
-            med_um = float(median(float(w.center_um) for w in valid)) if valid else None
+            steady = check_steady_windows(
+                windows,
+                expected_flow=tx.readback,
+                min_coverage=protocol.min_window_coverage,
+                max_spread_um=protocol.max_steady_spread_um,
+                max_trend_um=protocol.max_steady_trend_um,
+                max_gap_s=protocol.max_window_gap_s,
+            )
+            coverage = steady["valid_windows"] / steady["total_windows"] if steady["total_windows"] > 0 else 0.0
+            admitted = bool(steady["steady"])
             regime = "complete_droplet" if admitted else windows[-1].regime_label
-            status = "admitted_steady" if admitted else "stability_unconfirmed_low_coverage"
             stations.append(
                 {
                     "requested": flow.to_dict(),
                     "readback": tx.readback.to_dict(),
-                    "status": status,
+                    "status": steady["status"],
                     "admitted": admitted,
-                    "median_um": med_um,
+                    "median_um": steady["median_um"],
+                    "spread_um": steady["spread_um"],
+                    "trend_um": steady["trend_um"],
                     "coverage": coverage,
                     "regime_label": regime,
+                    "regime_counts": steady["regime_counts"],
                     "windows": [w.to_dict() for w in windows],
                 }
             )
 
         if aborted_reason is None and reverse_check_flow is not None:
             _check_q2_constraint(reverse_check_flow, protocol)
-            reserves_ok, reserves = _check_reserves(gateway, protocol)
+            reserves_ok, _reserves = _check_reserves(gateway, protocol)
             if reserves_ok:
                 tx = gateway.apply_flow(reverse_check_flow, kind="calibration_explore")
                 transactions.append(tx)
                 if tx.ok:
                     windows = _collect_windows(gateway, dwell_windows)
-                    valid = [w for w in windows if w.is_valid(protocol.min_window_coverage) and w.center_um is not None]
-                    rev_med = float(median(float(w.center_um) for w in valid)) if valid else None
+                    steady_rev = check_steady_windows(
+                        windows,
+                        expected_flow=tx.readback,
+                        min_coverage=protocol.min_window_coverage,
+                        max_spread_um=protocol.max_steady_spread_um,
+                        max_trend_um=protocol.max_steady_trend_um,
+                        max_gap_s=protocol.max_window_gap_s,
+                    )
+                    rev_med = steady_rev["median_um"] if steady_rev["steady"] else None
                     orig = next(
                         (
                             s["median_um"]
                             for s in stations
-                            if math.isclose(s["requested"]["q1_ul_min"], reverse_check_flow.q1_ul_min, abs_tol=1e-3)
+                            if s["admitted"]
+                            and math.isclose(s["requested"]["q1_ul_min"], reverse_check_flow.q1_ul_min, abs_tol=1e-3)
                             and math.isclose(s["requested"]["q2_ul_min"], reverse_check_flow.q2_ul_min, abs_tol=1e-3)
                         ),
                         None,
@@ -174,6 +232,7 @@ def run_sealed_scan(
                     delta = None if (rev_med is None or orig is None) else abs(rev_med - orig)
                     reverse_check = {
                         "flow": reverse_check_flow.to_dict(),
+                        "reverse_status": steady_rev["status"],
                         "original_median_um": orig,
                         "reverse_median_um": rev_med,
                         "abs_hysteresis_um": delta,
@@ -182,11 +241,16 @@ def run_sealed_scan(
     finally:
         stop_record = gateway.verify_stop()
 
+    stop_verified = _stop_is_verified(stop_record)
+    if not stop_verified and aborted_reason is None:
+        aborted_reason = "stop_verification_failed"
+
     admitted_sizes = [float(s["median_um"]) for s in stations if s["admitted"] and s["median_um"] is not None]
     return {
         "mode": "sealed_scan",
-        "completed": aborted_reason is None,
+        "completed": bool(aborted_reason is None and stop_verified),
         "aborted_reason": aborted_reason,
+        "stop_verified": stop_verified,
         "stations": stations,
         "confirmed_range_um": [min(admitted_sizes), max(admitted_sizes)] if admitted_sizes else None,
         "reverse_path_check": reverse_check,
@@ -207,14 +271,17 @@ def run_isolated_restart(
     if not step_flows:
         raise ValueError("step_flows must not be empty")
     episodes: list[dict[str, Any]] = []
+    aborted_reason: str | None = None
     stop_record: dict[str, Any] | None = None
     try:
         for idx, flow in enumerate(step_flows, start=1):
             _check_q2_constraint(flow, protocol)
             reserves_ok, reserves = _check_reserves(gateway, protocol)
             if not reserves_ok:
+                aborted_reason = f"insufficient_fluid_reserve:{reserves}"
                 episodes.append({"episode_index": idx, "status": f"aborted_low_reserve:{reserves}"})
                 break
+            flow_before = gateway.current_flow()
             pre = _collect_windows(gateway, baseline_windows)
             tx = gateway.apply_flow(flow, kind="isolated_restart")
             if not tx.ok:
@@ -222,6 +289,7 @@ def run_isolated_restart(
                     {
                         "episode_index": idx,
                         "status": "transaction_failed",
+                        "flow_before": flow_before.to_dict(),
                         "transaction": tx.to_dict(),
                         "pre_windows": [w.to_dict() for w in pre],
                         "post_windows": [],
@@ -229,7 +297,7 @@ def run_isolated_restart(
                 )
                 continue
             post = _collect_windows(gateway, post_restart_windows)
-            t0 = tx.run_verified_s or 0.0
+            t0 = float(tx.run_verified_s) if tx.run_verified_s is not None else 0.0
             aligned = [
                 {
                     "relative_start_s": w.source_start_s - t0,
@@ -244,9 +312,9 @@ def run_isolated_restart(
                 {
                     "episode_index": idx,
                     "status": "completed",
-                    "same_flow_restart": math.isclose(
-                        tx.requested.q1_ul_min, gateway.current_flow().q1_ul_min, abs_tol=1e-6
-                    ),
+                    "flow_before": flow_before.to_dict(),
+                    "flow_after": tx.readback.to_dict(),
+                    "same_flow_restart": flow_before.matches(tx.readback, tol_ul_min=1e-3),
                     "transaction": tx.to_dict(),
                     "pre_windows": [w.to_dict() for w in pre],
                     "post_windows": [w.to_dict() for w in post],
@@ -256,8 +324,15 @@ def run_isolated_restart(
     finally:
         stop_record = gateway.verify_stop()
 
+    stop_verified = _stop_is_verified(stop_record)
+    if not stop_verified and aborted_reason is None:
+        aborted_reason = "stop_verification_failed"
+
     return {
         "mode": "isolated_restart",
+        "completed": bool(aborted_reason is None and stop_verified),
+        "aborted_reason": aborted_reason,
+        "stop_verified": stop_verified,
         "episode_count": len(episodes),
         "episodes": episodes,
         "stop": stop_record,
@@ -277,12 +352,17 @@ def _run_single_closed_loop_arm(
         baseline_windows,
         required_windows=protocol.hold_windows,
         min_coverage=protocol.min_window_coverage,
+        expected_flow=protocol.baseline_flow,
         reference_um=reference_baseline_um,
         max_drift_um=protocol.max_baseline_drift_um,
+        max_spread_um=protocol.max_steady_spread_um,
+        max_trend_um=protocol.max_steady_trend_um,
+        max_gap_s=protocol.max_window_gap_s,
     )
     if not baseline["ready"]:
         return {
             "arm": controller.name,
+            "entered_closed_loop": False,
             "status": f"baseline_rejected:{baseline['reason']}",
             "baseline": baseline,
             "achieved_and_held": False,
@@ -328,6 +408,7 @@ def _run_single_closed_loop_arm(
             tolerance_um=protocol.tolerance_um,
             required_windows=protocol.hold_windows,
             min_coverage=protocol.min_window_coverage,
+            max_gap_s=protocol.max_window_gap_s,
         )
         confirmed_changes = sum(1 for t in transactions if t.ok and t.kind in {"nominal_step", "feedback_correction"})
         if hold["qualified"] and (not start_out_of_band or confirmed_changes >= 1):
@@ -336,7 +417,6 @@ def _run_single_closed_loop_arm(
             time_to_hold = obs.source_end_s - t_start
             break
 
-        # Never command a pump change from an invalid/occluded measurement window.
         if not obs.is_valid(protocol.min_window_coverage):
             continue
         action = controller.propose(obs, windows, transactions)
@@ -358,11 +438,13 @@ def _run_single_closed_loop_arm(
         tolerance_um=protocol.tolerance_um,
         required_windows=protocol.hold_windows,
         min_coverage=protocol.min_window_coverage,
+        max_gap_s=protocol.max_window_gap_s,
     )
     confirmed_restarts = sum(1 for t in transactions if t.ok and t.kind in {"nominal_step", "feedback_correction"})
     feedback_corrections = sum(1 for t in transactions if t.ok and t.kind == "feedback_correction")
     return {
         "arm": controller.name,
+        "entered_closed_loop": True,
         "status": status,
         "baseline": baseline,
         "start_out_of_band": start_out_of_band,
@@ -391,7 +473,7 @@ def run_paired_closed_loop(
     time_threshold_s: float = 20.0,
     ratio_threshold: float = 0.10,
 ) -> dict[str, Any]:
-    """Execute AB or BA reset-paired closed-loop comparison with Win-Ratio scoring."""
+    """Execute AB or BA same-baseline reset-paired closed-loop comparison."""
     arms_map = {arm_a_name: controller_a, arm_b_name: controller_b}
     run_order = order or (arm_a_name, arm_b_name)
     if set(run_order) != set(arms_map) or len(run_order) != 2:
@@ -404,13 +486,16 @@ def run_paired_closed_loop(
     try:
         ref_baseline_um: float | None = None
         for idx, arm_name in enumerate(run_order):
-            if idx == 1:
+            need_reset = idx == 1 or not gateway.current_flow().matches(protocol.baseline_flow, tol_ul_min=0.05)
+            if need_reset:
                 reset_tx = gateway.apply_flow(protocol.baseline_flow, kind="baseline_reset")
                 reset_transactions.append(reset_tx.to_dict())
-                if not reset_tx.ok:
+                if not reset_tx.ok or not reset_tx.readback.matches(protocol.baseline_flow, tol_ul_min=0.05):
                     results[arm_name] = {
                         "arm": arm_name,
+                        "entered_closed_loop": False,
                         "status": "baseline_reset_failed",
+                        "baseline": {"ready": False, "reason": "baseline_reset_failed"},
                         "achieved_and_held": False,
                         "confirmed_restarts": 0,
                         "time_to_confirmed_hold_s": None,
@@ -429,6 +514,8 @@ def run_paired_closed_loop(
     finally:
         stop_record = gateway.verify_stop()
 
+    stop_verified = _stop_is_verified(stop_record)
+    comparable = all(bool(results[name].get("entered_closed_loop")) for name in (arm_a_name, arm_b_name))
     comparison = compare_paired_win_ratio(
         arm_a_name,
         results[arm_a_name],
@@ -439,6 +526,9 @@ def run_paired_closed_loop(
     )
     return {
         "mode": "paired_closed_loop",
+        "completed": bool(stop_verified),
+        "stop_verified": stop_verified,
+        "comparable": comparable,
         "execution_order": list(run_order),
         "arms": results,
         "reset_transactions": reset_transactions,
@@ -455,7 +545,7 @@ def run_long_horizon_watch(
     max_windows: int,
     change_detector: ChangeDetector | None = None,
 ) -> dict[str, Any]:
-    """Long-duration unattended watch with abstention on occlusion and change-point logging."""
+    """Long-duration unattended watch with try/finally stop protection on all failures."""
     if max_windows < 1:
         raise ValueError("max_windows must be >= 1")
     windows: list[WindowObservation] = []
@@ -465,9 +555,8 @@ def run_long_horizon_watch(
     aborted_reason: str | None = None
     stop_record: dict[str, Any] | None = None
 
-    controller.reset({"protocol": protocol.to_dict(), "baseline_flow": gateway.current_flow().to_dict()})
-
     try:
+        controller.reset({"protocol": protocol.to_dict(), "baseline_flow": gateway.current_flow().to_dict()})
         for idx in range(max_windows):
             reserves_ok, reserves = _check_reserves(gateway, protocol)
             if not reserves_ok:
@@ -500,12 +589,17 @@ def run_long_horizon_watch(
     finally:
         stop_record = gateway.verify_stop()
 
+    stop_verified = _stop_is_verified(stop_record)
+    if not stop_verified and aborted_reason is None:
+        aborted_reason = "stop_verification_failed"
+
     valid_windows = [w for w in windows if w.is_valid(protocol.min_window_coverage) and w.center_um is not None]
     in_band = [w for w in valid_windows if abs(float(w.center_um) - protocol.target_diameter_um) <= protocol.tolerance_um]
     return {
         "mode": "long_horizon_watch",
-        "completed": aborted_reason is None,
+        "completed": bool(aborted_reason is None and stop_verified),
         "aborted_reason": aborted_reason,
+        "stop_verified": stop_verified,
         "total_windows": len(windows),
         "valid_windows": len(valid_windows),
         "abstained_windows": abstained_windows,

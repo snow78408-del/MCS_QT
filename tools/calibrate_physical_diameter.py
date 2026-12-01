@@ -1,9 +1,9 @@
 """Offline physical diameter Bland-Altman calibration & schema-v2 record builder.
 
-Compares online plug-equivalent diameter readings against independent offline
-microscopy measurements of collected free spherical droplets (or cured
-microspheres), computes Bland-Altman agreement and volume-correction factor,
-and emits a validated schema-v2 CalibrationRecord JSON without touching hardware.
+Enforces unique droplet/sample IDs, independent training vs validation split
+when fitting a volume-correction factor, and explicit pre-registered agreement
+bounds (bias & 95% LoA half-width) before granting physical_scale_verified.
+Zero hardware operations.
 """
 from __future__ import annotations
 
@@ -33,7 +33,13 @@ def file_sha256(path: str | Path) -> str:
     return digest.hexdigest()
 
 
-def load_paired_diameter_observations(path: str | Path) -> list[dict[str, Any]]:
+def load_paired_diameter_observations(
+    path: str | Path,
+    *,
+    pairing_mode: str = "droplet",
+) -> list[dict[str, Any]]:
+    if pairing_mode not in ("droplet", "condition_batch"):
+        raise ValueError("pairing_mode must be 'droplet' or 'condition_batch'")
     source = Path(path)
     if source.suffix.lower() == ".json":
         payload = json.loads(source.read_text(encoding="utf-8-sig"))
@@ -42,16 +48,30 @@ def load_paired_diameter_observations(path: str | Path) -> list[dict[str, Any]]:
         with source.open("r", encoding="utf-8-sig", newline="") as stream:
             rows = list(csv.DictReader(stream))
     parsed: list[dict[str, Any]] = []
+    seen_ids: set[tuple[str, str]] = set()
     for row in rows:
         online = float(row["online_um"])
         offline = float(row["offline_sphere_um"])
         if not (math.isfinite(online) and math.isfinite(offline) and online > 0.0 and offline > 0.0):
             raise ValueError(f"Invalid positive diameter pair: {row!r}")
+        cid = str(row.get("condition_id", "")).strip()
+        if not cid:
+            raise ValueError(f"condition_id is required in every row: {row!r}")
+        sample_id = str(row.get("sample_id") or row.get("droplet_id") or "").strip()
+        if pairing_mode == "droplet":
+            if not sample_id:
+                raise ValueError("Each paired droplet row requires a non-empty sample_id or droplet_id")
+            key = (cid, sample_id)
+            if key in seen_ids:
+                raise ValueError(f"Duplicate paired droplet record detected: {key}")
+            seen_ids.add(key)
         parsed.append(
             {
-                "condition_id": str(row.get("condition_id", "default")).strip() or "default",
+                "condition_id": cid,
+                "sample_id": sample_id or cid,
                 "online_um": online,
                 "offline_sphere_um": offline,
+                "source_id": str(row.get("source_id", "")).strip(),
             }
         )
     if not parsed:
@@ -61,32 +81,35 @@ def load_paired_diameter_observations(path: str | Path) -> list[dict[str, Any]]:
 
 def compute_bland_altman_calibration(
     observations: Sequence[dict[str, Any]],
+    *,
+    volume_correction_factor: float = 1.0,
 ) -> dict[str, Any]:
     if not observations:
         raise ValueError("observations must not be empty")
-    online = np.asarray([float(row["online_um"]) for row in observations], dtype=np.float64)
+    if not math.isfinite(volume_correction_factor) or volume_correction_factor <= 0.0:
+        raise ValueError("volume_correction_factor must be finite and positive")
+
+    raw_online = np.asarray([float(row["online_um"]) for row in observations], dtype=np.float64)
+    online = raw_online * (volume_correction_factor ** (1.0 / 3.0))
     offline = np.asarray([float(row["offline_sphere_um"]) for row in observations], dtype=np.float64)
     diffs = online - offline
     bias = float(np.mean(diffs))
     sd = float(np.std(diffs, ddof=1)) if len(diffs) > 1 else 0.0
     loa_low = bias - 1.96 * sd
     loa_high = bias + 1.96 * sd
+    loa_half = 0.5 * (loa_high - loa_low)
     rmse = float(np.sqrt(np.mean(diffs**2)))
     max_abs_rel = float(np.max(np.abs(diffs) / offline))
-    # Volume scales with diameter^3, so multiplying V by (D_phys / D_opt)^3 aligns diameters.
-    vol_ratios = (offline / online) ** 3
+    vol_ratios = (offline / raw_online) ** 3
     recommended_volume_correction = float(np.median(vol_ratios))
-    corrected_online = online * (recommended_volume_correction ** (1.0 / 3.0))
-    corrected_diffs = corrected_online - offline
-    corrected_rmse = float(np.sqrt(np.mean(corrected_diffs**2)))
 
-    grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    for row in observations:
-        grouped[str(row.get("condition_id", "default"))].append(row)
+    grouped: dict[str, list[tuple[float, float]]] = defaultdict(list)
+    for row, on_val, off_val in zip(observations, online, offline):
+        grouped[str(row["condition_id"])].append((float(on_val), float(off_val)))
     per_condition: dict[str, dict[str, float | int]] = {}
     for cid, items in sorted(grouped.items()):
-        c_on = np.asarray([float(x["online_um"]) for x in items], dtype=np.float64)
-        c_off = np.asarray([float(x["offline_sphere_um"]) for x in items], dtype=np.float64)
+        c_on = np.asarray([x[0] for x in items], dtype=np.float64)
+        c_off = np.asarray([x[1] for x in items], dtype=np.float64)
         c_diff = c_on - c_off
         per_condition[cid] = {
             "count": len(items),
@@ -98,13 +121,14 @@ def compute_bland_altman_calibration(
 
     return {
         "n_droplets": int(len(observations)),
+        "applied_volume_correction_factor": float(volume_correction_factor),
         "bias_um": bias,
         "sd_um": sd,
         "loa_95_um": [float(loa_low), float(loa_high)],
+        "loa_half_width_um": float(loa_half),
         "rmse_um": rmse,
         "max_abs_relative_error": max_abs_rel,
         "recommended_volume_correction_factor": recommended_volume_correction,
-        "post_correction_rmse_um": corrected_rmse,
         "per_condition": per_condition,
     }
 
@@ -120,16 +144,44 @@ def build_v2_physical_calibration(
     depth_uncertainty_um: float,
     end_correction_widths: float = 1.0 / 3.0,
     apply_recommended_volume_correction: bool = False,
+    validation_observations: Sequence[dict[str, Any]] | None = None,
+    max_allowed_abs_bias_um: float = 2.0,
+    max_allowed_loa_half_width_um: float = 2.5,
 ) -> tuple[CalibrationRecord, dict[str, Any]]:
-    stats = compute_bland_altman_calibration(observations)
-    can_verify = (
-        depth_source != "nominal_mask_unverified"
-        and stats["n_droplets"] >= 30
-        and len(validation_sha256) == 64
-    )
+    fit_stats = compute_bland_altman_calibration(observations, volume_correction_factor=1.0)
     volume_factor = (
-        stats["recommended_volume_correction_factor"] if apply_recommended_volume_correction else 1.0
+        fit_stats["recommended_volume_correction_factor"] if apply_recommended_volume_correction else 1.0
     )
+
+    has_independent_val = validation_observations is not None and len(validation_observations) > 0
+    if apply_recommended_volume_correction:
+        eval_rows = validation_observations if has_independent_val else observations
+        eval_stats = compute_bland_altman_calibration(eval_rows, volume_correction_factor=volume_factor)
+        eval_scope = "independent_validation_set" if has_independent_val else "in_sample_fitted_only"
+    else:
+        eval_rows = validation_observations if has_independent_val else observations
+        eval_stats = compute_bland_altman_calibration(eval_rows, volume_correction_factor=1.0)
+        eval_scope = "independent_validation_set" if has_independent_val else "uncorrected_direct_comparison"
+
+    failures: list[str] = []
+    if depth_source == "nominal_mask_unverified":
+        failures.append("depth_source_nominal_unverified")
+    if eval_stats["n_droplets"] < 30:
+        failures.append("fewer_than_30_validation_droplets")
+    if apply_recommended_volume_correction and not has_independent_val:
+        failures.append("fitted_volume_correction_requires_independent_validation_set")
+    if abs(eval_stats["bias_um"]) > max_allowed_abs_bias_um:
+        failures.append(
+            f"abs_bias_exceeds_limit:{abs(eval_stats['bias_um']):.3f}>{max_allowed_abs_bias_um:.3f}"
+        )
+    if eval_stats["loa_half_width_um"] > max_allowed_loa_half_width_um:
+        failures.append(
+            f"loa_half_width_exceeds_limit:{eval_stats['loa_half_width_um']:.3f}>{max_allowed_loa_half_width_um:.3f}"
+        )
+    if len(validation_sha256) != 64:
+        failures.append("invalid_validation_sha256")
+
+    verified = len(failures) == 0
     metrology = PhysicalMetrologyRecord(
         channel_width_um=channel_width_um,
         channel_depth_um=channel_depth_um,
@@ -137,11 +189,13 @@ def build_v2_physical_calibration(
         depth_uncertainty_um=depth_uncertainty_um,
         volume_correction_factor=volume_factor,
         end_correction_widths=end_correction_widths,
-        offline_sphere_bias_um=stats["bias_um"],
-        offline_sphere_loa_um=(stats["loa_95_um"][0], stats["loa_95_um"][1]),
-        offline_sphere_n_droplets=stats["n_droplets"],
+        offline_sphere_bias_um=eval_stats["bias_um"],
+        offline_sphere_loa_um=(eval_stats["loa_95_um"][0], eval_stats["loa_95_um"][1]),
+        offline_sphere_n_droplets=eval_stats["n_droplets"],
         offline_validation_sha256=validation_sha256.lower(),
-        physical_scale_verified=can_verify,
+        max_allowed_abs_bias_um=max_allowed_abs_bias_um,
+        max_allowed_loa_half_width_um=max_allowed_loa_half_width_um,
+        physical_scale_verified=verified,
     )
     v2_record = CalibrationRecord(
         schema_version=2,
@@ -157,12 +211,15 @@ def build_v2_physical_calibration(
     )
     v2_record.validate()
     report = {
-        "schema": "physical-diameter-calibration-report-v1",
+        "schema": "physical-diameter-calibration-report-v2",
         "hardware_operations": 0,
         "base_calibration_id": base_calibration.calibration_id,
         "physical_scale_verified": v2_record.physical_scale_verified,
+        "verification_failure_reasons": failures,
+        "evaluation_scope": eval_scope,
         "volume_correction_applied": bool(apply_recommended_volume_correction),
-        "bland_altman": stats,
+        "fit_bland_altman": fit_stats,
+        "evaluation_bland_altman": eval_stats,
         "validation_source_sha256": validation_sha256.lower(),
     }
     return v2_record, report
@@ -171,20 +228,29 @@ def build_v2_physical_calibration(
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Build schema-v2 physical calibration from offline free-sphere pairs.")
     parser.add_argument("--base-calibration", required=True, help="Existing schema-v1 calibration JSON.")
-    parser.add_argument("--pairs", required=True, help="CSV or JSON file with condition_id, online_um, offline_sphere_um.")
+    parser.add_argument("--pairs", required=True, help="Primary paired CSV/JSON (requires condition_id & sample_id).")
+    parser.add_argument("--validation-pairs", default=None, help="Optional independent validation CSV/JSON.")
+    parser.add_argument("--pairing-mode", choices=("droplet", "condition_batch"), default="droplet")
     parser.add_argument("--channel-width-um", type=float, required=True)
     parser.add_argument("--channel-depth-um", type=float, required=True)
-    parser.add_argument("--depth-source", required=True, help="profilometer|confocal|sem_cross_section|offline_sphere_fit|nominal_mask_unverified")
+    parser.add_argument("--depth-source", required=True)
     parser.add_argument("--depth-uncertainty-um", type=float, default=1.0)
     parser.add_argument("--end-correction-widths", type=float, default=1.0 / 3.0)
+    parser.add_argument("--max-abs-bias-um", type=float, default=2.0)
+    parser.add_argument("--max-loa-half-width-um", type=float, default=2.5)
     parser.add_argument("--apply-volume-correction", action="store_true")
-    parser.add_argument("--output-calibration", required=True, help="Destination path for schema-v2 calibration JSON.")
-    parser.add_argument("--output-report", required=True, help="Destination path for Bland-Altman report JSON.")
+    parser.add_argument("--output-calibration", required=True)
+    parser.add_argument("--output-report", required=True)
     args = parser.parse_args(argv)
 
     base = load_calibration(args.base_calibration)
-    observations = load_paired_diameter_observations(args.pairs)
-    digest = file_sha256(args.pairs)
+    observations = load_paired_diameter_observations(args.pairs, pairing_mode=args.pairing_mode)
+    val_obs = (
+        load_paired_diameter_observations(args.validation_pairs, pairing_mode=args.pairing_mode)
+        if args.validation_pairs
+        else None
+    )
+    digest = file_sha256(args.validation_pairs or args.pairs)
     v2, report = build_v2_physical_calibration(
         base,
         observations,
@@ -195,6 +261,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         depth_uncertainty_um=args.depth_uncertainty_um,
         end_correction_widths=args.end_correction_widths,
         apply_recommended_volume_correction=args.apply_volume_correction,
+        validation_observations=val_obs,
+        max_allowed_abs_bias_um=args.max_abs_bias_um,
+        max_allowed_loa_half_width_um=args.max_loa_half_width_um,
     )
     out_cal = Path(args.output_calibration)
     out_rep = Path(args.output_report)

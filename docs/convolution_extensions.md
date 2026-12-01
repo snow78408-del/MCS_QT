@@ -71,7 +71,7 @@ R1/R2由用户现场缺壁信息排除，不能计为自动检测成功。5个�
 ```
 
 可选报告依赖安装：`.venv/Scripts/python.exe -m pip install -e ".[offline-analysis]"`。
-然后运行 `tools/report_convolution_extensions.py --root <新目录> --manifest <source_manifest.json> --output <新报告目录>`，
+然后运行 `archive/legacy_tools/report_convolution_extensions.py --root <新目录> --manifest <source_manifest.json> --output <新报告目录>`，
 输出报告、预测曲线和原图几何复核图。报告核验两个主评分使用同一冻结模型。
 
 定向测试27项通过；最终完整回归1361项、6个子测试通过（103.57秒）。

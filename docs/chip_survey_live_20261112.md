@@ -89,7 +89,7 @@ V1前冻结前13点的局部二维分段线性诊断模型、训练索引和预�
 
 ```powershell
 .venv\Scripts\python.exe -m pytest tests/test_chip_survey.py tests/test_chip_survey_live.py tests/test_chip_survey_dialog.py tests/test_private_chip_dialog.py -q
-.venv\Scripts\python.exe tools/benchmark_chip_survey.py --output <项目外的分析目录>
+.venv\Scripts\python.exe archive/legacy_tools/benchmark_chip_survey.py --output <项目外的分析目录>
 .venv\Scripts\python.exe -m pytest -q
 ```
 

@@ -12,9 +12,9 @@
 
 ## 采用的说明
 
-- [逐项审计](deepseek_results_audit_20260919.md)：旧错误与证据。
-- [离线复算](offline_flow_review_20260919.md)：实现、命令、测试与测量边界。
-- [证据分级](plant_model_revision_20260919.md)：事实、估计、条件推断及撤回项。
-- [当前标定方案](plant_calibration_plan_20260918.md)：待补实验，不含未经验证的倍率操作。
+- [逐项审计](archive/deepseek_results_audit_20260919.md)：旧错误与证据。
+- [离线复算](archive/offline_flow_review_20260919.md)：实现、命令、测试与测量边界。
+- [证据分级](archive/plant_model_revision_20260919.md)：事实、估计、条件推断及撤回项。
+- [当前标定方案](archive/plant_calibration_plan_20260918.md)：待补实验，不含未经验证的倍率操作。
 
 旧版本完整快照：`output/document-consistency-20260920/docs__plant_model_measured_20260919.md.snapshot.txt`，SHA-256 见同目录 `manifest.json`。快照仅供追溯，不作为当前实验指导；其中旧相对图片路径按原文所在目录理解。原始录像、原 JSON 和归档脚本均保留。

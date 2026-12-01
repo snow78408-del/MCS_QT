@@ -49,8 +49,8 @@
 ```powershell
 .venv\Scripts\python.exe tools/remeasure_chip_corpus.py --stages <阶段清单> --profiles <逐日识别配置> --output <新复测目录> --workers 3
 .venv\Scripts\python.exe tools/build_remeasured_private_models.py --replay <复测目录> --output <新模型目录>
-.venv\Scripts\python.exe tools/benchmark_steady_specialization.py --output <新仿真目录> --seeds 12
-.venv\Scripts\python.exe tools/benchmark_reference_private_models.py --fixed-q2 20 --output <新参考子集测试目录>
+.venv\Scripts\python.exe archive/legacy_tools/benchmark_steady_specialization.py --output <新仿真目录> --seeds 12
+.venv\Scripts\python.exe archive/legacy_tools/benchmark_reference_private_models.py --fixed-q2 20 --output <新参考子集测试目录>
 ```
 
 复测保留原有排除项，优先按有确认回读的输入历史归属帧。成功且参数完全匹配的 `online-run-state` 只读运行查询不再误算为流量中断；查询失败、未知命令和实际调泵仍保留中断状态。
