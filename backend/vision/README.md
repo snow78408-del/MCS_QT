@@ -363,7 +363,6 @@ vision/
 ├── requirements.txt
 ├── legacy/
 │   ├── README.md
-│   ├── droplet_tracking_and_counting(2)(1).py
 │   ├── droplet_tracking_and_counting(2).py
 │   ├── droplet_tracking_connected_40mum(1).py
 │   └── rotate_video_90ccw(1).py

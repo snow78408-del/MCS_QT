@@ -39,4 +39,6 @@
 
 ## 4. 历史过程与专项研究档案
 
-其余日期前缀或审阅前缀文档（如 `deepseek_*`、`codex_*`、`202609*`–`202611*` 中间实验报告、`active_droplet_generation_innovation_20260915_zh.md`、`vision_droplet_innovation_literature_20260916_zh.md`）均保留原路径供追溯，不再作为当前实验执行的默认依据。
+- 9–10 月一次性过程审阅稿（`deepseek_*`、`codex_*` 等 52 份无代码/测试依赖的文档）已于 2026-12-01 迁移归档至 [`docs/archive/`](archive/)；
+- 47 个零代码/测试引用的历史一次性研究脚本已迁移归档至 [`archive/legacy_tools/`](../archive/legacy_tools/)；
+- 迁移前的 100% 完整代码与文档快照永久保留在 Git 分支 `sjr-archive`，随时可查阅或恢复。
