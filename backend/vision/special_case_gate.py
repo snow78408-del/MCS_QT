@@ -55,13 +55,19 @@ class SpecialCaseGateConfig:
     neck_end_channel_heights: float = 0.90
     # A detached droplet must exhibit an oil gap where CNN water probability drops below this ceiling.
     filament_min_gap_cnn_prob: float = 0.45
-    # Continuous bright-core cylindrical-lens bridge threshold (center - flank in robust noise units).
+    # Continuous bright-core cylindrical-lens bridge threshold (center - flank in robust noise units,
+    # measured AFTER subtracting the chip's empty-channel flat-field background baseline).
     # In bright-field microfluidics, a continuous water filament acts as a cylindrical lens:
     # bright axial core flanked by dark oil-water walls (positive center - flank SNR).
     filament_min_bright_core_snr: float = 4.5
+    # When CNN explicitly confirms a deep oil gap (< soft_filament_cnn_gap_ceiling), a bright-core
+    # bridge trigger alone is treated as soft evidence eligible for Per-Chip AnomalyDINO arbitration.
+    soft_filament_cnn_gap_ceiling: float = 0.25
     # Flow direction determines which side is upstream:
     # "right_to_left" -> upstream is > right; "left_to_right" -> upstream is < left; "auto" -> check both flanks.
     flow_direction: str = "right_to_left"
+    # Optional transient foreground residual threshold when a temporal median background is supplied.
+    min_bootstrap_foreground_snr: float = 2.0
 
     def __post_init__(self) -> None:
         if self.flow_direction not in {"right_to_left", "left_to_right", "auto"}:
@@ -86,6 +92,9 @@ class CandidateSpecialCaseDecision:
     upstream_bright_core_snr: float | None
     overlaps_unclosed_ribbon: bool
     aspect_ratio: float
+    hard_filament_evidence: bool = False
+    bootstrap_eligible: bool = False
+    foreground_residual_snr: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         payload = asdict(self)
@@ -94,13 +103,98 @@ class CandidateSpecialCaseDecision:
         return payload
 
 
-def _centerline_bright_core_bridge_snr(gray: np.ndarray, start_x: int, stop_x: int) -> float | None:
-    """Measure persistent bright-core cylindrical-lens bridge along channel centerline vs dark flanks.
+def _robust_noise_scale(img: np.ndarray) -> float:
+    smooth = cv2.GaussianBlur(img, (0, 0), 0.7)
+    residual = img - smooth
+    return max(0.5, float(1.4826 * np.median(np.abs(residual - np.median(residual)))))
+
+
+def _bright_core_profile_1d(img: np.ndarray) -> np.ndarray:
+    """Per-column bright-core contrast (center_band - flank_ref) across full width."""
+    height = img.shape[0]
+    top_band = np.mean(img[max(1, int(height * 0.12)) : max(2, int(height * 0.28)), :], axis=0)
+    bot_band = np.mean(img[min(height - 2, int(height * 0.72)) : min(height - 1, int(height * 0.88)), :], axis=0)
+    center_band = np.mean(img[int(height * 0.35) : max(int(height * 0.35) + 1, int(height * 0.65)), :], axis=0)
+    return center_band - 0.5 * (top_band + bot_band)
+
+
+def _estimate_empty_channel_bright_core_baseline(
+    img: np.ndarray,
+    *,
+    candidate_intervals: Sequence[Sequence[float]] = (),
+    cnn_prob_native: np.ndarray | None = None,
+    background_gray: np.ndarray | None = None,
+) -> tuple[np.ndarray, float]:
+    """Estimate flat-field empty-channel bright-core baseline to remove static wall shading.
+
+    In bright-field microchannels, even an empty oil-filled channel often has darker
+    walls and a brighter centerline, creating a chip-dependent static ``center - flank``
+    offset (+2..+5 noise units on some chips, negative on others). Subtracting either
+    the rolling temporal median background ``background_gray`` (preferred in live high-speed
+    streaming) or the 25th-percentile clean-oil columns removes static channel bias while
+    preserving genuine upstream cylindrical-lens water filaments.
+    """
+    height, width = img.shape
+    if background_gray is not None and background_gray.shape == img.shape and np.isfinite(background_gray).all():
+        bg_profile = _bright_core_profile_1d(background_gray.astype(np.float32))
+        return bg_profile, float(np.median(bg_profile))
+
+    profile = _bright_core_profile_1d(img)
+    oil_mask = np.ones(width, dtype=bool)
+    span = float(max(height - 1, 1))
+    for iv in candidate_intervals:
+        a = max(0, int(math.floor(float(iv[0]) - 0.15 * span)))
+        b = min(width, int(math.ceil(float(iv[1]) + 0.15 * span)) + 1)
+        oil_mask[a:b] = False
+    if cnn_prob_native is not None and len(cnn_prob_native) == width:
+        low_water = np.asarray(cnn_prob_native, dtype=np.float64) < 0.25
+        if int(np.sum(oil_mask & low_water)) >= 12:
+            oil_mask = oil_mask & low_water
+    if int(np.sum(oil_mask)) >= 8:
+        # 25th percentile over clean oil columns stays pinned to true empty oil even
+        # if a long filament occupies over half of the remaining channel strip.
+        scalar_bg = float(np.percentile(profile[oil_mask], 25))
+    else:
+        scalar_bg = float(np.percentile(profile, 20))
+    return np.full(width, scalar_bg, dtype=np.float32), scalar_bg
+
+
+def _foreground_residual_snr(
+    img: np.ndarray,
+    background_gray: np.ndarray | None,
+    left: float,
+    right: float,
+    noise: float,
+) -> float | None:
+    """Measure transient foreground deviation |I_t - I_bg| inside candidate box."""
+    if background_gray is None or background_gray.shape != img.shape or not np.isfinite(background_gray).all():
+        return None
+    height, width = img.shape
+    x0 = max(0, int(math.floor(left)))
+    x1 = min(width, int(math.ceil(right)) + 1)
+    y0 = max(1, int(height * 0.15))
+    y1 = min(height - 1, max(y0 + 1, int(height * 0.85)))
+    if x1 - x0 < 3:
+        return None
+    diff = np.abs(img[y0:y1, x0:x1] - background_gray.astype(np.float32)[y0:y1, x0:x1])
+    return float(np.percentile(diff, 75) / max(noise, 0.5))
+
+
+def _centerline_bright_core_bridge_snr(
+    gray: np.ndarray,
+    start_x: int,
+    stop_x: int,
+    *,
+    bg_bright_core_profile: np.ndarray | None = None,
+    noise: float | None = None,
+) -> float | None:
+    """Measure persistent flat-field-corrected bright-core bridge along channel centerline.
 
     In bright-field water-in-oil channels, a continuous water thread refracts light
     into a bright central band bordered by dark meniscus walls, yielding strongly
-    positive ``center_band - flank_ref`` across the upstream neck strip. An isolated
-    droplet with a clean upstream oil gap exhibits low or near-zero contrast.
+    positive ``(center_band - flank_ref) - empty_channel_baseline`` across the upstream
+    neck strip. An isolated droplet with a clean upstream oil gap sits near zero once
+    the chip's static channel-wall shading baseline is subtracted.
     """
     height, width = gray.shape
     x0 = max(0, min(width, start_x))
@@ -108,19 +202,14 @@ def _centerline_bright_core_bridge_snr(gray: np.ndarray, start_x: int, stop_x: i
     if x1 - x0 < 3 or height < 8:
         return None
     img = gray.astype(np.float32)
-    smooth = cv2.GaussianBlur(img, (0, 0), 0.7)
-    residual = img - smooth
-    noise = max(0.5, float(1.4826 * np.median(np.abs(residual - np.median(residual)))))
-
-    top_band = np.mean(img[max(1, int(height * 0.12)) : max(2, int(height * 0.28)), x0:x1], axis=0)
-    bot_band = np.mean(img[min(height - 2, int(height * 0.72)) : min(height - 1, int(height * 0.88)), x0:x1], axis=0)
-    center_band = np.mean(img[int(height * 0.35) : max(int(height * 0.35) + 1, int(height * 0.65)), x0:x1], axis=0)
-    flank_ref = 0.5 * (top_band + bot_band)
-    bright_core = center_band - flank_ref  # positive when bright water core is flanked by dark walls
+    noise_eff = _robust_noise_scale(img) if noise is None else max(0.5, float(noise))
+    bright_core = _bright_core_profile_1d(img)[x0:x1]
+    if bg_bright_core_profile is not None and len(bg_bright_core_profile) == width:
+        bright_core = bright_core - bg_bright_core_profile[x0:x1]
     # Use the 25th percentile so a continuous bridge stays elevated across the neck,
     # whereas an isolated droplet with a clear oil gap drops close to zero.
     persistent_core = float(np.percentile(bright_core, 25))
-    return persistent_core / noise
+    return persistent_core / noise_eff
 
 
 def _neck_metrics(
@@ -131,6 +220,8 @@ def _neck_metrics(
     *,
     side: str,
     cfg: SpecialCaseGateConfig,
+    bg_bright_core_profile: np.ndarray | None = None,
+    noise: float | None = None,
 ) -> tuple[float | None, float | None, float | None]:
     height, width = gray.shape
     span = float(max(height - 1, 1))
@@ -154,7 +245,9 @@ def _neck_metrics(
         if len(seg) > 0 and np.isfinite(seg).all():
             min_cnn = float(np.min(seg))
             mean_cnn = float(np.mean(seg))
-    bright_snr = _centerline_bright_core_bridge_snr(gray, x0, x1)
+    bright_snr = _centerline_bright_core_bridge_snr(
+        gray, x0, x1, bg_bright_core_profile=bg_bright_core_profile, noise=noise
+    )
     return min_cnn, mean_cnn, bright_snr
 
 
@@ -165,6 +258,7 @@ def evaluate_special_case_gate(
     cnn_prob_native: np.ndarray | None = None,
     ignored_ranges: Sequence[Sequence[float]] = (),
     config: SpecialCaseGateConfig | None = None,
+    background_gray: np.ndarray | None = None,
 ) -> dict[str, Any]:
     """Evaluate all candidates in a frame with dormant-by-default special-case routing.
 
@@ -175,18 +269,28 @@ def evaluate_special_case_gate(
         cnn_prob_native: Optional 1D CNN water-phase probability resampled to ``gray.shape[1]``.
         ignored_ranges: Explicit occluded/uncertain horizontal ranges on ``gray``.
         config: Frozen ``SpecialCaseGateConfig``.
+        background_gray: Optional rolling temporal median empty-channel background strip
+            (same shape as ``gray``) for pixel-exact flat-field subtraction and transient
+            foreground verification at high aliased flow speeds.
 
     Returns:
         Dict with ``frame_phase_evidence``, ``unclosed_ribbons``, per-candidate
-        ``decisions``, and frame-level summary counters (``clean_bypass_count``,
-        ``deep_review_triggered_count``, ``size_feedback_eligible_intervals``,
-        ``held_special_case_intervals``).
+        ``decisions``, and frame-level summary counters.
     """
     if gray.ndim != 2 or min(gray.shape) < 8 or not np.isfinite(gray).all():
         raise ValueError("Finite 2D grayscale channel strip is required")
     cfg = config or SpecialCaseGateConfig()
     height, width = gray.shape
     span = float(max(height - 1, 1))
+    img_f32 = gray.astype(np.float32)
+    noise = _robust_noise_scale(img_f32)
+    cand_intervals = [row["interval"] for row in candidates]
+    bg_profile, bg_baseline = _estimate_empty_channel_bright_core_baseline(
+        img_f32,
+        candidate_intervals=cand_intervals,
+        cnn_prob_native=cnn_prob_native,
+        background_gray=background_gray,
+    )
 
     phase_ev = multiband_phase_evidence(gray, ignored_ranges=ignored_ranges)
     ribbons = unclosed_axial_ranges(gray)
@@ -222,7 +326,16 @@ def evaluate_special_case_gate(
         best_mean_cnn: float | None = None
         best_bright_snr: float | None = None
         for side in sides:
-            min_c, mean_c, b_snr = _neck_metrics(gray, cnn_prob_native, left, right, side=side, cfg=cfg)
+            min_c, mean_c, b_snr = _neck_metrics(
+                gray,
+                cnn_prob_native,
+                left,
+                right,
+                side=side,
+                cfg=cfg,
+                bg_bright_core_profile=bg_profile,
+                noise=noise,
+            )
             if min_c is not None and (best_min_cnn is None or min_c > best_min_cnn):
                 best_min_cnn = min_c
                 best_mean_cnn = mean_c
@@ -247,7 +360,41 @@ def evaluate_special_case_gate(
         if cnn_agree is not None and float(cnn_agree) < cfg.min_cnn_agreement:
             triggers.append("yolo_cnn_disagreement")
 
+        fg_snr = _foreground_residual_snr(img_f32, background_gray, left, right, noise)
+
         # Classify into explicit four-class taxonomy (+ clean bypass)
+        has_hard_filament = any(
+            t in triggers for t in ("unclosed_axial_ribbon", "upstream_cnn_neck_continuous", "abnormal_elongation")
+        )
+        has_bright_bridge = "upstream_bright_core_bridge_continuous" in triggers
+        # If ONLY bright_core fired while CNN explicitly sees a clean oil gap (< 0.25),
+        # keep it flagged as unbroken_filament (blocking blind bypass), but mark hard_filament=False
+        # so Per-Chip AnomalyDINO's chip-specific neck model can arbitrate.
+        if has_bright_bridge and not has_hard_filament:
+            cnn_sees_clean_gap = best_min_cnn is not None and best_min_cnn < cfg.soft_filament_cnn_gap_ceiling
+            hard_filament = not cnn_sees_clean_gap
+        else:
+            hard_filament = has_hard_filament
+
+        has_physical_blocker = any(
+            t in triggers
+            for t in (
+                "explicit_occluded_region",
+                "frame_low_phase_snr",
+                "half_droplet_boundary",
+                "unclosed_axial_ribbon",
+                "upstream_cnn_neck_continuous",
+                "upstream_bright_core_bridge_continuous",
+                "abnormal_elongation",
+            )
+        )
+        # Bootstrap eligibility for Per-Chip AnomalyDINO cold-start: requires high-confidence YOLO
+        # + clean physical topology (+ transient foreground residual if temporal background supplied),
+        # deliberately NOT deadlocking when a domain-shifted CNN disagrees with YOLO.
+        fg_ok = fg_snr is None or fg_snr >= cfg.min_bootstrap_foreground_snr
+        yolo_primary_ok = yolo_conf is None or float(yolo_conf) >= cfg.primary_yolo_confidence
+        bootstrap_ok = (not has_physical_blocker) and yolo_primary_ok and fg_ok
+
         if any(t in triggers for t in ("explicit_occluded_region", "frame_low_phase_snr")):
             category = "occlusion_or_low_snr"
             invoke_deep = False
@@ -256,7 +403,7 @@ def evaluate_special_case_gate(
             category = "half_droplet"
             invoke_deep = False
             size_ok = False
-        elif any(t in triggers for t in ("unclosed_axial_ribbon", "upstream_cnn_neck_continuous", "upstream_bright_core_bridge_continuous", "abnormal_elongation")):
+        elif has_hard_filament or has_bright_bridge:
             category = "unbroken_filament"
             invoke_deep = True
             size_ok = False
@@ -281,6 +428,9 @@ def evaluate_special_case_gate(
                 upstream_bright_core_snr=best_bright_snr,
                 overlaps_unclosed_ribbon=overlaps_ribbon,
                 aspect_ratio=float(aspect),
+                hard_filament_evidence=hard_filament,
+                bootstrap_eligible=bootstrap_ok,
+                foreground_residual_snr=fg_snr,
             )
         )
 
@@ -289,9 +439,11 @@ def evaluate_special_case_gate(
     return {
         "frame_phase_evidence": phase_ev,
         "unclosed_ribbons": ribbons,
+        "empty_channel_bright_core_baseline": bg_baseline,
         "decisions": [d.to_dict() for d in decisions],
         "clean_bypass_count": sum(1 for d in decisions if d.category == "clean_intact_droplet"),
         "deep_review_triggered_count": sum(1 for d in decisions if d.invoke_deep_reviewer),
+        "bootstrap_eligible_count": sum(1 for d in decisions if d.bootstrap_eligible),
         "size_feedback_eligible_intervals": clean_intervals,
         "held_special_case_intervals": held_intervals,
         "category_counts": {

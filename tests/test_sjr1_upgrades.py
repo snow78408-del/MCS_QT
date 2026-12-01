@@ -26,18 +26,29 @@ from backend.campaign import (
     run_sealed_scan,
 )
 from backend.pid_control.model_library.decoupled_quality_mpc import (
+    REFERENCE_50UM_GEOMETRY,
+    ChannelGeometry,
+    EventTriggerConfig,
+    adaptive_observation_noise_log,
     bayesian_exploration_trap_summary,
+    dimensionless_coordinates,
+    evaluate_event_trigger,
     physics_trend_belief,
     plan_bounded_oil_trajectory,
     select_decoupled_target_index,
 )
+from backend.pid_control.model_library.local_transition_goal import TransitionReference
+from backend.pid_control.model_library.steady_goal_transfer import HistoricalShape
 from backend.pid_control.model_library.steady_specialization import SteadyNode
 from backend.vision.calibration import reconcile_optical_scale
 from backend.vision.kymograph_guard import KymographGuardConfig, KymographTemporalGuard
 from backend.vision.per_chip_anomaly_dino import (
     PerChipAnomalyDinoBank,
+    TemporalBackgroundEstimator,
+    expected_span_px_range_for_geometry,
     extract_droplet_and_upstream_neck_crops,
     route1_review_frame,
+    summarize_ensemble_window,
 )
 from backend.vision.special_case_gate import SpecialCaseGateConfig, evaluate_special_case_gate
 from tools.benchmark_quality_calibration import GRID
@@ -471,3 +482,224 @@ def test_decoupled_quality_mpc_controller_roundtrip_and_occlusion_abstention() -
     assert act_step.kind == "nominal_step"
     assert act_step.target_flow is not None and act_step.target_flow.q1_ul_min > 40.0
 
+
+def test_route1_v2_flat_field_baseline_bootstrap_dual_channel_and_ensemble() -> None:
+    # 1. Static bright-center empty channel (like 20261030 / 20261109: raw center-flank ~+10.5 > 4.5*noise)
+    # must NOT false-alarm unbroken_filament once flat-field baseline is subtracted.
+    h, w = 32, 320
+    rng = np.random.default_rng(7)
+    shaded = rng.normal(120.0, 1.5, size=(h, w))
+    shaded[3:9, :] -= 6.0
+    shaded[23:29, :] -= 6.0
+    shaded[10:22, :] += 5.0  # static bright-center empty channel shading across full width!
+    # Interior droplet at [80, 150]
+    shaded[6:26, 80:150] = 95.0
+    shaded[11:21, 86:144] = 165.0
+    shaded_u8 = np.clip(shaded, 0, 255).astype(np.uint8)
+    cnn_clean = np.zeros(w, dtype=float)
+    cnn_clean[82:148] = 0.92
+    cfg = SpecialCaseGateConfig(flow_direction="right_to_left")
+
+    res_shaded = evaluate_special_case_gate(
+        shaded_u8,
+        [{"interval": [80.0, 150.0], "yolo_confidence": 0.90, "cnn_body_probability": 0.90, "cnn_agreement": 0.90}],
+        cnn_prob_native=cnn_clean,
+        config=cfg,
+    )
+    assert res_shaded["empty_channel_bright_core_baseline"] > 8.0
+    assert res_shaded["decisions"][0]["upstream_bright_core_snr"] < 1.5
+    assert res_shaded["decisions"][0]["category"] == "clean_intact_droplet"
+    assert res_shaded["decisions"][0]["bootstrap_eligible"] is True
+
+    # 2. Weak CNN agreement with clean physical topology remains bootstrap_eligible (unblocks replacement_02)
+    res_weak_cnn = evaluate_special_case_gate(
+        shaded_u8,
+        [{"interval": [80.0, 150.0], "yolo_confidence": 0.88, "cnn_body_probability": 0.90, "cnn_agreement": 0.15}],
+        cnn_prob_native=cnn_clean,
+        config=cfg,
+    )
+    assert res_weak_cnn["decisions"][0]["category"] == "gray_zone_disputed"
+    assert res_weak_cnn["decisions"][0]["bootstrap_eligible"] is True
+
+    # 3. Geometry-aware channel span prior scales to 80 and 100 um chips
+    lo50, hi50 = expected_span_px_range_for_geometry(50.0, um_per_px=1.9)
+    lo100, hi100 = expected_span_px_range_for_geometry(100.0, um_per_px=1.9)
+    assert math.isclose(lo100 / lo50, 2.0, rel_tol=1e-6)
+    assert hi100 > hi50
+
+    # 4. High-speed TemporalBackgroundEstimator + EnsembleWindowSummary MAD outlier rejection
+    bg_est = TemporalBackgroundEstimator(window_frames=7, min_frames=5)
+    for k in range(7):
+        frame = np.full((h, w), 130, dtype=np.uint8)
+        x0 = 20 + k * 35  # uncorrelated droplet positions (simulating fast aliased flow!)
+        frame[8:24, x0 : x0 + 30] = 80
+        bg_est.update(frame)
+    assert bg_est.is_ready and bg_est.background is not None
+    assert float(np.median(bg_est.background)) == pytest.approx(130.0, abs=1.0)
+
+    fake_reviews = [
+        {
+            "size_feedback_eligible_intervals": [[100.0, 165.0]],
+            "records": [{"category": "clean_intact_droplet", "final_size_feedback_eligible": True}],
+            "dino_wakeup_count": 0,
+            "frame_phase_evidence": {"sufficient": True},
+        }
+        for _ in range(9)
+    ] + [
+        {
+            # Single-frame +80% outlier spike rejected by window MAD consensus
+            "size_feedback_eligible_intervals": [[100.0, 220.0]],
+            "records": [{"category": "clean_intact_droplet", "final_size_feedback_eligible": True}],
+            "dino_wakeup_count": 0,
+            "frame_phase_evidence": {"sufficient": True},
+        }
+    ]
+    ens = summarize_ensemble_window(fake_reviews, min_coverage=0.8)
+    assert ens.window_quality_status == "accepted"
+    assert ens.outlier_rejected_count == 1
+    assert ens.effective_droplet_count == 9
+    assert ens.median_length_px == pytest.approx(65.0, abs=1e-6)
+
+
+def test_dimensionless_cross_scale_transfer_and_conformal_event_trigger() -> None:
+    # 1. Dimensionless scaling: 50 um donor maps directly onto 100 um chip (scale = 0.25)
+    geom50 = REFERENCE_50UM_GEOMETRY
+    geom100 = ChannelGeometry(width_um=100.0, height_um=100.0, capillary_scale=1.0)
+    assert math.isclose(geom100.hydraulic_scale_to(geom50), 0.25, rel_tol=1e-9)
+    coords50 = dimensionless_coordinates(np.asarray([[40.0, 20.0], [80.0, 20.0]]), geom50, geom50)
+    coords100 = dimensionless_coordinates(np.asarray([[160.0, 80.0], [320.0, 80.0]]), geom100, geom50)
+    assert np.allclose(coords50, coords100, atol=1e-9)
+
+    donor_nodes = [
+        _make_node((40.0, 20.0), 2.50),
+        _make_node((60.0, 20.0), 2.25),
+        _make_node((80.0, 20.0), 2.05),
+    ]
+    donor_ref = TransitionReference([HistoricalShape(donor_nodes)])
+    grid100 = [(160.0, 80.0), (240.0, 80.0), (320.0, 80.0)]
+    start100 = SteadyNode(
+        chip="chip_100um_test",
+        domain="unit_test",
+        flow=(160.0, 80.0),
+        mean_ratio=2.45,
+        standard_error=0.02,
+        source_sha256=("c" * 64,),
+        quality_scope="synthetic",
+    )
+    bel_raw = physics_trend_belief(start100, grid100, donor_ref, geometry=None)
+    bel_scaled = physics_trend_belief(start100, grid100, donor_ref, geometry=geom100, donor_geometry=geom50)
+    # Without dimensionless scaling, 50 um donor is inactive (only 1 local component); with scaling, donor activates (2 components!)
+    assert bel_raw.means.shape[0] == 1
+    assert bel_scaled.means.shape[0] == 2
+
+    # 2. Adaptive observation noise inflates with higher CV and low conformal p
+    n_clean = adaptive_observation_noise_log(cv_percent=1.0, effective_droplet_count=25, coverage=1.0, conformal_p_median=0.7)
+    n_noisy = adaptive_observation_noise_log(cv_percent=5.0, effective_droplet_count=4, coverage=0.6, conformal_p_median=0.08)
+    assert n_noisy > n_clean
+
+    # 3. Event trigger blocks noise overlapping target band and blocks low-benefit switching
+    ev_noise = evaluate_event_trigger(
+        measured_um=75.3,
+        target_um=74.0,
+        tolerance_um=1.0,
+        stay_in_band_prob=0.20,
+        candidate_in_band_prob=0.90,
+        current_flow=(50.0, 20.0),
+        candidate_flow=(60.0, 20.0),
+        measurement_se_um=0.5,  # 1.96 * 0.5 = 0.98 -> [74.32, 76.28] overlaps [73, 75]!
+    )
+    assert ev_noise["should_actuate"] is False
+    assert ev_noise["reason"] == "within_conformal_uncertainty_band"
+
+    ev_real = evaluate_event_trigger(
+        measured_um=76.8,
+        target_um=74.0,
+        tolerance_um=1.0,
+        stay_in_band_prob=0.05,
+        candidate_in_band_prob=0.88,
+        current_flow=(50.0, 20.0),
+        candidate_flow=(60.0, 20.0),
+        measurement_se_um=0.15,
+    )
+    assert ev_real["should_actuate"] is True
+
+    # 4. Controller abstains cleanly on filament_frame_fraction alert
+    from backend.campaign import WindowObservation
+
+    grid = [FlowPair(q, 20.0) for q in (40.0, 50.0, 60.0)]
+    ctrl = DecoupledQualityMPCController(grid_flows=grid, settle_windows_after_move=1, persistent_error_windows=1)
+    ctrl.reset(
+        {
+            "protocol": {"chip_id": "chip_fil", "target_diameter_um": 74.0, "tolerance_um": 1.0, "min_window_coverage": 0.8},
+            "baseline_um": 77.0,
+            "baseline_flow": FlowPair(40.0, 20.0).to_dict(),
+        }
+    )
+    fil_obs = WindowObservation(
+        epoch=0, window_index=1, source_start_s=0.0, source_end_s=10.0,
+        valid_frames=19, expected_frames=20, mean_um=78.5, median_um=78.5,
+        cv_percent=1.5, flow_readback=FlowPair(40.0, 20.0),
+        filament_frame_fraction=0.45,
+    )
+    assert ctrl.propose(fil_obs, [fil_obs], []).reason == "abstain_filament_alert"
+
+
+def test_validate_sjr1_lab_session_checks_calibration_and_pump_gap(tmp_path: Path) -> None:
+    import json
+    from tools.validate_sjr1_lab_session import validate_session_directory
+
+    (tmp_path / "frame_manifest.ndjson").write_text("{}\n", encoding="utf-8")
+    (tmp_path / "registered_geometry.json").write_text('{"walls": [[], []]}', encoding="utf-8")
+    (tmp_path / "optical_calibration.json").write_text(
+        json.dumps({"stage_micrometer_verified": True}), encoding="utf-8"
+    )
+    (tmp_path / "campaign_log.json").write_text(
+        json.dumps(
+            {
+                "stop_verified": True,
+                "transactions": [
+                    {
+                        "transaction_id": "tx1",
+                        "ok": True,
+                        "requested": {"q1_ul_min": 50.0, "q2_ul_min": 20.0},
+                        "encoded": {"q1_ul_min": 50.0, "q2_ul_min": 20.0},
+                        "readback": {"q1_ul_min": 50.0, "q2_ul_min": 20.0},
+                        "stop_started_s": 1.0,
+                        "stop_verified_s": 2.0,
+                        "params_verified_s": 3.0,
+                        "start_called_s": 4.0,
+                        "run_verified_s": 5.0,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    rep = validate_session_directory(tmp_path)
+    assert rep["ok"] is True
+
+    # Violating Q1 - Q2 >= 0.2 uL/min must fail audit
+    (tmp_path / "campaign_log.json").write_text(
+        json.dumps(
+            {
+                "stop_verified": True,
+                "transactions": [
+                    {
+                        "transaction_id": "tx_bad",
+                        "ok": True,
+                        "requested": {"q1_ul_min": 20.1, "q2_ul_min": 20.0},
+                        "encoded": {"q1_ul_min": 20.1, "q2_ul_min": 20.0},
+                        "readback": {"q1_ul_min": 20.1, "q2_ul_min": 20.0},
+                        "stop_started_s": 1.0,
+                        "stop_verified_s": 2.0,
+                        "params_verified_s": 3.0,
+                        "start_called_s": 4.0,
+                        "run_verified_s": 5.0,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    rep_bad = validate_session_directory(tmp_path)
+    assert rep_bad["ok"] is False

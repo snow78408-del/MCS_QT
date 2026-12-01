@@ -90,6 +90,9 @@ class WindowObservation:
     regime_label: str = "complete_droplet"
     measurement_quality: str = "accepted"
     flow_readback: FlowPair | None = None
+    effective_droplet_count: int | None = None
+    conformal_p_median: float | None = None
+    filament_frame_fraction: float | None = None
 
     def __post_init__(self) -> None:
         if self.expected_frames <= 0:

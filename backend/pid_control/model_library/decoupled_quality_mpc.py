@@ -46,6 +46,230 @@ DEFAULT_PROBABILITY_EQUIVALENCE = 0.05
 
 
 @dataclass(frozen=True, slots=True)
+class ChannelGeometry:
+    """Microfluidic channel geometry and fluid capillary scaling relative to a reference chip.
+
+    Enables zero-shot / few-shot scale-invariant transfer of a public library collected on
+    50 x 50 um reference chips to new chip sizes (e.g., 80 x 80 um or 100 x 100 um) or
+    modified continuous-phase viscosity / interfacial tension via matched flow ratio
+    phi = Q1 / Q2 and matched effective capillary velocity U_eff ~ capillary_scale * Q / (W * H).
+    """
+
+    width_um: float = 50.0
+    height_um: float = 50.0
+    capillary_scale: float = 1.0  # (mu_c / gamma) / (mu_c_ref / gamma_ref)
+
+    def __post_init__(self) -> None:
+        if not (math.isfinite(self.width_um) and self.width_um > 0.0):
+            raise ValueError("width_um must be positive and finite")
+        if not (math.isfinite(self.height_um) and self.height_um > 0.0):
+            raise ValueError("height_um must be positive and finite")
+        if not (math.isfinite(self.capillary_scale) and self.capillary_scale > 0.0):
+            raise ValueError("capillary_scale must be positive and finite")
+
+    @property
+    def area_um2(self) -> float:
+        return self.width_um * self.height_um
+
+    def hydraulic_scale_to(self, reference: "ChannelGeometry") -> float:
+        """Factor s such that Q_ref = s * Q_target matches superficial velocity & capillary number."""
+        return (reference.area_um2 / self.area_um2) * (self.capillary_scale / reference.capillary_scale)
+
+    def to_reference_flows(
+        self,
+        flows: np.ndarray,
+        reference: "ChannelGeometry",
+    ) -> np.ndarray:
+        """Map target-chip flows (uL/min) into hydraulically equivalent reference-chip flows."""
+        scale = self.hydraulic_scale_to(reference)
+        return np.asarray(flows, dtype=np.float64) * scale
+
+
+REFERENCE_50UM_GEOMETRY = ChannelGeometry(width_um=50.0, height_um=50.0, capillary_scale=1.0)
+
+
+def dimensionless_coordinates(
+    flows: np.ndarray,
+    geometry: ChannelGeometry | None = None,
+    reference: ChannelGeometry = REFERENCE_50UM_GEOMETRY,
+) -> np.ndarray:
+    """Scale-invariant hydrodynamic coordinates [ln(Q1/Q2), ln(Q_tot_equiv)].
+
+    When ``geometry`` is None or matches ``reference`` (50x50 um, capillary_scale=1),
+    reduces identically to ``_coordinates(flows)``.
+    """
+    arr = np.asarray(flows, dtype=np.float64)
+    if geometry is not None:
+        arr = geometry.to_reference_flows(arr, reference)
+    return _coordinates(arr)
+
+
+def _evaluate_donor_shape_scale_invariant(
+    shape: Any,
+    grid_arr: np.ndarray,
+    *,
+    geometry: ChannelGeometry | None = None,
+    donor_geometry: ChannelGeometry = REFERENCE_50UM_GEOMETRY,
+) -> np.ndarray:
+    """Evaluate a donor HistoricalShape on target grid with exact dimensionless transfer.
+
+    1. When geometry matches donor_geometry (or is None), evaluates ``shape(grid_arr)`` directly.
+    2. For a new chip geometry (e.g., 80/100 um), first maps flows via matched superficial
+       velocity ``Q_ref = s_hyd * Q_target``.
+    3. If the donor shape is 1D (e.g., fixed Q2 = 20 uL/min on 50 um chips) and the user
+       sweeps a non-matched Q2 on the new chip, smoothly projects onto the donor's flow-ratio
+       curve ``ln(Q1/Q2)`` at the donor's own Q2 so cross-size shape transfer never silently
+       drops to NaN!
+    """
+    if geometry is None or math.isclose(geometry.hydraulic_scale_to(donor_geometry), 1.0, rel_tol=1e-9):
+        return np.asarray(shape(grid_arr), dtype=np.float64)
+
+    ref_flows = geometry.to_reference_flows(grid_arr, donor_geometry)
+    direct = np.asarray(shape(ref_flows), dtype=np.float64)
+    if int(np.isfinite(direct).sum()) >= 2:
+        return direct
+
+    # 1D ratio-matched projection for fixed-Q2 donors evaluated at arbitrary new-chip Q2.
+    nodes = getattr(shape, "nodes", ())
+    if len(nodes) >= 2:
+        donor_q2 = float(np.median([n.flow[1] for n in nodes]))
+        ratios = grid_arr[:, 0] / grid_arr[:, 1]
+        ratio_matched_flows = np.column_stack((ratios * donor_q2, np.full(len(grid_arr), donor_q2)))
+        return np.asarray(shape(ratio_matched_flows), dtype=np.float64)
+    return direct
+
+
+@dataclass(frozen=True, slots=True)
+class EventTriggerConfig:
+    """Conformal uncertainty deadband + impulse switching-cost MPC trigger parameters."""
+
+    horizon_windows: int = 6
+    switch_cost_windows: float = 0.85
+    oil_penalty_weight: float = 0.08
+    conformal_z: float = 1.96
+    min_prob_gain: float = 0.05
+    max_filament_fraction: float = 0.25
+
+    def __post_init__(self) -> None:
+        if self.horizon_windows < 1:
+            raise ValueError("horizon_windows must be >= 1")
+        if self.switch_cost_windows < 0.0 or self.oil_penalty_weight < 0.0 or self.conformal_z < 0.0:
+            raise ValueError("EventTriggerConfig penalties and z must be non-negative")
+
+
+def adaptive_observation_noise_log(
+    *,
+    base_noise_log: float = 0.015,
+    cv_percent: float | None = None,
+    effective_droplet_count: int | None = None,
+    coverage: float | None = None,
+    conformal_p_median: float | None = None,
+    max_noise_log: float = 0.12,
+) -> float:
+    """Compute visual-uncertainty-aware observation noise sigma in log(L/W) space.
+
+    Uses the plug-volume scaling relation D ~ L^(1/3) => sigma_lnL ~ 3 * (CV/100) / sqrt(N_eff),
+    inflated softly when window coverage drops or DINO conformal p-values tighten toward the
+    anomaly boundary. Falls back cleanly to ``base_noise_log`` when visual metadata is omitted.
+    """
+    sigma = float(max(base_noise_log, OBSERVATION_FLOOR_LOG))
+    if cv_percent is not None and math.isfinite(cv_percent) and cv_percent >= 0.0:
+        n_eff = max(1.0, float(effective_droplet_count if effective_droplet_count is not None else 10))
+        stat_sigma = 3.0 * (float(cv_percent) / 100.0) / math.sqrt(n_eff)
+        sigma = max(sigma, stat_sigma)
+    if coverage is not None and math.isfinite(coverage):
+        cov = max(0.25, min(1.0, float(coverage)))
+        sigma /= math.sqrt(cov)
+    if conformal_p_median is not None and math.isfinite(conformal_p_median):
+        # Inflate gently when rescued droplets sit close to the conformal anomaly boundary (p < 0.25).
+        p = max(0.05, min(1.0, float(conformal_p_median)))
+        if p < 0.25:
+            sigma *= math.sqrt(0.25 / p)
+    return float(min(max_noise_log, sigma))
+
+
+def evaluate_event_trigger(
+    *,
+    measured_um: float,
+    target_um: float,
+    tolerance_um: float,
+    stay_in_band_prob: float,
+    candidate_in_band_prob: float,
+    current_flow: Flow,
+    candidate_flow: Flow,
+    measurement_se_um: float | None = None,
+    config: EventTriggerConfig | None = None,
+) -> dict[str, Any]:
+    """Event-triggered impulse control Bellman criterion + conformal uncertainty deadband.
+
+    Decides whether a feedback-triggered syringe pump stop-restart transaction is justified:
+      1. Conformal noise deadband: if the visual uncertainty interval
+         [measured_um - z * se_um, measured_um + z * se_um] still overlaps the target band
+         [target_um - tol, target_um + tol], hold silently (never chase single-window noise).
+      2. Impulse switching criterion over horizon H:
+           J_stay   = H * (1 - P_stay)
+           J_switch = C_switch + (H - 1) * (1 - P_cand) + lambda_oil * max(0, ratio_cand - ratio_cur)
+         Actuate ONLY when J_stay - J_switch > 0 and P_cand - P_stay >= min_prob_gain.
+    """
+    cfg = config or EventTriggerConfig()
+    err_um = float(measured_um) - float(target_um)
+    half_width_um = (
+        float(cfg.conformal_z * max(0.0, measurement_se_um))
+        if measurement_se_um is not None and math.isfinite(measurement_se_um)
+        else 0.0
+    )
+    ci_lo = float(measured_um) - half_width_um
+    ci_hi = float(measured_um) + half_width_um
+    band_lo = float(target_um) - float(tolerance_um)
+    band_hi = float(target_um) + float(tolerance_um)
+    ci_overlaps_band = not (ci_hi < band_lo or ci_lo > band_hi)
+
+    p_stay = float(np.clip(stay_in_band_prob, 0.0, 1.0))
+    p_cand = float(np.clip(candidate_in_band_prob, 0.0, 1.0))
+    ratio_cur = float(current_flow[0] / current_flow[1])
+    ratio_cand = float(candidate_flow[0] / candidate_flow[1])
+    oil_inc = max(0.0, ratio_cand - ratio_cur)
+
+    h = float(cfg.horizon_windows)
+    j_stay = h * (1.0 - p_stay)
+    j_switch = cfg.switch_cost_windows + max(0.0, h - 1.0) * (1.0 - p_cand) + cfg.oil_penalty_weight * oil_inc
+    net_benefit = j_stay - j_switch
+    prob_gain = p_cand - p_stay
+
+    if abs(err_um) <= tolerance_um:
+        should_actuate = False
+        reason = "within_target_band"
+    elif half_width_um > 0.0 and ci_overlaps_band:
+        should_actuate = False
+        reason = "within_conformal_uncertainty_band"
+    elif prob_gain < cfg.min_prob_gain:
+        should_actuate = False
+        reason = "insufficient_attainment_probability_gain"
+    elif net_benefit <= 0.0:
+        should_actuate = False
+        reason = "impulse_switch_cost_exceeds_benefit"
+    else:
+        should_actuate = True
+        reason = "event_trigger_actuate"
+
+    return {
+        "should_actuate": should_actuate,
+        "reason": reason,
+        "error_um": err_um,
+        "conformal_interval_um": [ci_lo, ci_hi],
+        "target_band_um": [band_lo, band_hi],
+        "ci_overlaps_band": ci_overlaps_band,
+        "stay_in_band_prob": p_stay,
+        "candidate_in_band_prob": p_cand,
+        "prob_gain": prob_gain,
+        "expected_stay_cost": j_stay,
+        "expected_switch_cost": j_switch,
+        "net_benefit": net_benefit,
+        "oil_ratio_increase": oil_inc,
+    }
+
+
+@dataclass(frozen=True, slots=True)
 class DecoupledPolicyConfig:
     """Explicit, auditable hyperparameters for two-stage decoupled calibration."""
 
@@ -78,16 +302,15 @@ def physics_trend_belief(
     *,
     slope_prior_mean: float = DEFAULT_PHYSICS_SLOPE_MEAN,
     slope_prior_sd: float = DEFAULT_PHYSICS_SLOPE_SD,
+    geometry: ChannelGeometry | None = None,
+    donor_geometry: ChannelGeometry = REFERENCE_50UM_GEOMETRY,
 ) -> CalibrationBelief:
     """Build an anchored Universal Kriging belief with linear trend in log(Q1/Q2).
 
-    Let dx_i = ln(Q1_i / Q2_i) - ln(Q1_anchor / Q2_anchor). Placing a conjugate
-    Gaussian prior beta ~ N(slope_prior_mean, slope_prior_sd^2) on the local
-    log-ratio slope adds:
-        mean_local(i) = baseline + slope_prior_mean * dx_i
-        cov_local(i, j) = K_matern_cond(i, j) + slope_prior_sd^2 * dx_i * dx_j + noise^2
-    Note that at the anchor (dx_anchor = 0), the trend vanishes identically,
-    preserving exact anchoring at the measured start point.
+    Supports scale-invariant transfer across channel geometries (e.g., 50 um donors ->
+    80 / 100 um target chips) via matched flow ratio and superficial velocity coordinates.
+    When ``geometry`` is None or matches ``donor_geometry``, reduces identically to the
+    50 um coordinate formulation.
     """
     if start.flow not in grid or len(set(grid)) != len(grid) or any(not valid_flows(q) for q in grid):
         raise ValueError("A measured start and unique eligible grid settings are required")
@@ -100,7 +323,7 @@ def physics_trend_belief(
         raise ValueError("Finite slope_prior_mean and non-negative slope_prior_sd are required")
 
     grid_arr = np.asarray(grid, dtype=np.float64)
-    coordinates = _coordinates(grid_arr)
+    coordinates = dimensionless_coordinates(grid_arr, geometry, donor_geometry)
     distances = np.linalg.norm(coordinates[:, None, :] - coordinates[None, :, :], axis=2)
     scaled = math.sqrt(3.0) * distances / LOCAL_LENGTH_LOG_FLOW
     kernel = (1.0 + scaled) * np.exp(-scaled)
@@ -123,7 +346,9 @@ def physics_trend_belief(
     covariances: list[np.ndarray] = [local_cov]
 
     for shape in reference.shapes if reference is not None else ():
-        values = shape(grid_arr)
+        values = _evaluate_donor_shape_scale_invariant(
+            shape, grid_arr, geometry=geometry, donor_geometry=donor_geometry
+        )
         if not np.isfinite(values[anchor]) or np.isfinite(values).sum() < 2:
             continue
         known = np.isfinite(values)
