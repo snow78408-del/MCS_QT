@@ -15,6 +15,7 @@ import numpy as np
 from scipy.interpolate import PchipInterpolator
 
 from .models import digest, valid_flows
+from .steady_local_structure import adjustment, fit_local_structure, recommend_structure_probe
 
 
 @dataclass(frozen=True)
@@ -50,9 +51,13 @@ def task_key(nodes: list[SteadyNode]):
         raise ValueError('One private chip, measurement domain and quality required')
     axes=[axis for axis in (0,1) if len({n.flow[1-axis] for n in nodes})==1
           and len({n.flow[axis] for n in nodes})>=2]
-    if not axes and len({n.flow for n in nodes})==2:
-        endpoints=sorted({n.flow for n in nodes})
-        return nodes[0].chip,2,tuple(v for flow in endpoints for v in flow)
+    if not axes and len({n.flow for n in nodes}) >= 2:
+        flows = np.array(sorted({n.flow for n in nodes}))
+        path = flows[-1] - flows[0]
+        offsets = flows - flows[0]
+        along = (offsets @ path) / (path @ path)
+        if np.max(abs(offsets - along[:, None] * path)) <= 1e-6:
+            return nodes[0].chip, 2, tuple(float(v) for v in np.r_[flows[0], flows[-1]])
     if len(axes)!=1:
         raise ValueError('Two distinct settings on one fixed-channel slice required')
     axis=axes[0]
@@ -93,7 +98,12 @@ def _arrays(nodes: list[SteadyNode]):
     hashes = [s for n in ordered for s in n.source_sha256]
     if len(set(hashes)) != len(hashes):
         raise ValueError('An original cannot support multiple steady nodes')
-    q = np.array([0.,max(abs(a-b) for a,b in zip(ordered[0].flow,ordered[-1].flow))]) if axis==2 else np.array([n.flow[axis] for n in ordered])
+    flows = np.array([n.flow for n in ordered])
+    if axis == 2:
+        path = flows[-1] - flows[0]
+        q = ((flows - flows[0]) @ path) / (path @ path) * np.max(abs(path))
+    else:
+        q = flows[:, axis]
     return ordered, q, np.log([n.mean_ratio for n in ordered])
 
 
@@ -181,8 +191,10 @@ def train_framework(tasks: list[list[SteadyNode]], *, parent: dict | None = None
     return result
 
 
-def specialize(framework: dict, nodes: list[SteadyNode]) -> dict:
+def specialize(framework: dict, nodes: list[SteadyNode], *, use_local_structure: bool = False) -> dict:
     _verify_generation(framework,'shared-steady-framework-v1')
+    if use_local_structure and framework.get('steady_family') != 'shape_preserving_private_nodes':
+        raise ValueError('Local structure transfer requires the shape-preserving steady framework')
     ordered, q, y = _arrays(nodes)
     _,axis,fixed=task_key(nodes)
     if (framework.get('schema') != 'shared-steady-framework-v1'
@@ -205,6 +217,10 @@ def specialize(framework: dict, nodes: list[SteadyNode]) -> dict:
         ridge=framework['ridge'], noise_log=noise, training_records=[asdict(n) for n in ordered],
         dynamics_status='unidentified_time_constant_prior', live_control_ready=False,
         control_authorized=False)
+    if use_local_structure:
+        result['local_structure'] = fit_local_structure(ordered, q, y, framework, axis)
+        if result['local_structure']['status'] == 'applied':
+            result['shape_evidence'] = 'historically_validated_local_shape_with_private_anchors'
     result['generation'] = digest(result)
     return result
 
@@ -222,6 +238,9 @@ def predict(model: dict, q1: float) -> tuple[float, float]:
     if model.get('steady_family') == 'shape_preserving_private_nodes':
         records = ordered_records(model)
         log_y = float(_shape_curve(tuple(q),tuple(math.log(r['mean_ratio']) for r in records))(q1))
+    if (local := model.get('local_structure')) and local['status'] == 'applied':
+        offset, _ = adjustment(local, q1)
+        log_y += offset
     variance = max(0.,1.-k@np.linalg.solve(_kernel(x,x,model['kernel_scale'])+model['ridge']*np.eye(len(x)),k))
     return float(np.exp(log_y)), float(math.sqrt(model['noise_log']**2+.01*variance))
 
@@ -308,6 +327,14 @@ class OfflineSteadyMPC:
     @property
     def model(self) -> dict:
         return copy.deepcopy(self._model)
+
+    def predict_steady_for_flow(self, flow) -> tuple[float, float]:
+        """Return the frozen nominal length ratio and log-scale uncertainty."""
+        return predict(self._model, flow_coordinate(self._model, flow))
+
+    def recommend_calibration_probe(self, candidates, *, current_flow) -> dict:
+        """Suggest a distinguishing measurement from the supplied eligible flows."""
+        return recommend_structure_probe(self._model, candidates, current_flow=current_flow)
 
     def plan_for_flow(self,target: float,measured: float,current_flow,*,measurement_std_log: float | None = None) -> dict:
         return self.plan(target,measured,flow_coordinate(self._model,current_flow),measurement_std_log=measurement_std_log)

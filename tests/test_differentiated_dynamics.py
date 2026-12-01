@@ -55,6 +55,56 @@ def test_private_identified_region_can_differ_from_shared_prior_region():
     assert not dd.predict(m,record('new','second',after=(105.,21.)),60,known_through_s=0)['model_supported']
 
 
+def test_private_fit_is_invariant_to_conflicting_shared_numeric_priors():
+    from backend.pid_control.model_library.models import digest
+
+    parent = shared()
+    conflicting = {key: value for key, value in parent.items() if key != 'version'}
+    conflicting['models'] = [dict(m, mean=[-20., 50.], covariance=[[30., 1.], [1., 40.]],
+                                 noise_variance=.25, whole_chip_log_rmse=10.) for m in parent['models']]
+    conflicting['version'] = digest(conflicting)
+    adaptation = [record('new', 'a', after=(90.,20.)), record('new', 'b')]
+    validation = record('new', 'validation', after=(105.,20.))
+    original = dd.specialize(parent, adaptation)
+    refitted = dd.specialize(conflicting, adaptation)
+
+    assert original['candidates'] == refitted['candidates']
+    assert original['parameter_source'] == refitted['parameter_source'] == dd.PRIVATE_PARAMETER_SOURCE
+    assert dd.predict(original, validation, 60, known_through_s=0) == dd.predict(refitted, validation, 60, known_through_s=0)
+    history = record('new', 'control', after=(100., 20.))
+    actions = []
+    for model in (original, refitted):
+        evidence = dd.validate(model, [validation])
+        assert evidence['passed']
+        result = dd.propose(model, evidence, history, now_s=30., measured_length_px=50.,
+                            target_length_px=49., candidates=[[100., 20.], [105., 20.]])
+        actions.append(result['selected']['flow'])
+    assert actions == [[105., 20.], [105., 20.]]
+
+
+def test_compatible_history_changes_the_fitted_prediction_when_enabled():
+    parent = shared()
+    adaptation = [record('new', 'a', after=(90., 20.)), record('new', 'b')]
+    local = dd.specialize(parent, adaptation)
+    assisted = dd.specialize(parent, adaptation, use_historical_parameters=True)
+    probe = record('new', 'test', after=(105., 20.))
+    assert assisted['parameter_source'] == dd.SHARED_ADAPTED_PARAMETER_SOURCE
+    assert assisted['historical_source_versions'] == parent['source_versions']
+    assert (dd.predict(assisted, probe, 60., known_through_s=60.)['predicted_length_px'] !=
+            dd.predict(local, probe, 60., known_through_s=60.)['predicted_length_px'])
+
+
+def test_saved_sample_duration_is_used_during_dynamic_fit():
+    spec = DynamicsSpec(tau_s=3.)
+    source = record('new', 'short', before=(60., 20.), after=(66., 20.), spec=spec)
+    shortened = replace(source, window_duration_s=1.)
+    config = dict(spec=vars(spec))
+    x, _ = dd.model_arrays(shortened, config)
+    end = source.end_times_s[0]
+    np.testing.assert_allclose(x[0], dd.features(source, end, spec, known_through_s=end, window_s=1.))
+    assert shortened.version != source.version
+
+
 def test_reference_hold_never_certifies_action_control():
     parent=shared()
     with pytest.raises(ValueError,match='nonconstant'):

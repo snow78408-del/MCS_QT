@@ -15,6 +15,7 @@ from scipy.interpolate import LinearNDInterpolator
 from scipy.spatial import QhullError
 
 from ..pid_control.model_library.models import digest, valid_flows
+from .chip_model_report import steady_trend
 
 
 LAYOUT = (
@@ -192,6 +193,7 @@ def assess_endpoint(samples: list[dict], origin: float, end: float, config: Surv
         result["reason"] = "六个完整10秒源时间窗尚未形成"
         return result
     all_values = []
+    insufficient_coverage = False
     for index in range(complete-6, complete):
         start, stop = origin+index*10., origin+(index+1)*10.
         rows = [s for s in samples if start <= s["capture_monotonic"] < stop]
@@ -201,9 +203,16 @@ def assess_endpoint(samples: list[dict], origin: float, end: float, config: Surv
         result["periods"].append(dict(start=start, end=stop, samples=len(values),
                                      invalid=len(rows)-len(valid), mean_um=mean(values) if values else None))
         if len(values) < config.min_samples_per_period or len(valid) < .9*len(rows):
-            result["reason"] = "尾窗缺少有效液滴或含过多无效测量"
-            return result
+            insufficient_coverage = True
         all_values.extend(values)
+    result.update(
+        tail_observed_mean_um=mean(all_values) if all_values else None,
+        tail_observed_median_um=median(all_values) if all_values else None,
+        tail_observed_sample_count=len(all_values),
+    )
+    if insufficient_coverage:
+        result["reason"] = "尾窗缺少有效液滴或含过多无效测量"
+        return result
     centres = [p["mean_um"] for p in result["periods"]]
     centre = mean(centres)
     spread = (max(centres)-min(centres))/centre
@@ -275,9 +284,27 @@ def summarize_survey(records: list[dict], frozen: dict | None, block_references:
     reference_ok = bool(any(r["label"] == "C4" for r in references) and len(reference_values) == len(references)
                         and (max(reference_values)-min(reference_values))/mean(reference_values) <= .05)
     passed = passed and reference_ok
+    measured_diameters = [r["endpoint"]["diameter_um"] for r in stable]
+    diameter_nodes = []
+    for row in records:
+        endpoint = row["endpoint"]
+        command = row.get("command") or {}
+        diameter_nodes.append(dict(
+            label=row["label"], q1=command.get("actual_qc", row.get("qc")),
+            q2=command.get("actual_qd", row.get("qd")),
+            mean_um=endpoint.get("tail_observed_mean_um", endpoint.get("diameter_um")),
+            median_um=endpoint.get("tail_observed_median_um", endpoint.get("median_um")),
+            steady=bool(endpoint.get("steady")), measurement_valid=endpoint.get("measurement_valid"),
+            reason=endpoint.get("reason"),
+        ))
+    observed_values = [node["mean_um"] for node in diameter_nodes if node["mean_um"] is not None]
     return dict(stable_nodes=len(stable), measured_nodes=len(records), validation=errors,
                 reference_consistency_passed=reference_ok,
                 forward_validation_passed=passed, extrema_candidates=turns,
-                observed_stable_diameters_um=[r["endpoint"]["diameter_um"] for r in stable],
+                observed_stable_diameters_um=measured_diameters,
+                private_library_measured_range_um=[min(measured_diameters), max(measured_diameters)]
+                if measured_diameters else None,
+                observed_diameter_nodes=diameter_nodes, measured_trend=steady_trend(diameter_nodes),
+                observed_node_mean_range_um=[min(observed_values), max(observed_values)] if observed_values else None,
                 continuous_reachable_range=None, phase_map_complete=False, control_authorized=False,
                 next_step="独立MPC目标跟踪实测" if passed else "补测、分支建模或检查测量质量")

@@ -79,6 +79,16 @@ class CalibratedRecognition:
                 )
             accepted.append(list(old) if masked else new)
         bounded = bound_endpoint_proposals(eligible, accepted, gray.shape[1], max_shift_px=0.3 * (gray.shape[0] - 1))
+        if 'detected_intervals' in result:
+            detected = result['detected_intervals']
+            proposals = {tuple(old): list(new) for old, new in zip(eligible, bounded)}
+            all_bounded = bound_endpoint_proposals(detected,
+                [proposals.get(tuple(pair), list(pair)) for pair in detected], gray.shape[1],
+                max_shift_px=0.3 * (gray.shape[0] - 1))
+            by_original = {tuple(old): list(new) for old, new in zip(detected, all_bounded)}
+            bounded = [by_original[tuple(pair)] for pair in eligible]
+            result['precalibration_detected_intervals'] = detected
+            result['detected_intervals'] = [by_original[tuple(pair)] for pair in detected]
         for new, final, old, review in zip(accepted, bounded, eligible, corrected["reviews"]):
             if list(final) != list(new):
                 review.update(

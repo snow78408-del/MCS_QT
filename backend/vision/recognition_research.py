@@ -35,7 +35,8 @@ def implementation_sources() -> dict[str, str]:
     root = Path(__file__).parent
     names = ('recognition_research.py', 'recognition_scoring.py', 'recognition_observation.py',
              'model_bundle.py', 'model_review.py', 'default_recognition.py', 'yolo_recognition.py',
-             'recognition_preprocess.py', 'review_coordinates.py', 'learned_phase.py', 'reference_endpoints.py')
+             'recognition_preprocess.py', 'review_coordinates.py', 'learned_phase.py', 'reference_endpoints.py',
+             'object_size_review.py', 'calibrated_recognition.py')
     return {str(root / name): digest(root / name) for name in names}
 
 

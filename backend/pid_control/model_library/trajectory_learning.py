@@ -27,6 +27,7 @@ class RecordedSequence:
     operator_excluded: bool = False
     pump_status: str = "verified_post_replacement"
     baseline_features: tuple[float, ...] = (0.,) * 8
+    window_duration_s: float = 10.
 
     def __post_init__(self) -> None:
         times = np.asarray(self.end_times_s, float)
@@ -38,6 +39,7 @@ class RecordedSequence:
                 or not all(v is None or math.isfinite(v) and v > 0 for v in self.lengths_px)
                 or not math.isfinite(self.baseline_px) or self.baseline_px <= 0
                 or not math.isfinite(self.baseline_end_s) or self.baseline_end_s < 0
+                or not math.isfinite(self.window_duration_s) or not 0 < self.window_duration_s <= 10.
                 or len(self.initial_flow) != 2 or not all(math.isfinite(q) and q > 0 for q in self.initial_flow)
                 or len(self.baseline_features) != 8 or not np.isfinite(self.baseline_features).all()
                 or not self.source_sha256 or any(len(v) != 64 or any(c not in "0123456789abcdef" for c in v) for v in self.source_sha256.values())):
@@ -51,7 +53,10 @@ class RecordedSequence:
 
     @property
     def version(self) -> str:
-        return digest(asdict(self))
+        payload = asdict(self)
+        if self.window_duration_s == 10.:
+            payload.pop("window_duration_s")
+        return digest(payload)
 
 
 def history_features(sequence: RecordedSequence, end_s: float, *, known_through_s: float | None = None) -> np.ndarray:

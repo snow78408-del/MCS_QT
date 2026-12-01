@@ -39,6 +39,16 @@ class OnlineSteadyBelief:
         records=sorted(model['training_records'],key=lambda r:tuple(r['flow']) if axis==2 else r['flow'][axis])
         self.q=np.array(model['input_values']) if axis==2 else np.array([r['flow'][axis] for r in records])
         self.prior=np.log([r['mean_ratio'] for r in records])
+        # Keep the transferred interior shape when the causal observer updates
+        # the steady map. The added knots are predictions, not observations.
+        if (local := model.get('local_structure')) and local['status'] == 'applied':
+            from .steady_specialization import predict
+
+            grid = [interval['lower'] + fraction * (interval['upper'] - interval['lower'])
+                    for interval in local['intervals'] if interval['accepted']
+                    for fraction in interval['fractions'][1:-1]]
+            self.q = np.unique(np.r_[self.q, grid])
+            self.prior = np.log([predict(model, float(q))[0] for q in self.q])
         normalized=(self.q-self.q.min())/(self.q.max()-self.q.min())
         covariance=.08**2*np.exp(-.5*((normalized[:,None]-normalized[None,:])/.25)**2)
         covariance+=np.eye(len(self.q))*.005**2

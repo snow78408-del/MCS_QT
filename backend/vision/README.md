@@ -1,5 +1,15 @@
 # vision 模块
 
+2026-11-19离线难例研究增加同一DINO复核器的可选三输出契约
+`review_task='phase_object_and_extent'`：水相、独立完整滴、端点范围分别训练。
+线性头和已有`context_mlp_v1`保持原特征/骨干；旧单输出和双输出模型行为不变。
+三输出模型必须声明`object_phase_min`、`object_complete_min`、`size_extent_min`，均为[0.5,1]。
+`detected_intervals`保留完整滴候选，`size_pending_intervals`保留端点存疑对象；既有`intervals`
+仅包含通过端点复核的子集，下游尺寸/反馈路径继续读取该字段。检测到完整滴不会授予尺寸或控制资格。
+私有端点校准保留检测对象的对应关系，并将待测尺寸对象纳入邻居边界约束。
+观察摘要可展示完整滴但尺寸不可用；空候选、存疑尺寸均不推断遮挡或稳定无滴。
+本轮权重仅用于离线研究，默认模型未更换；近似框只支持对象/相位监督，不能证明端点或物理尺寸精度。
+
 2026-11-19工程整理：离线研究统一入口为`tools/recognition_workflow.py`，提供
 `plan/train/replay/assess/publish/rollback/status`。训练、评分与验收拆入独立研究模块，
 不从UI或在线控制线程执行。`recognition_scoring`成为共用评分实现，旧审计工具继续导出同名函数。
@@ -30,6 +40,9 @@
 补检必须同时满足显式`rescue_phase_min`、`rescue_extent_min`，仍遵守原来的遮罩、完整性、
 原帧／会话及批量复核约束。`primary_phase_min`、`primary_extent_min`允许深度复核否决
 高置信度YOLO候选；同一被否决候选不能经CNN补充路径重新接受。
+CNN 补检的尺寸还须与同一目标的 YOLO 候选核对。左右端点的差和长度差均不得超过
+该 YOLO 候选长度的 10%。只覆盖液滴中段的 CNN 候选保留为审计记录，状态为
+`cnn_extent_not_corroborated`，不进入尺寸统计或自动反馈。
 未提供新参数的旧模型包保持原区间输出。`candidate_reviews[].selection_status`记录主检测、
 补检、深度复核否决、重叠及几何排除，不能把未执行DINO当成模型否决。
 这些阈值须绑定验证后的模型包；当前故障芯片的域偏移不能通过统一抬高完整性门槛解决。
@@ -624,3 +637,6 @@ CNN反馈中两个邻接区间只有在端点模型的一个完整区间与合�
 ### 2026-11-16 持续候选监测与测量误差
 
 在线实验观察器在复核采样窗口之外继续监测候选变化。连续异常需要新窗口复核，保留报警原图，不将候选直接用作尺寸反馈。默认模型的历史光学误差随尺寸传入控制噪声预算，系统性误差不随重复帧数缩小。端点校正按原图等权，并在留一原图验证中执行实际边界与邻居回退。实现、验证范围和未通过部署的候选见 [误差预算说明](../../docs/recognition_control_error_budget_20261116.md)。
+# 连续帧复核
+
+`VisionPipeline.configure_reviewed_recognition(..., temporal_review=TemporalReviewSettings(...))` 可在批次复核时启用连续三帧复核。参数提供当前视野有记录依据的最大轴向速度和允许的帧间隔。使用中间帧的低置信 YOLO 候选、前后帧的既有完整滴检测及同一张中间原图上的 DINO 复核。帧源重复、时间不连续、运动关联歧义或可跨越相邻液滴时保留原识别结果。补检对象记录在 `detected_intervals` 和 `size_pending_intervals` 中，尺寸反馈继续使用 `intervals`。

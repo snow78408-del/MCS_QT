@@ -208,7 +208,7 @@ class DinoCandidateClassifier:
                       np.asarray(archive['hidden_intercept'], dtype=float)) if (
                           architecture == 'context_mlp_v1' and
                           {'hidden_coef', 'hidden_intercept'}.issubset(archive.files)) else None
-        expected_heads = 2 if metadata.get('review_task') == 'phase_and_extent' else 1
+        expected_heads = {'phase_and_extent': 2, 'phase_object_and_extent': 3}.get(metadata.get('review_task'), 1)
         if (self.coef.ndim != 2 or self.coef.shape[0] != expected_heads or self.intercept.shape != (expected_heads,)
                 or not np.isfinite(self.coef).all() or not np.isfinite(self.intercept).all()
                 or list(classes) != [0, 1] or metadata.get("backbone_sha256") != backbone_sha256
@@ -237,7 +237,7 @@ class DinoCandidateClassifier:
                              context_margin_scale=self.context_margin_scale)
         if self.feature_layout not in DINO_LAYOUTS:
             raise ValueError("Unsupported DINO candidate feature layout")
-        if self.review_task not in ("phase", "complete_extent", "phase_and_extent"):
+        if self.review_task not in ("phase", "complete_extent", "phase_and_extent", "phase_object_and_extent"):
             raise ValueError("Unsupported DINO review task")
         if self.review_task != "phase" and self.feature_layout == "candidate":
             raise ValueError("Complete-extent review requires surrounding image context")
@@ -319,10 +319,14 @@ class DinoCandidateClassifier:
             features = np.tanh(features @ self.hidden[0].T + self.hidden[1])
         logits = features @ self.coef.T + self.intercept
         probabilities = 1 / (1 + np.exp(-np.clip(logits, -40, 40)))
-        extent_column = 1 if self.review_task == 'phase_and_extent' else 0
-        return dict(reviews=[dict(phase_score=float(row[0]),
-                                 extent_score=float(row[extent_column]) if self.review_task != 'phase' else None)
-                             for row in probabilities], encoder_crops=encoded_crops)
+        extent_column = {'phase_and_extent': 1, 'phase_object_and_extent': 2}.get(self.review_task, 0)
+        reviews = [dict(phase_score=float(row[0]),
+                        extent_score=float(row[extent_column]) if self.review_task != 'phase' else None)
+                   for row in probabilities]
+        if self.review_task == 'phase_object_and_extent':
+            for opinion, row in zip(reviews, probabilities):
+                opinion['object_score'] = float(row[1])
+        return dict(reviews=reviews, encoder_crops=encoded_crops)
 
 
 def _iou(first, second) -> np.ndarray:
@@ -336,6 +340,8 @@ def _iou(first, second) -> np.ndarray:
 class ReviewedEndpointModel:
     def __init__(self, endpoint_model: ReferenceEndpointModel, cnn: PhaseSource, classifier: CandidateClassifier,
                  *, feedback: dict | None = None) -> None:
+        if getattr(classifier, 'review_task', None) == 'phase_object_and_extent':
+            raise ValueError('Three-head review requires the explicit YOLO object/size policy')
         self.endpoint_model = endpoint_model
         self.metadata = endpoint_model.metadata
         self.cnn = cnn

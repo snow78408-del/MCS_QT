@@ -24,8 +24,13 @@ def observation_summary(result: Mapping) -> dict:
     or occlusion. Exact source identity remains owned by the pipeline trace.
     """
     objects = []
-    for pair in result.get('intervals', []):
-        objects.append(OpticalObject(_pair(pair), 'detected', 'complete_candidate', 'optical_geometry_only'))
+    measured = {_pair(pair) for pair in result.get('intervals', [])}
+    detected = result.get('detected_intervals', result.get('intervals', []))
+    if not measured.issubset({_pair(pair) for pair in detected}):
+        raise ValueError('Every optical measurement must belong to a detected object')
+    for pair in detected:
+        size = 'optical_geometry_only' if _pair(pair) in measured else 'unavailable'
+        objects.append(OpticalObject(_pair(pair), 'detected', 'complete_candidate', size))
     for excluded in result.get('excluded', []):
         reason = str(excluded.get('reason', 'unresolved'))
         explicit = excluded.get('extent_status')
@@ -35,7 +40,7 @@ def observation_summary(result: Mapping) -> dict:
         objects.append(OpticalObject(_pair(excluded['interval']), 'excluded', extent, 'unavailable'))
     return dict(
         schema='recognition-observation-v1',
-        frame_status='objects_proposed' if result.get('intervals') else 'unresolved',
+        frame_status='objects_proposed' if detected else 'unresolved',
         objects=[asdict(obj) for obj in objects],
         candidate_count=len(result['candidate_reviews']) if 'candidate_reviews' in result else None,
         model_calls=dict(result.get('model_calls', {})),

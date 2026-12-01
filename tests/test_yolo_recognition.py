@@ -97,6 +97,59 @@ def test_masked_candidate_is_retained_in_review_but_not_feedback():
     assert session._review_lock is observer._review_lock
 
 
+def test_temporal_review_uses_original_dino_and_never_promotes_size():
+    from backend.vision.temporal_support import TemporalReviewSettings
+
+    observer = model()
+    image = np.zeros((32, 220), np.uint8)
+    prepared = observer.prepare(image)
+    raw = next(c for c in prepared['candidates'] if c['interval'] == [20., 60.])
+    raw['yolo_confidence'] = .5
+    result = observer.review(image, prepared)
+    options = dict(timestamps=[1., 1.1, 1.2], settings=TemporalReviewSettings(55., .15, 'synthetic motion bound'))
+    reviewed = observer.review_temporal_frame(image, prepared, result, {'intervals': [[24., 64.]]},
+        {'intervals': [[16., 56.]]}, **options)
+    assert reviewed['intervals'] == result['intervals'] == [[80., 120.]]
+    assert reviewed['detected_intervals'] == [[20., 60.], [80., 120.]]
+    assert reviewed['size_pending_intervals'] == [[20., 60.]]
+    assert reviewed['model_calls']['temporal_dino_candidates'] == 1
+    assert reviewed['temporal_review']['size_feedback_eligible'] is False
+
+
+def test_temporal_review_rejects_repeated_stationary_or_aliased_objects():
+    from backend.vision.temporal_support import TemporalReviewSettings, bracketed_candidates
+
+    settings = TemporalReviewSettings(60., .15, 'synthetic motion bound')
+    options = dict(timestamps=[1., 1.1, 1.2], width=100, direction='left_to_right', settings=settings)
+    assert not bracketed_candidates([(14., 24.)], [(14., 24.)], [(14., 24.)], **options)
+    assert not bracketed_candidates([(10., 18.), (19., 27.)], [(13., 21.)], [(16., 24.)], **options)
+    assert not bracketed_candidates([(10., 18.)], [(13., 21.)], [(16., 24.)],
+        **dict(options,timestamps=[1.,1.1,1.4]))
+
+
+def test_three_head_staged_and_batched_paths_preserve_detection_without_size_feedback():
+    class ThreeHead(Classifier):
+        review_task = 'phase_object_and_extent'
+
+        def review_candidates(self, image, pairs):
+            self.calls += 1
+            return dict(reviews=[dict(phase_score=.99, object_score=.99 if i == 0 else .1,
+                                     extent_score=.1 if i == 0 else .99) for i, _ in enumerate(pairs)],
+                        encoder_crops=2 * len(pairs))
+
+    observer = YoloReviewedRecognition(Yolo(), Cnn(), ThreeHead(), parameters=dict(
+        profile='soft_fusion', variant='raw', confidence=.75, review_confidence=.1,
+        object_phase_min=.5, object_complete_min=.9, size_extent_min=.9), flow_direction='right_to_left')
+    image = np.zeros((32, 220), np.uint8)
+    prepared = observer.prepare(image)
+    result = observer.review(image, prepared)
+    assert result['intervals'] == []
+    assert result['detected_intervals'] == result['size_pending_intervals'] == [[20., 60.]]
+    assert result['physical_measurement_accepted'] is result['control_authorized'] is False
+    assert result['model_calls']['dino_candidates'] == 2
+    assert observer.review_many([image], [prepared])[0] == result
+
+
 def test_batch_dino_review_does_not_hold_candidate_predictor_lock():
     import threading
 
@@ -220,6 +273,23 @@ def test_unused_variants_keep_geometric_support_without_dino_inference():
         'executed', 'not_required_by_selection', 'executed',
         'not_required_by_selection', 'not_required_by_selection']
     assert result['candidate_reviews'][3]['phase_score'] is None
+    assert observer.review_many([image], [prepared])[0] == result
+
+
+def test_cnn_short_body_cannot_supply_diameter_with_only_partial_yolo_overlap():
+    observer = model()
+    observer.parameters.update(allow_cnn_additions=True, cnn_threshold=.5, addition_threshold=.9)
+    image = np.zeros((32, 520), np.uint8)
+    prepared = observer.prepare(image)
+    prepared['candidates'] = [
+        dict(interval=[236.56, 301.04], origins=[['yolo', 'raw']], yolo_confidence=.53,
+             cnn_thresholds=[], cnn_body_probability=.95, cnn_agreement=.5),
+        dict(interval=[257.52, 297.91], origins=[['cnn', 'raw']], yolo_confidence=0.,
+             cnn_thresholds=[.5], cnn_body_probability=.95, cnn_agreement=1.),
+    ]
+    result = observer.review(image, prepared)
+    assert result['intervals'] == []
+    assert result['candidate_reviews'][1]['selection_status'] == 'cnn_extent_not_corroborated'
     assert observer.review_many([image], [prepared])[0] == result
 
 

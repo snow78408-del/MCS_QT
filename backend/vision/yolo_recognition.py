@@ -14,6 +14,7 @@ from .endpoint_shadow import bound_endpoint_proposals
 from .endpoint_review_policy import interval_review_status
 from .recognition_preprocess import model_view
 from .reference_endpoints import endpoint_context_features, phase_probability_intervals
+from .object_size_review import finish_object_review, validate_object_policy
 
 
 def axial_yolo_image(gray):
@@ -26,6 +27,14 @@ def overlap(a, b):
     return max(0.0, min(a[1], b[1]) - max(a[0], b[0])) / (max(a[1], b[1]) - min(a[0], b[0]))
 
 
+def _cnn_extent_supported(interval, proposal):
+    interval_length = interval[1] - interval[0]
+    proposal_length = proposal[1] - proposal[0]
+    tolerance = .10 * proposal_length
+    return max(abs(interval[0] - proposal[0]), abs(interval[1] - proposal[1]),
+               abs(interval_length - proposal_length)) <= tolerance
+
+
 class YoloReviewedRecognition:
     measurement_coordinates = "source_channel_metric"
 
@@ -35,6 +44,7 @@ class YoloReviewedRecognition:
         if flow_direction not in ("right_to_left", "left_to_right"):
             raise ValueError("Explicit flow direction required")
         config = dict(parameters)
+        object_policy = validate_object_policy(classifier, config)
         if (
             config.get("variant") not in ("raw", "local_ridge", "local_mlp")
             or not 0 < config.get("confidence", 0) < 1
@@ -51,7 +61,7 @@ class YoloReviewedRecognition:
             if name in config and (isinstance(config[name], bool) or not isinstance(config[name], (int, float))
                     or not np.isfinite(config[name]) or not 0 <= config[name] <= 1):
                 raise ValueError("Finite review thresholds in [0, 1] required")
-        if review_confidence < config["confidence"] and not all(
+        if review_confidence < config["confidence"] and not object_policy and not all(
                 name in config for name in ("rescue_phase_min", "rescue_extent_min")):
             raise ValueError("Lower-confidence rescue requires explicit phase and extent thresholds")
         self.yolo, self.cnn, self.classifier = yolo, cnn, classifier
@@ -237,6 +247,43 @@ class YoloReviewedRecognition:
             raise ValueError('Recognition session changed during batch review')
         return [self._finish_review(gray, prepared, review) for gray, prepared, review in zip(frames, prepared_frames, reviews)]
 
+    def review_temporal_frame(self, gray, prepared, result, earlier, later, *, timestamps, settings):
+        """Recheck a bracketed missed proposal on its original image."""
+        from .temporal_support import bracketed_candidates
+
+        self._validate_prepared(gray, prepared)
+        width = gray.shape[1]
+        existing = result.get('detected_intervals', result['intervals'])
+        earlier_pairs, later_pairs = earlier['intervals'], later['intervals']
+        if not earlier_pairs or not later_pairs:
+            return result
+        candidates = [row for row in prepared['candidates']
+            if ['yolo', self.parameters['variant']] in row['origins']
+            and .1 <= row['yolo_confidence'] < self.parameters['confidence']
+            and not any(min(row['interval'][1], b) > max(row['interval'][0], a) for a,b in existing)
+            and interval_review_status(row['interval'],width,prepared['ignored_ranges'])=='reviewable_candidate']
+        indices = bracketed_candidates(earlier_pairs,[row['interval'] for row in candidates],later_pairs,
+            timestamps=timestamps,width=width,direction=self.metadata['flow_direction'],settings=settings)
+        if not indices:
+            return result
+        indices = indices[:8]
+        intervals = [candidates[i]['interval'] for i in indices]
+        scale = prepared['matrix'][0][0]
+        with self._review_lock:
+            review = self.classifier.review_candidates(prepared['normalized'],
+                [[scale*a,scale*b] for a,b in intervals])
+        if not self.feedback_context_current(prepared) or len(review['reviews']) != len(intervals):
+            raise ValueError('Temporal review requires an opinion from the same source session for every candidate')
+        opinions = [dict(interval=pair,**opinion) for pair,opinion in zip(intervals,review['reviews'])]
+        accepted = [row['interval'] for row in opinions if all(v is not None and np.isfinite(v) and v >= .6
+                    for v in (row['phase_score'],row['extent_score'],row.get('object_score',1.)))]
+        return dict(result, detected_intervals=sorted([*existing,*accepted]),
+            size_pending_intervals=sorted([*result.get('size_pending_intervals',[]),*accepted]),
+            temporal_review=dict(opinions=opinions,added_objects=accepted,
+                bound_source=settings.bound_source,timestamps=list(timestamps),size_feedback_eligible=False),
+            model_calls=dict(result['model_calls'],temporal_dino_candidates=len(indices),
+                             temporal_dino_encoder_crops=review['encoder_crops']))
+
     def _finish_review(self, gray, prepared, review):
         candidates = copy.deepcopy(prepared['candidates'])
         indices = self._review_indices(prepared)
@@ -248,6 +295,11 @@ class YoloReviewedRecognition:
         for i, opinion in zip(indices, review["reviews"]):
             candidates[i].update(opinion, dino_review_status='executed', selection_status='reviewed_not_selected')
         config = self.parameters
+        if validate_object_policy(self.classifier, config):
+            result = finish_object_review(gray, prepared, candidates, indices, review, config,
+                                          list(self._correction_names()))
+            result['optical_error_model'] = copy.deepcopy(self.metadata.get('optical_error_model'))
+            return result
         primary = [
             r
             for r in candidates
@@ -301,15 +353,19 @@ class YoloReviewedRecognition:
                     and config.get("cnn_threshold", 0.5) in row["cnn_thresholds"]
                     and min(row["phase_score"], row["extent_score"]) >= config.get("addition_threshold", 0.9)
                     and row["cnn_body_probability"] >= 0.7
-                    and any(
-                        r["yolo_confidence"] >= 0.1 and overlap(row["interval"], r["interval"]) >= 0.5
-                        for r in candidates
-                    )
                     and not any(
                         min(row["interval"][1], p["interval"][1]) > max(row["interval"][0], p["interval"][0])
                         for p in selected
                     )
                 ):
+                    support = [r['interval'] for r in candidates
+                               if r['yolo_confidence'] >= 0.1 and overlap(row['interval'], r['interval']) >= 0.5]
+                    if not support:
+                        continue
+                    # An overlapping CNN mask may cover only the droplet body.
+                    if not any(_cnn_extent_supported(row['interval'], pair) for pair in support):
+                        row['selection_status'] = 'cnn_extent_not_corroborated'
+                        continue
                     selected.append(row)
                     row['selection_status'] = 'selected_cnn_addition'
         pairs = []

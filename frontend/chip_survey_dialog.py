@@ -166,7 +166,35 @@ class ChipSurveyDialog(QDialog):
         self.preview_button.setEnabled(True)
         self._invalidate()
         text = {"partial": "本轮结束，可补液后续测", "complete": "计划节点已测完", "failed": "本轮未完成"}.get(payload["status"], payload["status"])
-        self.output.setPlainText(f"{text}\n停泵确认：{'是' if payload['pump_stop_verified'] else '否'}\n"
+        checkpoint = payload.get("checkpoint") or {}
+        summary = checkpoint.get("summary", {})
+        observed = summary.get("private_library_measured_range_um")
+        if observed is None:
+            # Earlier saved checkpoints already carry the measured node values.
+            values = summary.get("observed_stable_diameters_um", [])
+            observed = [min(values), max(values)] if values else None
+        if observed is not None:
+            outline = (f"本片私库实测范围（稳定节点均值）：{observed[0]:.2f}–{observed[1]:.2f} μm\n"
+                       "建议从区段内部选择档间目标并独立验证。接近边界，尤其是上限时，液滴尺寸可能不稳定。\n")
+        else:
+            outline = "本片私库实测范围：暂无可报告的稳定节点。\n"
+        directions = {"increase": "上升", "decrease": "下降", "mixed": "方向随档位变化",
+                      "flat": "在这些点无变化", "unobserved": "暂无同另一相流量的可比节点"}
+        for trend in summary.get("measured_trend", {}).get("axes", []):
+            name = {"q1": "油相", "q2": "水相"}[trend["channel"]]
+            outline += f"{name}独立增加时的尺寸趋势：{directions[trend['direction']]}。\n"
+        for node in summary.get("observed_diameter_nodes", []):
+            flow = f"{node['q1']:g}/{node['q2']:g} μL/min"
+            if node["steady"] and node["mean_um"] is not None:
+                outline += f"{flow}：末段平均 {node['mean_um']:.2f} μm"
+                if node["median_um"] is not None:
+                    outline += f"，中位数 {node['median_um']:.2f} μm"
+                outline += "\n"
+            elif node["measurement_valid"]:
+                outline += f"{flow}（液滴尺寸变化不稳定，不推荐调入）\n"
+            else:
+                outline += f"{flow}（尺寸稳定性未确认，不推荐调入）\n"
+        self.output.setPlainText(f"{outline}{text}\n停泵确认：{'是' if payload['pump_stop_verified'] else '否'}\n"
                                  f"{payload.get('reason', '')}\n结果：{payload['result_path']}\n"
                                  f"{payload.get('archive_error', '')}\n原始记录仍需图像审核；不会自动作为正式MPC标定。")
         if payload["pump_stop_verified"] and payload.get("checkpoint") and payload["status"] != "complete":

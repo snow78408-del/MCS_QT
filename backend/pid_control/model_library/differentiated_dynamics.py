@@ -1,8 +1,7 @@
 """Absolute-workpoint dynamics with private identification and capture validation.
 
-Shared inputs constrain the prior's provenance, not the chip's independently
-observed domain. Physical limits, private coverage, feature identifiability,
-uncertainty and independent action validation remain separate requirements.
+The shared framework supplies candidate dynamics structures. The current chip
+supplies the fitted response and the independently observed domain.
 """
 from __future__ import annotations
 
@@ -22,6 +21,8 @@ from .trajectory_learning import RecordedSequence
 
 SHARED_SCHEMA = "shared-chip-dynamic-framework-v2"
 PRIVATE_SCHEMA = "specialized-chip-dynamic-model-v2"
+PRIVATE_PARAMETER_SOURCE = "private_calibration_only"
+SHARED_ADAPTED_PARAMETER_SOURCE = "historical_prior_adapted_with_private_calibration"
 _NODES, _WEIGHTS = np.polynomial.legendre.leggauss(5)
 
 
@@ -65,7 +66,8 @@ def arrays(sequence, spec, through=math.inf):
     indices = [i for i,t in enumerate(sequence.end_times_s) if sequence.baseline_end_s < t <= through
                and sequence.lengths_px[i] is not None]
     x = np.asarray([features(sequence, sequence.end_times_s[i], spec,
-                             known_through_s=sequence.end_times_s[i]) for i in indices])
+                             known_through_s=sequence.end_times_s[i],
+                             window_s=sequence.window_duration_s) for i in indices])
     y = np.asarray([math.log(sequence.lengths_px[i]/sequence.baseline_px) for i in indices])
     return x.reshape(-1, 5 if spec.quadratic else 2), y
 
@@ -82,7 +84,8 @@ def model_arrays(sequence, config, through=math.inf):
              and sequence.lengths_px[i] is not None]
     size=(5 if config['spec']['quadratic'] else 2)*len(config.get('basis_taus') or [config['spec']['tau_s']])
     x=np.asarray([model_features(sequence,sequence.end_times_s[i],config,
-                                 known_through_s=sequence.end_times_s[i]) for i in indices])
+                                 known_through_s=sequence.end_times_s[i],
+                                 window_s=sequence.window_duration_s) for i in indices])
     y=np.asarray([math.log(sequence.lengths_px[i]/sequence.baseline_px) for i in indices])
     return x.reshape(-1,size),y
 
@@ -151,6 +154,16 @@ def train_framework(records: list[RecordedSequence], specs: list[DynamicsSpec] |
     return dict(**payload,version=digest(payload))
 
 
+def _structure_prior(config: dict) -> dict:
+    spec = config['spec']
+    taus = config.get('basis_taus', [])
+    size = (5 if spec['quadratic'] else 2) * max(1, len(taus))
+    # Retain the engine's existing conservative likelihood scale without
+    # importing gain, covariance or noise estimates from other chips.
+    return dict(spec=spec, basis_taus=taus, mean=[0.] * size,
+                covariance=np.eye(size).tolist(), noise_variance=.03**2)
+
+
 def structural_transfer(shared: dict, measurement_domain: str, quality_scope: str) -> dict:
     """Reuse dynamic families across optical definitions, without transferring gains.
 
@@ -158,18 +171,15 @@ def structural_transfer(shared: dict, measurement_domain: str, quality_scope: st
     target chip must identify its own coefficients and pass its own unchanged
     independent-response requirements. This generator never controls directly.
     """
-    verify_model_version(shared, SHARED_SCHEMA)
+    legacy = shared.get('schema') == 'shared-chip-dynamic-framework-v1'
+    verify_model_version(shared, 'shared-chip-dynamic-framework-v1' if legacy else SHARED_SCHEMA)
     if not measurement_domain or quality_scope not in {
             'registered_candidate','optical_consensus_candidate','reviewed_optical_candidate'}:
         raise ValueError('explicit target measurement definition and quality required')
-    if (measurement_domain, quality_scope) == (shared['measurement_domain'], shared['quality_scope']):
+    if not legacy and (measurement_domain, quality_scope) == (shared['measurement_domain'], shared['quality_scope']):
         return shared
-    models=[]
-    for source in shared['models']:
-        size=len(source['mean'])
-        models.append(dict(spec=source['spec'],basis_taus=source.get('basis_taus',[]),
-            mean=[0.]*size,covariance=np.eye(size).tolist(),noise_variance=source['noise_variance'],
-            whole_chip_log_rmse=source['whole_chip_log_rmse']))
+    models = [dict(_structure_prior(source), whole_chip_log_rmse=source['whole_chip_log_rmse'])
+              for source in shared['models']]
     payload=dict(schema=SHARED_SCHEMA,artifact_role='model_generator',requires_private_data=True,
         direct_mpc_supported=False,feature_schema='absolute-log-flow-block-v2',models=models,
         measurement_domain=measurement_domain,quality_scope=quality_scope,
@@ -216,7 +226,37 @@ def _changed(sequence, through=math.inf):
     return False
 
 
-def specialize(shared, calibration, *, through_s=300.):
+def structure_family(candidate):
+    """Identify the response form independently of timing and gain values."""
+    spec = candidate['spec']
+    return digest(dict(order=spec['order'], quadratic=spec['quadratic'],
+                       placement=spec['placement'] if spec['quadratic'] else 'linear',
+                       response_blocks=max(1, len(candidate.get('basis_taus') or []))))
+
+
+def _apply_structure_advice(candidates, historical_scores):
+    if any(not math.isfinite(value) or value < 0 for value in historical_scores.values()):
+        raise ValueError('historical structure losses must be finite and nonnegative')
+    private_scores = {}
+    for candidate in candidates:
+        private_scores.setdefault(structure_family(candidate), candidate['adaptation_score'])
+    if len(private_scores) < 2 or not private_scores.keys() <= historical_scores.keys():
+        return False
+
+    def normalized(scores):
+        lo, hi = min(scores.values()), max(scores.values())
+        return {family: (score - lo) / max(hi - lo, .01**2) for family, score in scores.items()}
+
+    local = normalized(private_scores)
+    historical = normalized({f: historical_scores[f] for f in private_scores})
+    # Stable sorting keeps private model and timing selection within each family.
+    candidates.sort(key=lambda c: .75 * local[structure_family(c)] + .25 * historical[structure_family(c)])
+    return True
+
+
+def specialize(shared, calibration, *, through_s=300., use_historical_parameters=False, structure_advice=None):
+    if use_historical_parameters and structure_advice:
+        raise ValueError('structure advice comparison requires private numerical parameters')
     verify_model_version(shared,SHARED_SCHEMA); _cohort(calibration)
     original_version = shared['version']
     chip = calibration[0].chip_group
@@ -241,18 +281,21 @@ def specialize(shared, calibration, *, through_s=300.):
     changed=[s for s in calibration if _changed(s,through_s)]
     if not changed:
         raise ValueError("nonconstant private excitation required")
+    historical_parameters = bool(use_historical_parameters and shared.get("training_chips")
+                                 and not shared.get("transfer_mode", "").startswith("dynamic_structure_only"))
     directions=np.array([np.log(np.asarray(e["flow"])/s.initial_flow) for s in calibration
                          for e in s.inputs if e["at_s"]<=through_s])
     rank=np.linalg.matrix_rank(directions,tol=1e-8)
     candidates=[]
-    for prior in shared["models"]:
+    for framework_model in shared["models"]:
+        prior = framework_model if historical_parameters else _structure_prior(framework_model)
         spec=DynamicsSpec(**prior["spec"])
         x=np.vstack([model_arrays(s,prior,through_s)[0] for s in calibration])
         needed=int(((2 if rank==1 else 5) if spec.quadratic else rank)*len(prior.get('basis_taus') or [spec.tau_s]))
         if np.linalg.matrix_rank(x,tol=1e-8)<needed:
             continue
-        # Fit the sharing strength using private captures only. No independent
-        # validation or query labels influence dynamics/regularization choice.
+        # Select regularization using private captures only. Independent
+        # validation and query labels never influence this choice.
         for scale in (1.,10.,100.):
             losses=[]
             if len(changed)>=2:
@@ -272,10 +315,14 @@ def specialize(shared, calibration, *, through_s=300.):
                 adaptation_score=float(np.mean(losses)),feature_projector=projector.tolist(),private_feature_rank=needed))
     if not candidates:
         raise ValueError("no privately identified candidate")
-    candidates.sort(key=lambda c:(c["adaptation_score"],c["covariance_scale"]))
+    candidates.sort(key=lambda c:(c['adaptation_score'], c['covariance_scale'],
+                                  digest(dict(spec=c['spec'], basis_taus=c['basis_taus']))))
+    # Group scoring can move an earlier, privately ranked family only as a whole.
+    advice_applied = bool(structure_advice and _apply_structure_advice(candidates, structure_advice['family_losses']))
     payload=dict(schema=PRIVATE_SCHEMA,artifact_role="chip_specific_model",parent_version=shared["version"],
         chip_id=calibration[0].chip_group,measurement_domain=shared["measurement_domain"],quality_scope=shared["quality_scope"],
         feature_schema="absolute-log-flow-block-v2",support_policy="private_identification_and_uncertainty",
+        parameter_source=SHARED_ADAPTED_PARAMETER_SOURCE if historical_parameters else PRIVATE_PARAMETER_SOURCE,
         candidates=candidates,selected_index=0,adaptation_ids=[s.sequence_id for s in calibration],
         adaptation_sessions=[s.source_session for s in calibration],source_versions={s.sequence_id:s.version for s in calibration},
         shared_training_chips=shared["training_chips"],shared_training_sessions=shared["training_sessions"],
@@ -286,9 +333,25 @@ def specialize(shared, calibration, *, through_s=300.):
     payload['likelihood']='Gaussian with shared measured-baseline error, within-capture correlation0.5; not calibrated'
     payload.update(parent_version=original_version,shared_prior_excluded_current_chip=excluded_current_chip,
         transfer_mode=shared.get('transfer_mode','same_measurement_domain'),
-        structure_source_version=shared.get('structure_source_version'))
+        structure_source_version=shared.get('structure_source_version'),
+        historical_structure_scores={
+            digest(dict(spec=m['spec'], basis_taus=m.get('basis_taus') or [])): m['whole_chip_log_rmse']
+            for m in shared['models'] if m.get('whole_chip_log_rmse') is not None
+        })
+    if historical_parameters:
+        payload['historical_source_versions'] = {
+            key: shared['source_versions'][key] for key in shared['training_ids']
+        }
+    if structure_advice is not None:
+        payload['local_structure_advice'] = dict(**structure_advice, applied=advice_applied, share=.25)
+        if advice_applied:
+            payload['selection'] = 'private_fit_with_local_historical_structure_advice'
     result = dict(**payload,version=digest(payload))
     from .private_refinement import refine_private_model
+    if historical_parameters:
+        # Replacing the selected posterior with a private-only fit here would
+        # silently discard the parameter transfer used to choose it.
+        return result
     result, review = refine_private_model(result,calibration)
     if 'private_dynamic_refinement' not in result:
         result['private_dynamic_review'] = review
@@ -306,10 +369,11 @@ def _check(model,query):
         raise ValueError("independent capture of the privately differentiated chip required")
 
 
-def predict(model,query,end_s,*,known_through_s,window_s=10.):
+def predict(model,query,end_s,*,known_through_s,window_s=None):
     _check(model,query)
     return _predict_checked(model,query,end_s,known_through_s=known_through_s,
-                            prepared=_prediction_parameters(model),window_s=window_s)
+                            prepared=_prediction_parameters(model),
+                            window_s=query.window_duration_s if window_s is None else window_s)
 
 
 def _prediction_parameters(model):
@@ -355,7 +419,8 @@ def validate(model,captures):
         directions.extend(np.log(np.asarray(e["flow"])/s.initial_flow).tolist() for e in s.inputs)
         for end,value in zip(s.end_times_s,s.lengths_px):
             if end<=s.baseline_end_s or value is None:continue
-            p=_predict_checked(model,s,end,known_through_s=end,prepared=prepared);truth=math.log(value/s.baseline_px)
+            p=_predict_checked(model,s,end,known_through_s=end,prepared=prepared,
+                               window_s=s.window_duration_s);truth=math.log(value/s.baseline_px)
             rows.append(dict(session=s.source_session,end_s=end,error=p["prediction_log_ratio"]-truth,
                 baseline_error=-truth,supported=p["model_supported"] and p["prediction_bounded"],support_details=p["support_details"]))
     if not rows:

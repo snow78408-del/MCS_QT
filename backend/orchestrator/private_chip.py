@@ -11,13 +11,44 @@ from ..pid_control.model_library import ChipContext, ModelLibrary, ResponseExper
 from ..pid_control.model_library.bridge import prepare_private_adapter
 from ..pid_control.model_library.models import digest, valid_flows
 from ..vision.review_dataset import sha256
+from .chip_model_report import describe_dynamic_model
+
+
+_DYNAMIC_FRAMEWORK_KINDS = {
+    'shared_dynamic_framework_generation',
+    'shared_dynamic_framework_private_feedback_generation',
+    'shared_dynamic_framework_research',
+}
+
+
+def _shared_dynamic_framework(library: ModelLibrary, sequence) -> tuple[dict, str]:
+    """Choose the available cohort; competing structures are ranked by this chip."""
+    from ..pid_control.model_library.differentiated_dynamics import SHARED_SCHEMA
+
+    candidates = []
+    for archive in library.archives():
+        if archive.get('kind') not in _DYNAMIC_FRAMEWORK_KINDS:
+            continue
+        framework = archive.get('framework') or archive.get('model')
+        if not framework or framework.get('schema') not in {SHARED_SCHEMA, 'shared-chip-dynamic-framework-v1'}:
+            continue
+        compatible = (framework['measurement_domain'], framework['quality_scope']) == (
+            sequence.measurement_domain, sequence.quality_scope)
+        numeric = compatible and framework['schema'] == SHARED_SCHEMA and bool(framework.get('training_sequences'))
+        rank = (numeric, compatible, archive['kind'] != 'shared_dynamic_framework_research',
+                framework.get('generation', 0), archive.get('created_at_ns', 0))
+        candidates.append((rank, framework, archive['archive_id']))
+    if not candidates:
+        raise ValueError('公库中没有已归档的动态候选框架')
+    _, framework, archive_id = max(candidates, key=lambda row: row[0])
+    return framework, archive_id
 
 
 def validated_start_flows(value) -> tuple[float, float]:
     if (not isinstance(value, (list, tuple)) or len(value) != 2
             or any(isinstance(v, bool) or not isinstance(v, (int, float)) for v in value)
             or not valid_flows(tuple(value)) or max(value) > 5000.):
-        raise ValueError('起点需要两路有限正流量，Q1至少为Q2两倍，每路不超过5000 μL/min')
+        raise ValueError('起点需要两路有限正流量，Q1须大于Q2并保留泵编码余量，每路不超过5000 μL/min')
     return float(value[0]), float(value[1])
 
 
@@ -55,8 +86,8 @@ class PrivateChipWorkflow:
             frameworks=[]
             steady_frameworks={}
             for archive in library.archives():
-                if archive.get('kind') == 'shared_dynamic_framework_generation':
-                    framework=archive['framework']
+                if archive.get('kind') in _DYNAMIC_FRAMEWORK_KINDS:
+                    framework=archive.get('framework') or archive['model']
                     frameworks.append(dict(version=framework['version'],measurement_domain=framework['measurement_domain'],
                         generation=framework.get('generation',0),direct_control_supported=False))
                 elif archive.get('kind')=='shared_steady_framework_generation':
@@ -76,7 +107,7 @@ class PrivateChipWorkflow:
                           measurement_domain=context.measurement_domain, match=None, preparation=None,
                           adaptation_records=0, validation_records=0, last_calibration_archive=None, snapshot=None,
                           experiment_start_flows=None)
-            self._publish(dynamic_model_version=None, dynamic_validation=None,
+            self._publish(dynamic_model_version=None, dynamic_validation=None, dynamic_structure=None,
                           steady_model_generation=None,steady_model_archive=None,steady_framework_generation=None)
             return dict(context_key=key, context=asdict(context), status=self.snapshot())
 
@@ -87,6 +118,7 @@ class PrivateChipWorkflow:
                                    measurement_domain=context.measurement_domain, match=None, preparation=None,
                                    adaptation_records=0, validation_records=0, last_calibration_archive=None, snapshot=None,
                                    experiment_start_flows=None, dynamic_model_version=None, dynamic_validation=None,
+                                   dynamic_structure=None,
                                    steady_model_generation=None,steady_model_archive=None,steady_framework_generation=None)
             return dict(context_key=context_key, status=status)
 
@@ -119,11 +151,17 @@ class PrivateChipWorkflow:
                                            campaign=campaign, control_authorized=False))
             return dict(campaign=campaign, archive_id=archive, hardware_started=False)
 
-    def specialize_dynamics(self, shared: dict, calibration, validation=()) -> dict:
+    def specialize_dynamics(self, shared: dict, calibration, validation=(), *,
+                            use_historical_parameters=False, use_local_structure_advice=False,
+                            source_archive_id=None) -> dict:
         """Persist a chip's dynamic posterior without granting formal control."""
         from ..pid_control.model_library.chip_specialization import (
             specialize_chip, validate_chip, verify_sequence_sources,
         )
+        from ..pid_control.model_library.trajectory_learning import RecordedSequence
+
+        if use_historical_parameters and use_local_structure_advice:
+            raise ValueError('局部结构建议对照必须使用本片数值参数')
 
         with self._lock:
             library = ModelLibrary(self.database)
@@ -132,16 +170,33 @@ class PrivateChipWorkflow:
                     for s in [*calibration, *validation]) or not calibration):
                 raise ValueError('动态模型数据必须来自当前私库芯片和同一测量定义')
             verify_sequence_sources([*calibration, *validation])
+            historical_captures = []
             if shared.get('schema') == 'shared-chip-dynamic-framework-v2':
                 from ..pid_control.model_library.differentiated_dynamics import specialize, validate, structural_transfer
                 shared = structural_transfer(shared, calibration[0].measurement_domain, calibration[0].quality_scope)
+                advice = None
+                if use_historical_parameters and shared.get('training_sequences'):
+                    historical_captures = [RecordedSequence(**s) for s in shared['training_sequences']
+                                           if s['chip_group'] != context.chip_id]
+                    verify_sequence_sources(historical_captures)
+                if use_local_structure_advice:
+                    from ..pid_control.model_library.paired_mpc import local_structure_advice
+
+                    advice = local_structure_advice(shared, list(calibration), 300.)
+                model = specialize(shared, list(calibration), use_historical_parameters=bool(historical_captures),
+                                   structure_advice=advice)
+                if model.get('local_structure_advice', {}).get('applied'):
+                    historical_captures = [RecordedSequence(**s) for s in shared['training_sequences']]
             else:
                 specialize, validate = specialize_chip, validate_chip
-            model = specialize(shared, list(calibration))
+                model = specialize(shared, list(calibration))
             assessment = validate(model, list(validation)) if validation else None
+            structure_report = (describe_dynamic_model(model, list(calibration), source_archive_id)
+                                if model.get('schema') == 'specialized-chip-dynamic-model-v2' else None)
             archive = library.archive(dict(kind='specialized_chip_dynamic_model', context_key=context.key,
                 model=model, validation=assessment, calibration_captures=[asdict(s) for s in calibration],
                 validation_captures=[asdict(s) for s in validation], created_at_ns=time.time_ns(),
+                historical_captures=[asdict(s) for s in historical_captures], structure_report=structure_report,
                 control_authorized=False))
             feedback = library.archive(dict(kind='shared_framework_private_feedback_candidate',
                 context_key=context.key, parent_version=shared['version'], chip_id=context.chip_id,
@@ -149,11 +204,12 @@ class PrivateChipWorkflow:
                 reserved_validation_sessions=[s.source_session for s in validation],
                 status='pending_next_generation_training', control_authorized=False))
             self._publish(dynamic_model_version=model['version'], dynamic_validation=assessment,
-                          stage='dynamic_model_candidate_archived')
+                          stage='dynamic_model_candidate_archived', dynamic_structure=structure_report)
             return dict(model=model, validation=assessment, archive_id=archive,
                         feedback_archive_id=feedback, status=self.snapshot())
 
-    def specialize_steady(self, shared: dict, nodes, source_files: dict[str, str]) -> dict:
+    def specialize_steady(self, shared: dict, nodes, source_files: dict[str, str], *,
+                          use_local_structure: bool = False) -> dict:
         """Build a source-bound private steady model from constant-input captures."""
         from ..pid_control.model_library.steady_specialization import specialize
         with self._lock:
@@ -164,7 +220,7 @@ class PrivateChipWorkflow:
             required = {s for n in nodes for s in n.source_sha256}
             if any(s not in source_files or sha256(Path(source_files[s])) != s for s in required):
                 raise ValueError('稳态适配必须绑定未改动的原始图像')
-            model = specialize(shared,list(nodes))
+            model = specialize(shared, list(nodes), use_local_structure=use_local_structure)
             archive = library.archive(dict(kind='specialized_chip_steady_model',context_key=context.key,
                 model=model,framework=shared,source_files={s:source_files[s] for s in sorted(required)},
                 created_at_ns=time.time_ns(),control_authorized=False))
@@ -241,6 +297,7 @@ class PrivateChipWorkflow:
     def import_dynamic_campaign(self, path: str | Path) -> dict:
         """Build the current chip from a source-bound shared/private campaign."""
         from ..pid_control.model_library.trajectory_learning import RecordedSequence
+        from .reviewed_online_campaign import REVIEWED_CAMPAIGN, response_from_review
         with self._lock:
             payload = json.loads(Path(path).read_text(encoding='utf-8-sig'))
             if payload.get('schema') == 'private-chip-steady-campaign-v1':
@@ -255,26 +312,45 @@ class PrivateChipWorkflow:
                     if not compatible:
                         raise ValueError('首次稳态分化需要共库框架')
                     shared = max(compatible,key=lambda a:a['created_at_ns'])['framework']
-                built = self.specialize_steady(shared,nodes,payload['source_files'])
+                use_local_structure = payload.get('use_local_steady_structure', False)
+                if type(use_local_structure) is not bool:
+                    raise ValueError('局部稳态结构必须显式配置为布尔值')
+                built = self.specialize_steady(shared, nodes, payload['source_files'],
+                                               use_local_structure=use_local_structure)
                 assessed = self.assess()
                 assessed['framework_feedback'] = built['framework_feedback']
                 return assessed
-            if payload.get('schema') != 'private-chip-differentiation-campaign-v1':
+            if payload.get('schema') == REVIEWED_CAMPAIGN:
+                context = ModelLibrary(self.database).context(self._key())
+                calibration, validation = ([response_from_review(row, context, Path(path)) for row in payload[role]]
+                                           for role in ('calibration', 'validation'))
+            elif payload.get('schema') == 'private-chip-differentiation-campaign-v1':
+                calibration, validation = ([RecordedSequence(**s) for s in payload[role]]
+                                           for role in ('calibration', 'validation'))
+            else:
                 raise ValueError('需要共库框架、本片适配和独立验证响应组成的分化数据包')
-            calibration = [RecordedSequence(**s) for s in payload['calibration']]
-            validation = [RecordedSequence(**s) for s in payload['validation']]
+            if not calibration:
+                raise ValueError('需要本片有效换档响应以选择共库结构')
+            use_historical_parameters = payload.get('use_historical_parameters', False)
+            use_local_structure_advice = payload.get('use_local_structure_advice', False)
+            publish_shared_feedback = payload.get('publish_shared_feedback', True)
+            if any(type(flag) is not bool for flag in (use_historical_parameters, use_local_structure_advice,
+                                                       publish_shared_feedback)):
+                raise ValueError('历史数值参数、结构建议与公库回流选项必须为布尔值')
             shared = payload.get('shared')
+            source_archive_id = None
             if shared is None:
-                generators = [a['framework'] for a in ModelLibrary(self.database).archives()
-                    if a.get('kind') == 'shared_dynamic_framework_generation'
-                    and a['framework']['measurement_domain'] == calibration[0].measurement_domain
-                    and a['framework']['quality_scope'] == calibration[0].quality_scope]
-                if not generators:
-                    raise ValueError('首次分化需要共库框架；后续同测量定义可使用已回流框架')
-                shared = max(generators,key=lambda s:s.get('generation',0))
-            result = self.specialize_dynamics(shared,calibration,validation)
+                shared, source_archive_id = _shared_dynamic_framework(ModelLibrary(self.database), calibration[0])
+            if (shared.get('schema') == 'shared-chip-dynamic-framework-v1'
+                    and (source_archive_id is not None or not use_historical_parameters)):
+                from ..pid_control.model_library.differentiated_dynamics import structural_transfer
+
+                shared = structural_transfer(shared, calibration[0].measurement_domain, calibration[0].quality_scope)
+            result = self.specialize_dynamics(shared, calibration, validation,
+                use_historical_parameters=use_historical_parameters,
+                use_local_structure_advice=use_local_structure_advice, source_archive_id=source_archive_id)
             assessment = self.assess()
-            if result['validation'] and result['validation']['passed']:
+            if publish_shared_feedback and result['validation'] and result['validation']['passed']:
                 assessment['framework_feedback'] = self._absorb_dynamic_feedback(shared,calibration)
             return assessment
 
@@ -385,14 +461,18 @@ class PrivateChipWorkflow:
                 ready = validation['passed'] and context.geometry is not None
                 if ready:
                     DifferentiatedResponseAdapter(dynamic, context)
+                structure = dynamic.get('structure_report') or describe_dynamic_model(dynamic['model'], calibration)
                 report = dict(status='differentiated', selected=dict(version=dynamic['model']['version']),
-                    validation=validation, ranking=[], model_family=dynamic['model']['schema'])
+                    validation=validation, ranking=structure['candidates'], model_family=dynamic['model']['schema'],
+                    dynamic_structure=structure)
                 snapshot = library.save_snapshot(key, report)
                 self._publish(stage='model_ready_for_experimental_preflight' if ready else
                     'measurement_geometry_required' if context.geometry is None else 'independent_validation_required',
                     dynamic_model_version=dynamic['model']['version'], dynamic_validation=validation,
+                    dynamic_structure=structure,
                     adaptation_records=len(calibration), validation_records=len(captures), snapshot=snapshot,
-                    match=dict(status='differentiated', selected=report['selected'], validation=validation, candidate_count=1))
+                    match=dict(status='differentiated', selected=report['selected'], validation=validation,
+                               candidate_count=len(structure['candidates'])))
                 return dict(report=report, status=self.snapshot())
             steady = [a for a in library.archives(key) if a.get('kind') == 'specialized_chip_steady_model']
             if steady:
@@ -407,6 +487,8 @@ class PrivateChipWorkflow:
                     dynamics_status=model['dynamics_status'],input_support=dict(q1=model['q1'],q2=model['q2'],
                         controlled_channel=model.get('control_axis',0)+1,
                         values=model.get('input_values',model['q1']),fixed_flow=model.get('fixed_flow')))
+                if 'local_structure' in model:
+                    report['local_steady_structure'] = model['local_structure']
                 snapshot = library.save_snapshot(key,report)
                 self._publish(stage='steady_model_ready_for_offline_control',snapshot=snapshot,
                     steady_model_generation=model['generation'],steady_model_archive=latest['archive_id'],match=report)

@@ -10,7 +10,7 @@ sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 
 from backend.device_lock import DeviceLock,camera_lock_key,normalize_port_key
 from backend.orchestrator.steady_window import steady_window_metrics
-from backend.orchestrator.mpc_target import MPCTargetTracker,TargetTrackingSettings
+from backend.orchestrator.mpc_target import LIVE_MINIMUM_HOLD_FRACTION,MPCTargetTracker,TargetTrackingSettings
 from backend.orchestrator.cycle_timing import require_dispatch_time
 from backend.optimization.models import OptimizationObservation
 from backend.pid_control.commissioning_mpc import HistoricalCommissioningMPCController
@@ -109,17 +109,19 @@ def settled_control_input(target_um, current, settled, frame_id):
         measurement_mean_noise_um=period_measurement_noise(settled['periods']))
 
 
-def period_measurement_noise(periods):
-    """Retain optical systematic error across repeated frames and periods."""
-    allowances = [p.get('optical_error_allowance_um') for p in periods]
-    known = [float(v) for v in allowances if v is not None]
-    if not known:
-        return None
-    if any(not math.isfinite(v) or v < 0 for v in known):
-        raise ValueError('Finite nonnegative optical error allowance required')
-    # CV remains conservative when independent droplet identities are unknown.
-    scatter = max((float(p['mean_um'])*float(p['cv_percent'])/100. for p in periods), default=0.)
-    return max(max(known), scatter, .001)
+def period_measurement_noise(periods: list[dict]) -> float | None:
+    """Estimate feedback scatter from the current chip's reviewed windows."""
+    scatter = []
+    for period in periods:
+        mean = period.get('mean_um')
+        cv = period.get('cv_percent')
+        if mean is None or cv is None:
+            continue
+        if not math.isfinite(mean) or mean <= 0 or not math.isfinite(cv) or cv < 0:
+            raise ValueError('Finite positive size and nonnegative current CV required')
+        # Droplet identities may repeat across frames, so keep the observed scatter.
+        scatter.append(mean * (cv / 100.))
+    return max(.001, max(scatter)) if scatter else None
 
 
 def diagnostic_probe_on_hold(controller, item, command, *, enabled, transactions):
@@ -526,6 +528,7 @@ class HistoricalTrialSession(ResponseSession):
             command=diagnostic_probe_on_hold(self.controller,item,command,
                 enabled=getattr(self.args,'probe_on_hold',False),transactions=self.transactions)
             evidence=dict(source_period=p,source_window=settled,command=asdict(command),
+                feedback_measurement_noise_um=item.measurement_mean_noise_um,
                 original_controller_command=asdict(controller_command),
                 action_kind=('diagnostic_excitation' if command.control_mode in ('DIAGNOSTIC_RESPONSE','MEASURED_EXPLORATION','WIDE_EXPLORATION')
                              else 'hold' if max(abs(command.q1-current[0]),abs(command.q2-current[1]))<1e-6
@@ -623,6 +626,9 @@ class HistoricalTrialSession(ResponseSession):
         Baseline and final steady verification remain separate. During tracking
         a wide diameter distribution does not disable valid mean feedback.
         """
+        from backend.pid_control.model_library.differentiated_bridge import DifferentiatedMPCController
+
+        private_feedback = isinstance(self.controller, DifferentiatedMPCController) and self.controller.priority_control
         solves=[];evaluated=None;failures=0;last_probe=self._clock()
         runtime = dict(requested_mode=self.args.controller,
             adaptive_parameters_requested=getattr(self.args, 'adaptive_parameters', False),
@@ -637,6 +643,7 @@ class HistoricalTrialSession(ResponseSession):
         target_tracker=MPCTargetTracker(self.args.target_um,float(self.controller.baseline_output),
             self.controller.baseline_completed_at,TargetTrackingSettings(
                 relative_tolerance=relative,acquisition_timeout_s=arrival_budget,
+                minimum_hold_fraction=LIVE_MINIMUM_HOLD_FRACTION,
                 maximum_cv_percent=None if relative is not None else 10.))
         self._switch_phase('predictive_tracking',*current,max(0.,limit-self._clock()))
         guard=self.controller.settings.restart_exclusion_s
@@ -665,11 +672,12 @@ class HistoricalTrialSession(ResponseSession):
                 continue
             item=PIDInput(self.args.target_um,p['mean_um'],*current,10.,latest['processed_frame_id'],True,True,
                 droplet_count=p['valid_frames'],measurement_noise_est=p['cv_percent'],
-                measurement_mean_noise_um=period_measurement_noise([p]))
+                measurement_mean_noise_um=period_measurement_noise([p]) if private_feedback else None)
             candidate,command=self.controller.propose_at(item,window_start=p['window_start'],
                 window_end=p['window_end'],decision_at=self._clock())
             row=dict(source_period=p,source_window=None,feedback_window=p,
                 measurement_scope='complete_online_period_not_steady_endpoint',
+                feedback_measurement_noise_um=item.measurement_mean_noise_um,
                 command=asdict(command),controller=dict(self.controller.evidence,
                     actual_class=type(self.controller).__module__+'.'+type(self.controller).__qualname__),
                 proposed_controller=candidate.evidence,
@@ -698,6 +706,22 @@ class HistoricalTrialSession(ResponseSession):
                 break
             else:
                 before=current
+                if isinstance(candidate, DifferentiatedMPCController) and self.transactions == 0:
+                    model = candidate.adapter.model
+                    chosen = model['candidates'][model['selected_index']]
+                    nominal = (candidate.last_proposal or {}).get('goal')
+                    self._write_json('first_action_plan.json', dict(
+                        private_model_version=model['version'],
+                        shared_framework_version=model.get('structure_source_version') or model['parent_version'],
+                        parameter_source=model.get('parameter_source'),
+                        selected_structure=chosen['spec'], time_bases_s=chosen.get('basis_taus') or [],
+                        current_flows_ul_min=list(current), proposed_flows_ul_min=list(proposed),
+                        proposed_oil_water_ratio=proposed[0] / proposed[1],
+                        proposed_total_flow_ul_min=sum(proposed), nominal_goal=nominal,
+                        measured_diameter_um=p['mean_um'], target_um=self.args.target_um,
+                        predicted_diameters_um=list(command.mpc_prediction_um),
+                        prediction_horizon_s=command.mpc_horizon_s,
+                        feedback_source_start=p['source_start'], feedback_source_end=p['source_end']))
                 try:
                     current,completed=self._apply_mpc_transaction(candidate,proposed,current,row)
                     # The actual transaction implementation sets this at its
@@ -801,6 +825,7 @@ def build_plan(args,settings,roi,factor,port):
     plan['mpc_error_gears_disabled']=getattr(args,'no_error_gears',False)
     plan['target_tracking_settings']=asdict(TargetTrackingSettings(
         relative_tolerance=getattr(args,'target_relative_tolerance',None),
+        minimum_hold_fraction=LIVE_MINIMUM_HOLD_FRACTION,
         maximum_cv_percent=None if getattr(args,'target_relative_tolerance',None) is not None else 10.))
     plan['relative_zone_fraction']=getattr(args,'relative_zone_fraction',.8)
     if getattr(args,'restart_model_value',None) is not None:
@@ -851,7 +876,7 @@ def validate_model_feedback_options(args):
         raise ValueError('error gear comparison requires predictive-feedback')
 
 
-def load_private_trial_adapter(args,factor):
+def load_private_trial_adapter(args, factor, *, require_private_parameters: bool = False):
     """Read/qualify once before device discovery; the controller performs no database IO."""
     from backend.pid_control.model_library import ModelLibrary
     from backend.pid_control.model_library.bridge import prepare_private_adapter
@@ -884,12 +909,21 @@ def load_private_trial_adapter(args,factor):
         preparation.get('dynamic_archive_id') if preparation else None)
     if dynamic is not None and (preparation is None or preparation.get('schema')=='private-chip-live-preparation-v3'):
         from backend.pid_control.model_library.differentiated_bridge import DifferentiatedResponseAdapter
+        from backend.pid_control.model_library.differentiated_dynamics import (
+            PRIVATE_PARAMETER_SOURCE, SHARED_ADAPTED_PARAMETER_SOURCE,
+        )
+
+        if require_private_parameters and dynamic['model'].get('parameter_source') not in {
+                PRIVATE_PARAMETER_SOURCE, SHARED_ADAPTED_PARAMETER_SOURCE}:
+            raise ValueError('模型的历史先验或本片适配来源未知；请用本片换档重新辨识并完成独立动态验证')
         context=library.context(args.private_context)
         adapter=DifferentiatedResponseAdapter(dynamic,context)
         if any(getattr(args,name,None) for name in ('adaptive_parameters','restart_model_value','control_settings',
                 'global_workpoint_search','no_error_gears','transaction_penalty')):
             raise ValueError('additional historical corrections are not supported by the differentiated model')
     else:
+        if require_private_parameters:
+            raise ValueError('实机私库动态调节需要用本片数据拟合并通过独立换档验证的模型')
         adapter,context,_=prepare_private_adapter(library,args.private_context)
     selected_version=adapter.library_lineage.get('private_version',adapter.library_lineage['shared_version'])
     if preparation and (selected_version!=preparation['selected_version']
@@ -1048,7 +1082,7 @@ def main():
     if not roi['scale_validated'] and args.experimental_steady_prior is None:
         raise ValueError('Reviewed scale proof required before historical trial')
     if args.private_context:
-        adapter=load_private_trial_adapter(args,factor)
+        adapter=load_private_trial_adapter(args, factor, require_private_parameters=True)
     elif args.controller in ('predictive-feedback','workpoint-mpc'):
         model=json.loads(args.historical_model.read_text(encoding='utf-8'))
         # Static correlation coefficients and dynamic time constants are

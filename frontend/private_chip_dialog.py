@@ -176,6 +176,25 @@ class PrivateChipDialog(QDialog):
             validation=match.get('validation',{})
             lines.append(f"候选数：{match.get('candidate_count',0)}；独立验证：{'通过' if validation.get('passed') else '未通过'}")
             lines.append(str(validation.get('reason','')))
+        structure = status.get('dynamic_structure')
+        if structure:
+            chosen = structure['selected']
+            spec = chosen['spec']
+            times = '、'.join(f'{t:g}' for t in (chosen['basis_taus'] or [spec['tau_s']]))
+            kind = '非线性' if spec['quadratic'] else '线性'
+            lines.append(f"公库选中的结构：{kind}，{spec['order']} 阶，响应时间 {times} 秒，延迟 {spec['delay_s']:g} 秒。")
+            lines.append(f"本片适配留出误差（对数长度 RMSE）：{chosen['selection_log_rmse']:.4f}。")
+            if structure['parameter_source'] == 'historical_prior_adapted_with_private_calibration':
+                lines.append('已将同测量定义的历史参数先验与本片实测合并。')
+            else:
+                lines.append('已用历史结构作候选，尺寸与响应增益由本片数据拟合。')
+            version = structure.get('source_archive_id') or structure['source_framework_version']
+            lines.append(f"公库来源：{version}")
+            for response in structure['responses']:
+                delta = response['final_relative_change']
+                if delta is not None:
+                    q1, q2 = response['final_flows']
+                    lines.append(f"本片换档到 {q1:g}/{q2:g} μL/min 后，后段轴向长度相对起点 {delta:+.1%}。")
         if status.get('preparation'):
             lines.append(f"准备包：{status['preparation']}")
         if status.get('experiment_start_flows'):

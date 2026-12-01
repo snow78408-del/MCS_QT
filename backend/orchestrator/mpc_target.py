@@ -10,6 +10,9 @@ from ..optimization.models import OptimizationObservation
 from .steady_window import steady_window_metrics
 
 
+LIVE_MINIMUM_HOLD_FRACTION = 10 / 12
+
+
 @dataclass(frozen=True)
 class TargetTrackingSettings:
     tolerance_um: float = 1.0
@@ -34,7 +37,7 @@ class TargetTrackingSettings:
             or type(self.qualification_windows) is not int
             or self.qualification_windows < 6
             or not 0 <= self.maximum_invalid_fraction < 1
-            or not 0.9 <= self.minimum_hold_fraction <= 1
+            or not LIVE_MINIMUM_HOLD_FRACTION <= self.minimum_hold_fraction <= 1
             or self.hold_s / self.period_s < 6
             or not math.isclose(self.hold_s / self.period_s, round(self.hold_s / self.period_s))
         ):

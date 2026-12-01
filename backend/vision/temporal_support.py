@@ -1,9 +1,46 @@
 """Conservative temporal correspondence; appearance alone cannot resolve aliasing."""
 from __future__ import annotations
 
+from dataclasses import dataclass
 import math
 from scipy.optimize import linear_sum_assignment
 import numpy as np
+
+
+@dataclass(frozen=True)
+class TemporalReviewSettings:
+    maximum_speed_px_s: float
+    maximum_frame_gap_s: float
+    bound_source: str
+
+    def __post_init__(self) -> None:
+        if (not all(math.isfinite(v) and v > 0 for v in (self.maximum_speed_px_s, self.maximum_frame_gap_s))
+                or not isinstance(self.bound_source,str) or not self.bound_source.strip()):
+            raise ValueError('Temporal review requires a documented speed bound and frame gap')
+
+
+def bracketed_candidates(earlier, proposals, later, *, timestamps, width: int,
+                         direction: str, settings: TemporalReviewSettings) -> list:
+    """Find unique moving proposals bracketed by accepted detections on both sides."""
+    if direction not in {'left_to_right', 'right_to_left'}:
+        raise ValueError('Temporal review requires a known flow direction')
+    gaps = np.diff(np.asarray(timestamps,dtype=float))
+    if len(gaps) != 2 or not np.isfinite(gaps).all() or min(gaps) <= 0 or max(gaps) > settings.maximum_frame_gap_s:
+        return []
+    sources = (earlier, proposals, later)
+    pitches = [np.diff(sorted((a+b)/2 for a,b in pairs)) for pairs in sources if len(pairs)>1]
+    shifts = gaps*settings.maximum_speed_px_s
+    if pitches and max(shifts) >= .5*min(min(p) for p in pitches):
+        return []
+    if direction == 'right_to_left':
+        earlier, proposals, later = [[(width-b,width-a) for a,b in pairs] for pairs in sources]
+    links_before = associate_intervals(earlier,proposals,maximum_forward_shift_px=shifts[0])
+    links_after = associate_intervals(proposals,later,maximum_forward_shift_px=shifts[1])
+    if not links_before['qualified'] or not links_after['qualified']:
+        return []
+    incoming = {r['current_index'] for r in links_before['matches'] if r['shift_px'] >= 1.}
+    outgoing = {r['previous_index'] for r in links_after['matches'] if r['shift_px'] >= 1.}
+    return sorted(incoming & outgoing)
 
 
 def associate_intervals(previous, current, *, maximum_forward_shift_px: float | None = None,

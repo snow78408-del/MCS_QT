@@ -4,6 +4,7 @@ from dataclasses import asdict, replace
 from copy import deepcopy
 import hashlib
 import json
+import math
 from types import SimpleNamespace
 
 import pytest
@@ -17,7 +18,7 @@ from backend.pid_control.model_library.differentiated_bridge import Differentiat
 from backend.pid_control.models import PIDInput
 from test_differentiated_dynamics import record
 from test_settled_response import window
-from tools.run_live_historical_mpc_trial import load_private_trial_adapter, make_controller
+from tools.run_live_historical_mpc_trial import load_private_trial_adapter, make_controller, period_measurement_noise
 
 
 @pytest.fixture
@@ -68,9 +69,45 @@ def test_differentiation_exports_and_loads_without_any_legacy_shared_model(campa
     args=SimpleNamespace(controller='predictive-feedback',model_feedback=True,residual_model=None,response_path=None,
         private_context=context.key,model_library=workflow.database,width_um=50.,depth_um=50.,
         private_preparation_payload=payload)
-    adapter=load_private_trial_adapter(args,1.5)
+    adapter=load_private_trial_adapter(args, 1.5, require_private_parameters=True)
     assert isinstance(adapter,DifferentiatedResponseAdapter) and adapter.supports([100.,20.])
     assert args.private_model_lineage['private_version']==payload['selected_version']
+
+
+@pytest.mark.parametrize('use_historical_parameters', [False, True])
+def test_automatic_shared_archive_is_used_and_rechecked_at_live_preflight(campaign, tmp_path,
+                                                                        use_historical_parameters):
+    from backend.pid_control.model_library.trajectory_learning import RecordedSequence
+
+    workflow, context, path, _ = campaign
+    payload = json.loads(path.read_text())
+    history_file = tmp_path / 'distinct-historical-source.json'
+    history_file.write_text('historical training evidence for this test')
+    training = [replace(RecordedSequence(**s),
+                        source_sha256={str(history_file): hashlib.sha256(history_file.read_bytes()).hexdigest()})
+                for s in payload.pop('shared')['training_sequences']]
+    library = ModelLibrary(workflow.database)
+    archive_id = library.archive(dict(kind='shared_dynamic_framework_generation',
+                                      framework=dd.train_framework(training)))
+    if use_historical_parameters:
+        payload['use_historical_parameters'] = True
+    path.write_text(json.dumps(payload))
+    report = workflow.import_dynamic_campaign(path)['report']
+    assert report['dynamic_structure']['source_archive_id'] == archive_id
+    expected = dd.SHARED_ADAPTED_PARAMETER_SOURCE if use_historical_parameters else dd.PRIVATE_PARAMETER_SOURCE
+    assert report['dynamic_structure']['parameter_source'] == expected
+    archived = latest_dynamic_archive(library, context.key)
+    assert bool(archived['historical_captures']) is use_historical_parameters
+    assert report['validation']['passed']
+    exported = workflow.export_preparation(tmp_path / 'prior-preparation.json')['preparation']
+    args = SimpleNamespace(controller='predictive-feedback', model_feedback=True, residual_model=None,
+        response_path=None, private_context=context.key, model_library=library.path,
+        width_um=50., depth_um=50., private_preparation_payload=exported)
+    assert load_private_trial_adapter(args, 1.5, require_private_parameters=True).supports((100., 20.))
+    if use_historical_parameters:
+        history_file.write_text('modified historical data')
+        with pytest.raises(ValueError, match='recorded source changed'):
+            load_private_trial_adapter(args, 1.5, require_private_parameters=True)
 
 
 def test_runtime_moves_and_only_verified_readback_becomes_committed_history(campaign):
@@ -128,14 +165,13 @@ def test_source_tampering_and_private_geometry_mismatch_rejected_before_devices(
         workflow.export_preparation(tmp_path/'bad.json',[100.,20.])
 
 
-def test_unreviewed_frozen_models_keep_the_existing_policy(campaign):
+def test_unreviewed_frozen_models_keep_the_existing_offline_policy(campaign, monkeypatch):
     from backend.pid_control.model_library.models import digest
     from backend.pid_control.model_library.trajectory_learning import RecordedSequence
     c = controller(campaign)
-    assert not c.priority_control  # This fast fixture's delay/tau cannot be separated by leaveout.
     workflow,context,_,_ = campaign
     archive = deepcopy(latest_dynamic_archive(ModelLibrary(workflow.database),context.key))
-    for key in ('private_dynamic_refinement','private_dynamic_review'):
+    for key in ('private_dynamic_refinement', 'private_dynamic_review', 'parameter_source'):
         archive['model'].pop(key,None)
     archive['model'].pop('version')
     archive['model']['version'] = digest(archive['model'])
@@ -146,6 +182,28 @@ def test_unreviewed_frozen_models_keep_the_existing_policy(campaign):
         model_source='source-bound legacy fixture',experimental_authorized=True)
     assert legacy.priority_control is False
     assert legacy.evidence['priority_control']['activation']=='legacy_frozen_model_without_dynamic_review'
+    monkeypatch.setattr('backend.orchestrator.private_chip.latest_dynamic_archive', lambda *_: archive)
+    args = SimpleNamespace(controller='predictive-feedback', model_feedback=True, private_context=context.key,
+                           model_library=workflow.database)
+    with pytest.raises(ValueError, match='历史先验'):
+        load_private_trial_adapter(args, 1.5, require_private_parameters=True)
+
+
+def test_validated_private_fit_enables_priorities_without_optional_refinement(campaign):
+    from backend.pid_control.model_library.models import digest
+
+    c = controller(campaign)
+    workflow, context, _, _ = campaign
+    archive = deepcopy(latest_dynamic_archive(ModelLibrary(workflow.database), context.key))
+    for key in ('private_dynamic_refinement', 'private_dynamic_review', 'version'):
+        archive['model'].pop(key, None)
+    archive['model']['version'] = digest(archive['model'])
+    adapter = DifferentiatedResponseAdapter(archive, context)
+    result = make_controller('predictive-feedback', c.config, adapter, c.anchor, 10.,
+                             experiment_id='new-control', model_source='private-only fixture',
+                             experimental_authorized=True)
+    assert result.priority_control
+    assert result.evidence['priority_control']['activation'] == 'independently_validated_private_calibration'
 
 
 def test_reset_discards_pending_proposal_and_requires_fresh_baseline(campaign):
@@ -170,16 +228,39 @@ def test_priority_feedback_waits_for_persistent_out_of_band_stagnation(campaign,
     # sequence is an improving transient or a persistent off-target plateau.
     current = [command.q1,command.q2]
     c._nominal_goal['goal'] = current
+    selected = c.adapter.model['candidates'][c.adapter.model['selected_index']]
+    response_s = selected['spec']['delay_s']+max(selected.get('basis_taus') or [selected['spec']['tau_s']])
+    first_start = 100.+response_s
     for index,error in enumerate(([.5,.4,.3] if improving else [.3,.3,.3])):
-        item = PIDInput(target,target+error,*current,10.,index+2,True,True,droplet_count=100)
-        candidate,command = c.propose_at(item,window_start=100.+index*10.,window_end=110.+index*10.,
-                                       decision_at=112.+index*10.)
+        period = dict(mean_um=target+error, cv_percent=.05, optical_error_allowance_um=4.63)
+        item = PIDInput(target,period['mean_um'],*current,10.,index+2,True,True,droplet_count=100,
+                        measurement_mean_noise_um=period_measurement_noise([period]))
+        start = first_start+index*10.
+        candidate,command = c.propose_at(item,window_start=start,window_end=start+10.,decision_at=start+12.)
         assert not command.freeze_feedback
         if index<2:
             assert candidate.feedback_goal_corrections == 0
             c = candidate
     assert candidate.feedback_goal_corrections == (0 if improving else 1)
     assert c.feedback_goal_corrections == 0  # Speculative updates are isolated.
+
+
+def test_new_target_plan_carries_consistent_settled_bias(campaign):
+    c = controller(campaign,priority_control=True)
+    c.config.diameter_deadband = .15
+    c._priority_target = c.baseline_output
+    c._goal_residuals.extend([.01,.01])
+    target = c.anchor.diameter(49.)
+    observed = c.anchor.diameter(c._baseline_px*math.exp(.01))
+    selected = c.adapter.model['candidates'][c.adapter.model['selected_index']]
+    response_s = selected['spec']['delay_s']+max(selected.get('basis_taus') or [selected['spec']['tau_s']])
+    start = 100.+response_s
+    item = PIDInput(target,observed,100.,20.,10.,1,True,True,droplet_count=100)
+    candidate,command = c.propose_at(item,window_start=start,window_end=start+10.,decision_at=start+12.)
+    assert not command.freeze_feedback
+    assert candidate.last_proposal['carried_settled_offset_on_target_change']
+    assert candidate._goal_offset == pytest.approx(.01)
+    assert candidate.nominal_target_plans==1 and candidate.feedback_goal_corrections==0
 
 
 def test_successful_private_campaign_automatically_updates_shared_generator_and_keeps_validation_out(campaign):

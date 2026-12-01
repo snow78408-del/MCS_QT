@@ -47,6 +47,8 @@ v3 私库动态模型准备阶段完成本片来源分组的动态细化与原�
 `mpc_target.py`提供源周期驱动的MPC目标到达与保持评价，记录主动到达证据、
 完整计划周期分母、缺测覆盖和超时状态。既有实验预测控制入口保存
 `target_tracking.json`和`target_control_outcome.json`，同时核对最后独立稳态窗口。
+实机预测跟踪的保持段为 120 秒，共 12 个计划周期，至少 10 个周期须同时有效且处于目标带内。
+无效或缺测周期计入分母，独立末段稳态复核继续执行。
 流程、阈值和离线结果见[重启预测与目标控制](../../docs/restart_predictive_control_20261111.md)。
 目标评价也支持`relative_tolerance`与可空的CV上限，相对范围模式记录CV，
 并按目标比例计算直径带。配置、长期生产指标及实验入口见
@@ -57,6 +59,8 @@ v3 私库动态模型准备阶段完成本片来源分组的动态细化与原�
 2026-11-15私库离线工厂统一采用延迟候选0、10、20秒及尖峰复核，保留显式覆盖参数。
 评估摘要提供`offline_control_parameters`，改变周期时延迟对齐反馈周期。
 调用及最近已观测响应保持见[稳态私库控制说明](../../docs/steady_private_control_20261114.md)。
+
+导入 `private-chip-steady-campaign-v1` 时，可将 `use_local_steady_structure` 设为 `true`，启用相容共库的局部稳态形状。评估报告的 `local_steady_structure` 记录采用区间及历史来源。通过私库归档创建的离线 MPC 会加载该形状，未采用的区间沿用本片拟合。
 
 私库节点测量提供 `preview_private_chip_survey`、`run_private_chip_survey` 和内存状态查询
 `get_private_chip_survey_status`，沿用CALIBRATING独占权限与核实泵事务。16点计划支持

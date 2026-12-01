@@ -47,6 +47,7 @@ def refine_private_model(model: dict, calibration: list) -> tuple[dict,dict]:
         packs.append(dict(session=capture.source_session,
             ages=times[:,None]-np.array([e['at_s'] for e in events])[None,:],
             baseline_ages=capture.baseline_end_s-np.array([e['at_s'] for e in events]),
+            window_duration_s=capture.window_duration_s,
             deltas=np.asarray(deltas),target=np.log([v/capture.baseline_px for _,v in take])))
     if max(np.ptp(p['target']) for p in packs)<.005:
         return model,dict(status='dynamic_excitation_too_small')
@@ -62,7 +63,8 @@ def refine_private_model(model: dict, calibration: list) -> tuple[dict,dict]:
             return t-2*tau+(t+2*tau)*np.exp(-t/tau)
         values = []
         for tau in taus:
-            response = (primitive(pack['ages'],tau)-primitive(pack['ages']-10.,tau))/10.
+            duration = pack['window_duration_s']
+            response = (primitive(pack['ages'],tau)-primitive(pack['ages']-duration,tau))/duration
             baseline = (primitive(pack['baseline_ages'],tau)-primitive(pack['baseline_ages']-10.,tau))/10.
             values.append((response-baseline)@pack['deltas'])
         return np.concatenate(values,axis=1)

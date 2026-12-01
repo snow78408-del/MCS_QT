@@ -179,3 +179,11 @@ def test_gears_preserve_nonmonotone_global_route_with_adverse_initial_response()
     assert max(abs(cmd.q1-50.),abs(cmd.q2-20.))>.1
     assert all(candidate.domain.contains(q) for q in candidate.last_plan)
     assert cmd.p_term==cmd.i_term==0.
+def test_action_vertices_preserve_strict_gap_below_two_to_one():
+    from backend.optimization.wide_range import FlowDomain
+
+    domain = FlowDomain(20.,40.,18.,22.,60.,2.)
+    vertices = first_action_vertices(np.array([22.,21.]),domain,None,2.)
+    assert vertices
+    assert all(domain.contains(flow) for flow in vertices)
+    assert min(a/b for a,b in vertices) < 1.02

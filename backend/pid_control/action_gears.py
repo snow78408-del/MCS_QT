@@ -47,7 +47,7 @@ def first_action_vertices(flow: np.ndarray,domain: FlowDomain,path: ObservedResp
     upper=np.minimum(domain.upper,flow+maximum_step)
     polygon=[np.array([lower[0],lower[1]]),np.array([upper[0],lower[1]]),
              np.array([upper[0],upper[1]]),np.array([lower[0],upper[1]])]
-    limits=[(np.array([-1.,2.]),0.),(np.array([-1.,1.]),-domain.minimum_gap),
+    limits=[(np.array([-1.,1.]),-domain.minimum_gap),
             (np.array([1.,1.]),domain.total_max)]
     if path is not None:
         origin=np.asarray(path.origin)

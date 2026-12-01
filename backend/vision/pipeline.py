@@ -103,7 +103,8 @@ class VisionPipeline:
         return result
 
     def configure_reviewed_recognition(self, model, *, walls: list[dict], source_shape: tuple[int, int],
-                                      ignored_ranges=(), sources: dict[str, str] | None = None) -> None:
+                                      ignored_ranges=(), sources: dict[str, str] | None = None,
+                                      temporal_review=None) -> None:
         """Install preloaded weights off the acquisition thread; bind their geometry."""
         direction = {'negative':'right_to_left','positive':'left_to_right'}.get(self.config.metrics.flow_direction)
         if (len(walls) != 2 or len(source_shape) != 2 or min(source_shape) < 8
@@ -111,8 +112,10 @@ class VisionPipeline:
             raise ValueError('reviewed recognition requires matching walls, source dimensions and flow direction')
         if callable(getattr(model,'new_session',None)):
             model = model.new_session()
+        if temporal_review is not None and not callable(getattr(model,'review_temporal_frame',None)):
+            raise ValueError('Selected recognition model does not support temporal review')
         self._reviewed_recognition = dict(model=model,walls=[dict(w) for w in walls],shape=tuple(source_shape),
-            ignored_ranges=[list(p) for p in ignored_ranges],sources=dict(sources or {}))
+            ignored_ranges=[list(p) for p in ignored_ranges],sources=dict(sources or {}),temporal_review=temporal_review)
         self.reset()
 
     def clear_reviewed_recognition(self) -> None:
@@ -298,6 +301,24 @@ class VisionPipeline:
                 raise ValueError('Every prepared frame requires its own review result')
             for index, result in zip(indices, reviewed):
                 results[index] = result
+        binding = self._reviewed_recognition
+        settings = binding.get('temporal_review') if binding is not None else None
+        if settings is not None:
+            originals = results.copy()
+            for index in range(1,len(frames)-1):
+                triplet = frames[index-1:index+2]
+                reports = originals[index-1:index+2]
+                if not all(report is not None and frame['binding'] is binding for frame,report in zip(triplet,reports)):
+                    continue
+                stamps = [frame['timestamp'] for frame in triplet]
+                identity = {frame['detection_geometry']['source_frame_sha256'] for frame in triplet}
+                if any(stamp is None for stamp in stamps) or len(identity) != 3:
+                    continue
+                if cancelled is not None and cancelled():
+                    raise RuntimeError('Control-cycle model review cancelled')
+                middle = triplet[1]
+                results[index] = binding['model'].review_temporal_frame(middle['gray'],middle['prepared_model'],
+                    reports[1],reports[0],reports[2],timestamps=stamps,settings=settings)
         return results
 
     def finish_prepared_frame(self, prepared: dict, recognition_result: dict | None = None) -> VisionResult:

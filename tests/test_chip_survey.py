@@ -149,6 +149,37 @@ def test_relaxed_stability_does_not_relax_five_percent_prediction_validation():
     assert result['reference_consistency_passed']
     assert all(row['relative_error'] > .05 for row in result['validation'])
     assert not result['forward_validation_passed']
+    assert result['private_library_measured_range_um'] == [70., 74.2]
+
+
+def test_measured_range_uses_stable_nodes_only_and_exists_before_model_fit():
+    nodes = make_survey_plan(config(), 'test-context')['nodes']
+    records = [
+        dict(nodes[0], endpoint=dict(steady=True, diameter_um=74.4)),
+        dict(nodes[1], endpoint=dict(steady=False, diameter_um=89.)),
+        dict(nodes[2], endpoint=dict(steady=True, diameter_um=71.2)),
+    ]
+    result = summarize_survey(records, None)
+    assert result['private_library_measured_range_um'] == [71.2, 74.4]
+    assert result['observed_node_mean_range_um'] == [71.2, 89.]
+    assert result['observed_diameter_nodes'][1]['mean_um'] == 89.
+    assert not result['observed_diameter_nodes'][1]['steady']
+    assert result['continuous_reachable_range'] is None
+
+
+def test_endpoint_keeps_descriptive_tail_values_when_one_window_lacks_coverage():
+    samples = [
+        dict(capture_monotonic=121. + i*10. + j, sample_start_monotonic=121. + i*10.,
+             diameter_um=70. + i, quality_valid=True)
+        for i in range(6) for j in range(1 if i == 2 else 3)
+    ]
+    result = assess_endpoint(samples, 0., 180., config())
+    assert not result['steady'] and not result['measurement_valid']
+    assert result['diameter_um'] is None
+    assert len(result['periods']) == 6
+    assert result['tail_observed_sample_count'] == 16
+    assert result['tail_observed_mean_um'] == pytest.approx(72.5625)
+    assert result['tail_observed_median_um'] == 73.
 
 
 def test_multi_peak_model_and_cv_not_a_gate():

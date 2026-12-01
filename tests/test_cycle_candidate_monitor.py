@@ -83,20 +83,15 @@ def test_online_alarm_preserves_original_and_invalidates_feedback(tmp_path):
 
 
 def test_optical_allowance_propagates_without_sqrt_frame_discount():
-    from tools.run_live_historical_mpc_trial import period_measurement_noise
     profile=dict(relative_length_allowance=.1)
     floor=diameter_error_allowance([90.],[80.],30.,profile)
     assert floor==pytest.approx(3.)
     assert diameter_error_allowance([90.]*100,[80.]*100,30.,profile)==floor
-    row=dict(mean_um=80.,cv_percent=1.,optical_error_allowance_um=floor)
-    assert period_measurement_noise([row]*6)==floor
-    assert period_measurement_noise([dict(row,cv_percent=10.)])==8.
-    assert period_measurement_noise([dict(row,optical_error_allowance_um=None)]) is None
     with pytest.raises(ValueError):
         diameter_error_allowance([10.],[80.],30.,profile)
 
 
-def test_reviewed_cycle_exports_optical_noise_floor(tmp_path):
+def test_reviewed_cycle_exports_historical_optical_allowance(tmp_path):
     class Noisy(CycleModel):
         def review(self,*args):
             return dict(super().review(*args),optical_error_model=dict(relative_length_allowance=.1))

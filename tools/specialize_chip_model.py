@@ -14,6 +14,8 @@ from backend.pid_control.model_library.chip_specialization import (
 from backend.pid_control.model_library.trajectory_learning import RecordedSequence
 from backend.pid_control.model_library.framework_evolution import evolve_from_sources
 from backend.pid_control.model_library import differentiated_dynamics as dd
+from backend.pid_control.model_library.paired_mpc import compare
+from backend.orchestrator.private_chip import PrivateChipWorkflow
 
 
 def read(path):
@@ -52,12 +54,37 @@ def main(argv=None):
     mpc.add_argument("--model", type=Path, required=True)
     mpc.add_argument("--validation", type=Path, required=True)
     mpc.add_argument("--context", type=Path, required=True)
-    for command in (train, adapt, evolve, validate, mpc):
+    paired = sub.add_parser("compare-mpc", help="Compare private-only and public-structure MPC with identical private captures")
+    paired.add_argument("--shared", type=Path, required=True)
+    paired.add_argument("--calibration", type=Path, required=True)
+    paired.add_argument("--validation", type=Path, required=True)
+    paired.add_argument("--through", type=float, default=300.)
+    paired.add_argument("--context", type=Path, help="Optional matched MPC proposal context including a fixed horizon_steps")
+    prepare = sub.add_parser("prepare-control", help="Match reviewed chip captures and prepare automatic experimental MPC")
+    prepare.add_argument("--context-key", required=True)
+    prepare.add_argument("--campaign", type=Path, required=True)
+    prepare.add_argument("--database", type=Path)
+    prepare.add_argument("--preparation", type=Path)
+    prepare.add_argument("--start-flows", type=float, nargs=2, metavar=("Q1", "Q2"))
+    for command in (train, adapt, evolve, validate, mpc, paired, prepare):
         command.add_argument("--output", type=Path, required=True)
     args = parser.parse_args(argv)
     if args.output.exists():
         raise ValueError("immutable output already exists")
-    if args.command == "train":
+    if args.command == "prepare-control":
+        if args.preparation and (args.preparation == args.output or args.preparation.exists()):
+            raise ValueError("provide distinct new report and preparation paths")
+        workflow = PrivateChipWorkflow(args.database)
+        workflow.select(args.context_key)
+        result = workflow.import_dynamic_campaign(args.campaign)
+        if args.preparation and result['status']['stage'] == 'model_ready_for_experimental_preflight':
+            args.preparation.parent.mkdir(parents=True, exist_ok=True)
+            ready = workflow.export_preparation(args.preparation, args.start_flows)
+            result['preparation_file'] = ready['path']
+        elif args.preparation:
+            result['preparation_file'] = None
+        result['passed'] = result['report']['validation']['passed']
+    elif args.command == "train":
         trainer = dd.train_framework if args.family == "absolute-v2" else train_shared_framework
         result = trainer(sequences(args.sequences, args.domain, args.quality))
     elif args.command == "adapt":
@@ -67,6 +94,9 @@ def main(argv=None):
         if shared.get('schema') == dd.SHARED_SCHEMA:
             shared = dd.structural_transfer(shared,calibration[0].measurement_domain,calibration[0].quality_scope)
         result = specializer(shared, calibration, through_s=args.through)
+    elif args.command == "compare-mpc":
+        result = compare(read(args.shared), sequences(args.calibration), sequences(args.validation),
+                         through_s=args.through, control=read(args.context) if args.context else None)
     elif args.command == "evolve":
         feedback_path = args.output.with_suffix(".feedback.json")
         if feedback_path.exists():

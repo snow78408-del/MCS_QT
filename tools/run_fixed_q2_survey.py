@@ -27,35 +27,58 @@ def validate(plan: dict) -> list[str]:
     errors = live.validate_session_plan(plan)
     stages = plan.get("identification_stages", [])
     randomized = "sampling_design" in plan
+    interior_point = plan.get("interior_point", False)
+    if type(interior_point) is not bool or (interior_point and randomized):
+        return errors + ["An interior point requires an explicit nonrandomized plan"]
     if randomized:
         errors.extend(design_errors(stages, plan["sampling_design"], plan.get("private_context_key", "")))
         if errors:
             return errors
     if not isinstance(stages, list) or not 1 <= len(stages) <= (128 if randomized else 3):
         return errors + ["Require one to three explicit survey points"]
+    if interior_point and (len(stages) != 1 or plan.get('capture_intent') != 'online_identification'):
+        return errors + ['Interior point requires one online identification stage']
+    burst = plan.get("capture_plan", {}).get("diagnostic_burst_s", 0.)
+    if isinstance(burst, bool) or not isinstance(burst, (int, float)) or not math.isfinite(burst) or not 0. <= burst <= 2.:
+        errors.append("diagnostic_burst_s must be between 0 and 2 seconds")
+    elif burst and (len(stages) != 2 or stages[0].get("stage_kind") != "reference"
+            or stages[1].get("stage_kind") != "adaptation" or stages[0].get("q1_ul_min") == stages[1].get("q1_ul_min")
+            or any(not isinstance(stage.get("label"), str) or not stage["label"].strip()
+                   or stage["label"] in {"storage_pilot", "precommand", "transition"} for stage in stages)
+            or stages[0]["label"] == stages[1]["label"]):
+        errors.append("Diagnostic full-rate bursts require a single reference-to-adaptation flow change")
     previous = None
     for stage in stages:
         q1, q2 = stage.get("q1_ul_min"), stage.get("q2_ul_min")
         if (isinstance(q1, bool) or not isinstance(q1, (int, float))
-                or not math.isfinite(q1) or (not randomized and q1 not in range(30, 111, 10))
+                or not math.isfinite(q1) or (interior_point and not 30 <= q1 <= 110)
+                or (not randomized and not interior_point and q1 not in range(30, 111, 10))
                 or (not randomized and stage.get("stage_kind") == "conditioning_transition")
                 or q2 != 20. or stage.get("duration_s") != (observation_seconds(stage) if randomized else 180.)):
             errors.append("Require requested Q1 grid30..110, Q2=20 and180 seconds")
             continue
-        if not randomized and previous is not None and q1 - previous != 10:
+        if not randomized and not burst and previous is not None and q1 - previous != 10:
             errors.append("Survey points must ascend by10")
+        if not randomized and burst and previous is not None and abs(q1 - previous) != 10:
+            errors.append("Diagnostic survey points must differ by10")
         previous = q1
     if errors:
         return errors
     flow = plan["flow_plan"]
-    if randomized:
+    if interior_point:
+        label = stages[0].get('label')
+        if not isinstance(label, str) or not label.strip() or label in {'storage_pilot', 'precommand', 'transition'}:
+            errors.append('Interior point requires a distinct observation label')
+    if randomized or burst or interior_point:
         for stage in stages:
             for channel in (1, 2):
                 bounds = flow.get(f"q{channel}_allowed_range_ul_min", [])
                 if len(bounds) != 2 or not bounds[0] <= stage[f"q{channel}_ul_min"] <= bounds[1]:
-                    errors.append("Random target/transition outside declared flow range")
-        if flow.get("max_step_ul_min", 0.) < plan["sampling_design"]["config"]["max_step_ul_min"]:
+                    errors.append("Survey targets or transitions outside declared flow range")
+        if randomized and flow.get("max_step_ul_min", 0.) < plan["sampling_design"]["config"]["max_step_ul_min"]:
             errors.append("Random routing step exceeds apparatus step limit")
+        if burst and abs(stages[1]["q1_ul_min"] - stages[0]["q1_ul_min"]) > flow.get("max_step_ul_min", 0.):
+            errors.append("Diagnostic step exceeds apparatus step limit")
         if errors:
             return errors
     first = stages[0]
@@ -85,12 +108,28 @@ def validate(plan: dict) -> list[str]:
 
 
 class OnlineSurveyRecorder(OnlineResponseRecorder):
-    def __init__(self, **kwargs):
+    def __init__(self, *, diagnostic_bursts=None, **kwargs):
         super().__init__(recognition_fps=20., **kwargs)
+        self._diagnostic_bursts = {} if diagnostic_bursts is None else dict(diagnostic_bursts)
 
     def full_rate(self, name: str, elapsed: float) -> bool:
-        # Storage and recognition use the same 20 Hz camera packet slots.
-        return False
+        # Persist original packets in short declared windows. The online
+        # observer still receives its normal 20 Hz samples.
+        return any(start <= elapsed < end for start, end in self._diagnostic_bursts.get(name, ()))
+
+
+def diagnostic_bursts(plan: dict) -> dict:
+    seconds = float(plan.get("capture_plan", {}).get("diagnostic_burst_s", 0.))
+    if not seconds:
+        return {}
+    reference, target = plan["identification_stages"]
+    # Keep late windows away from the actual phase change so their timing
+    # cannot migrate into the following phase while frames are in flight.
+    reference_end = float(reference["duration_s"]) - 5.
+    target_end = float(target["duration_s"]) - 5.
+    return {"storage_pilot": [(0., seconds)], "transition": [(0., seconds)],
+            reference["label"]: [(reference_end - seconds, reference_end)],
+            target["label"]: [(0., seconds), (target_end - seconds, target_end)]}
 
 
 class FixedQ2SurveySession(ResponseSession):
@@ -171,13 +210,15 @@ class FixedQ2SurveySession(ResponseSession):
 
     def _run_segments(self) -> None:
         self._require_measurement_readiness()
-        if "sampling_design" in self.plan:
+        if "sampling_design" in self.plan or self.plan.get("interior_point"):
             errors = validate(self.plan)
             if errors:
                 raise CaptureLifecycleError('; '.join(errors))
         if not self._geometry_registered:
             raise CaptureLifecycleError("Current geometry is not registered")
         transaction_seconds = self.plan["flow_plan"].get("transaction_budget_s", 60.)
+        diagnostic = bool(self.plan.get("capture_plan", {}).get("diagnostic_burst_s", 0.))
+        observer = getattr(self.sink, 'observer', None)
         for index, stage in enumerate(self.plan["identification_stages"], 1):
             # Zero-observation routing stages must still stop on capture faults.
             self._raise_reader_error()
@@ -198,7 +239,6 @@ class FixedQ2SurveySession(ResponseSession):
             command = None
             before = self.pump.get_current_q_state()
             if index > 1:
-                observer = getattr(self.sink, 'observer', None)
                 if observer is not None:
                     observer.suspend_feedback()
                 self._upper_rates = rates
@@ -223,11 +263,24 @@ class FixedQ2SurveySession(ResponseSession):
                        observation_finished_monotonic=None, planned_duration_s=duration,
                        actual_before=list(before), measurement_eligible=duration > 0,
                        command_readback_monotonic=getattr(command, "readback_completed_monotonic", None))
+            if command is not None:
+                row['pump_transaction_monotonic'] = {key: getattr(command, key, None) for key in (
+                    'command_started_monotonic', 'stop_verified_monotonic', 'parameters_verified_monotonic',
+                    'restart_call_started_monotonic', 'restart_verified_monotonic', 'readback_completed_monotonic')}
             self.segment_records.append(row)
             self._record(f"segment_{index}_{stage['label']}_started")
             if duration > 0:
                 self._wait_segment(duration)
             row["observation_finished_monotonic"] = self._clock()
+            if diagnostic and index == 1:
+                # Finishing the segment suspends the observer and clears its window cache.
+                from tools.run_live_historical_mpc_trial import qualify
+
+                baseline = qualify(observer.periods()) if observer is not None else None
+                (self.output_dir / 'step_reference_gate.json').write_text(json.dumps(
+                    dict(qualified=baseline is not None, reference=baseline), indent=2), encoding='utf-8')
+                if baseline is None:
+                    raise CaptureLifecycleError('Independent diagnostic step requires six stable reference windows')
             self._record(f"segment_{index}_{stage['label']}_finished")
         self.run_finished = True
 
@@ -302,7 +355,7 @@ def main(argv=None) -> int:
     camera = live.HikrobotCameraAdapter(logger=lambda msg: print(msg, flush=True))
     locks = [live.DeviceLock(live.normalize_port_key(serial.port)),
              live.DeviceLock(live.camera_lock_key(apparatus["camera_unique_id"]))]
-    sink = OnlineSurveyRecorder(directory=output, interval_s=1., walls=[])
+    sink = OnlineSurveyRecorder(directory=output, interval_s=1., walls=[], diagnostic_bursts=diagnostic_bursts(plan))
     provenance = dict(directory=output / "provenance", effective=live_effective_config(
         plan=plan, strict_localization=declared(False, reason="current visually selected geometry with static frame guard"),
         wall_source="current_frame_visual_selection"))

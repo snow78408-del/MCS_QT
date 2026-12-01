@@ -8,6 +8,10 @@
 
 接口`PrivateChipWorkflow.import_dynamic_campaign`读取`private-chip-differentiation-campaign-v1`数据包，包含`shared`框架、`calibration`和`validation`的`RecordedSequence`数组。序列保存确认输入、完整时钟历史、换泵与质量状态和源哈希。已有相同测量定义的回流框架时可省略`shared`。不同测量定义积累三个芯片任务后，生成该定义的统计先验，此前可使用结构框架完成本片辨识和控制。
 
+动态任务包默认只用公库结构，参数由本片标定记录拟合。兼容历史数值参数的单独消融可显式填写 `use_historical_parameters: true`，同测量定义和源文件校验仍适用。归档的 `dynamic_structure.parameter_source` 记录实际参数来源，第四章主对照使用 `private_calibration_only`。
+
+显式启用 `use_local_structure_advice` 可让相近历史芯片的整片留出误差参与模型结构排序。可同时关闭 `publish_shared_feedback`，在一组配对结束前固定公库版本。准备时复核结构建议的历史证据与本片独立响应。参数来源仍记为 `private_calibration_only`。
+
 `DifferentiatedMPCController`接入`tools/run_live_historical_mpc_trial.py`的控制工厂及事务提交流程。命令行选择`--private-preparation`、`--controller predictive-feedback`及实际工况参数，`--check`可执行设备连接前检查。实时周期使用内存中的冻结模型，成功回读的动作才进入已施加输入历史。控制结合私库输入范围、激励方向、独立检查方向和参数裕度，预测窗口覆盖已辨识慢动态。过期视觉、通信异常、未确认流量、重启污染窗口、错误时钟及重置均有回归覆盖。
 
 ## 识别与采集

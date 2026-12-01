@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import pytest
 
-from backend.orchestrator.mpc_target import MPCTargetTracker, TargetTrackingSettings
+from backend.orchestrator.mpc_target import LIVE_MINIMUM_HOLD_FRACTION, MPCTargetTracker, TargetTrackingSettings
 
 
 def period(end, mean=72.5, **values):
@@ -23,8 +23,8 @@ def period(end, mean=72.5, **values):
     )
 
 
-def qualified_tracker(baseline=75.0):
-    tracker = MPCTargetTracker(72.5, baseline, 0.0)
+def qualified_tracker(baseline=75.0, settings=None):
+    tracker = MPCTargetTracker(72.5, baseline, 0.0, settings)
     tracker.record_transaction("verified-one", 0.0, (60.0, 22.0), (62.0, 22.0))
     for end in range(10, 61, 10):
         tracker.observe(period(end), now=float(end))
@@ -64,6 +64,20 @@ def test_one_rejected_slot_can_meet_original_ninety_percent_hold():
             item["measurement_valid"] = False
         tracker.observe(item, now=float(end))
     assert tracker.phase == "succeeded" and tracker.last_hold["band_fraction"] == pytest.approx(11 / 12)
+
+
+@pytest.mark.parametrize('out_of_band, expected_phase', [(1, 'succeeded'), (2, 'tracking')])
+def test_live_mpc_hold_requires_ten_valid_in_band_windows(out_of_band, expected_phase):
+    tracker = qualified_tracker(settings=TargetTrackingSettings(minimum_hold_fraction=LIVE_MINIMUM_HOLD_FRACTION))
+    for end in range(70, 181, 10):
+        item = period(end, mean=70.0 if 80 <= end < 80 + 10 * out_of_band else 72.5)
+        if end == 70:
+            item['measurement_valid'] = False
+        tracker.observe(item, now=float(end))
+    assert tracker.phase == expected_phase
+    assert tracker.last_hold['valid_windows'] == 11
+    assert tracker.last_hold['within_windows'] == 11 - out_of_band
+    assert tracker.last_hold['expected_windows'] == 12
 
 
 @pytest.mark.parametrize(
