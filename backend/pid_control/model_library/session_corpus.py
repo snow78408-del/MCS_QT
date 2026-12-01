@@ -7,6 +7,7 @@ import hashlib
 import json
 import math
 from pathlib import Path
+import shutil
 import subprocess
 
 from .models import digest
@@ -39,9 +40,22 @@ def confined_path(root: Path, name: str) -> Path:
 
 
 def discover_sessions(root: Path) -> list[Path]:
-    result = subprocess.run(["rg", "--files", str(root), "-g", "session_summary.json", "-g", "frame_manifest.ndjson"],
-                            capture_output=True, text=True, check=True)
-    return sorted({Path(line).resolve().parent for line in result.stdout.splitlines()})
+    rg_bin = shutil.which("rg")
+    if rg_bin is not None:
+        result = subprocess.run(
+            [rg_bin, "--files", str(root), "-g", "session_summary.json", "-g", "frame_manifest.ndjson"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return sorted({Path(line).resolve().parent for line in result.stdout.splitlines() if line.strip()})
+    base = Path(root).resolve()
+    found: set[Path] = set()
+    for name in ("session_summary.json", "frame_manifest.ndjson"):
+        for path in base.rglob(name):
+            if path.is_file():
+                found.add(path.resolve().parent)
+    return sorted(found)
 
 
 def resolve_plan(session: Path) -> tuple[dict | None, dict]:

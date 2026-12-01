@@ -17,9 +17,33 @@ from .reference_endpoints import endpoint_context_features, phase_probability_in
 from .object_size_review import finish_object_review, validate_object_policy
 
 
-def axial_yolo_image(gray):
-    low, high = np.percentile(gray, [1, 99])
-    image = np.clip((gray.astype(np.float32) - low) * 255 / max(float(high - low), 2.0), 0, 255).astype(np.uint8)
+YOLO_PREPROCESS_MODES = frozenset(
+    {"percentile_1_99", "robust_interior_iqr", "channel_model_view"}
+)
+
+
+def axial_yolo_image(gray, *, preprocess_mode: str = "percentile_1_99", normalized=None):
+    if preprocess_mode not in YOLO_PREPROCESS_MODES:
+        raise ValueError(f"Unsupported YOLO preprocess_mode: {preprocess_mode!r}")
+    if preprocess_mode == "percentile_1_99":
+        low, high = np.percentile(gray, [1, 99])
+        image = np.clip((gray.astype(np.float32) - low) * 255 / max(float(high - low), 2.0), 0, 255).astype(np.uint8)
+        return cv2.cvtColor(cv2.resize(image, (gray.shape[1], 128)), cv2.COLOR_GRAY2BGR)
+    if preprocess_mode == "robust_interior_iqr":
+        height = int(gray.shape[0])
+        margin = max(1, int(round(0.10 * height))) if height >= 10 else 0
+        interior = gray[margin : height - margin, :] if margin > 0 else gray
+        q25, q75 = np.percentile(interior, [25, 75])
+        iqr = max(float(q75 - q25), 2.0)
+        med = float(np.median(interior))
+        low = med - 2.5 * iqr
+        high = med + 2.5 * iqr
+        image = np.clip((gray.astype(np.float32) - low) * 255 / max(high - low, 2.0), 0, 255).astype(np.uint8)
+        return cv2.cvtColor(cv2.resize(image, (gray.shape[1], 128)), cv2.COLOR_GRAY2BGR)
+    # channel_model_view aligns YOLO normalization with the CNN/DINO row-centered view.
+    view = normalized if normalized is not None else model_view(gray, dict(channel_span_px=31, row_center=True))[0]
+    low, high = np.percentile(view, [2, 98])
+    image = np.clip((view.astype(np.float32) - low) * 255 / max(float(high - low), 1e-3), 0, 255).astype(np.uint8)
     return cv2.cvtColor(cv2.resize(image, (gray.shape[1], 128)), cv2.COLOR_GRAY2BGR)
 
 
@@ -61,6 +85,10 @@ class YoloReviewedRecognition:
             if name in config and (isinstance(config[name], bool) or not isinstance(config[name], (int, float))
                     or not np.isfinite(config[name]) or not 0 <= config[name] <= 1):
                 raise ValueError("Finite review thresholds in [0, 1] required")
+        preprocess_mode = config.get("preprocess_mode", "percentile_1_99")
+        if preprocess_mode not in YOLO_PREPROCESS_MODES:
+            raise ValueError(f"YOLO preprocess_mode must be one of {sorted(YOLO_PREPROCESS_MODES)}")
+        config["preprocess_mode"] = preprocess_mode
         if review_confidence < config["confidence"] and not object_policy and not all(
                 name in config for name in ("rescue_phase_min", "rescue_extent_min")):
             raise ValueError("Lower-confidence rescue requires explicit phase and extent thresholds")
@@ -111,7 +139,11 @@ class YoloReviewedRecognition:
         with self._lock:
             probability = self.cnn.probability(normalized)
             output = self.yolo.predict(
-                axial_yolo_image(gray),
+                axial_yolo_image(
+                    gray,
+                    preprocess_mode=self.parameters.get("preprocess_mode", "percentile_1_99"),
+                    normalized=normalized,
+                ),
                 imgsz=640,
                 conf=0.001,
                 iou=0.5,
