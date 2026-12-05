@@ -119,6 +119,7 @@ def geometry_for(session: Path, stage_geometry: list[dict], phase: str) -> tuple
 
 def review_session(audit: dict, output: Path, assets: dict, policy: ReviewPolicy | None = None) -> dict:
     from tools.precision_vision_lab import ContextPhaseModel, intervals_from_probability, phase_features
+    from ...vision.rectified_measurement import wall_offset_risky
     policy = policy or ReviewPolicy()
     cv2.setNumThreads(1)
     session = Path(audit["session"])
@@ -156,7 +157,7 @@ def review_session(audit: dict, output: Path, assets: dict, policy: ReviewPolicy
                     observer.reset()
                     last_geometry = signature
                 strip = rectify_channel_frame(raw, walls)
-                if strip is not None and strip.shape[0] >= 18:
+                if strip is not None and strip.shape[0] >= 8:
                     # Optical ridge stability does not certify true inner walls.
                     # The frozen same-frame dual mechanism only admits shared
                     # moving-body candidates; all labels remain signal proxies.
@@ -164,7 +165,9 @@ def review_session(audit: dict, output: Path, assets: dict, policy: ReviewPolicy
                     ridge = ridge_diagnostic(raw, walls, radius=5)
                     shifts = ridge.get("translation_endpoint_px", [math.inf, math.inf])
                     widths = ridge.get("width_change_endpoint_px", [math.inf, math.inf])
-                    valid_geo = ridge["status"] == "diagnostic_supported" and max(map(abs, shifts)) <= 2. and max(map(abs, widths)) <= 2.
+                    offset_risk = ridge["status"] == "diagnostic_supported" and any(
+                        wall_offset_risky(shift, strip.shape[0] - 1.) for shift in shifts)
+                    valid_geo = ridge["status"] == "diagnostic_supported" and not offset_risk and max(map(abs, widths)) <= 2.
                     capsule, info = observer.observe(strip, strip.shape[0] - 1., stamp)
                     probability = model.predict(phase_features(strip))
                     context = intervals_from_probability(probability, strip.shape[0], context_threshold)
@@ -172,7 +175,8 @@ def review_session(audit: dict, output: Path, assets: dict, policy: ReviewPolicy
                     complete = [r["interval"] for r in assessment if r["status"] == "complete_candidate"]
                     shared = consensus_intervals(complete, capsule, policy)
                     record.update(geometry_valid=valid_geo, ridge=ridge, context=context, verified=complete,
-                        capsule=capsule, consensus=shared, observer=info, status="consensus" if shared else "phase_unresolved",
+                        capsule=capsule, consensus=shared, observer=info,
+                        status="geometry_offset_unresolved" if offset_risk else "consensus" if shared else "phase_unresolved",
                         mean_length_px=float(np.mean([r["length_px"] for r in shared])) if shared and valid_geo else None)
                     if len(previews) < 6 and (not previews or stamp - previews[-1][0] >= 40):
                         previews.append((stamp, strip.copy(), shared))

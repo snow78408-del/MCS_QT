@@ -26,11 +26,16 @@ def observation_summary(result: Mapping) -> dict:
     objects = []
     measured = {_pair(pair) for pair in result.get('intervals', [])}
     detected = result.get('detected_intervals', result.get('intervals', []))
-    if not measured.issubset({_pair(pair) for pair in detected}):
+    pending = {_pair(pair) for pair in result.get('size_pending_intervals', [])}
+    complete = {_pair(pair) for pair in detected}
+    if not measured.issubset(complete):
         raise ValueError('Every optical measurement must belong to a detected object')
+    if pending & measured or not pending.issubset(complete):
+        raise ValueError('Pending optical measurements must belong to unmeasured detections')
     for pair in detected:
-        size = 'optical_geometry_only' if _pair(pair) in measured else 'unavailable'
-        objects.append(OpticalObject(_pair(pair), 'detected', 'complete_candidate', size))
+        interval = _pair(pair)
+        size = 'optical_geometry_only' if interval in measured else 'unavailable'
+        objects.append(OpticalObject(interval, 'detected', 'complete_candidate', size))
     for excluded in result.get('excluded', []):
         reason = str(excluded.get('reason', 'unresolved'))
         explicit = excluded.get('extent_status')

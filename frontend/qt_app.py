@@ -22,7 +22,7 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDou
 
 from backend.orchestrator import BayesianOptimizationConfig, OrchestratorService
 from backend.orchestrator.models import SystemConfig, validate_control_batch
-from backend.vision.calibration import load_calibration
+from backend.vision.calibration import CalibrationRecord, load_calibration
 from backend.pid_control import PlantCalibrationExperimentConfig
 from backend.pid_control.calibration import load_plant_calibration, PlantCalibrationRecord
 from .config import (
@@ -542,14 +542,28 @@ class ParameterPage(Page):
         self._refresh_summary()
 
     def _refresh_summary(self, *_args):
-        scale=self.pixel.value()/max(self.mag.value(),0.001)
-        self.scale_summary.setText(f"预估比例\n{scale:.6f} μm/px\n\n目标直径\n{self.target.value():.2f} μm")
-        path=self.calibration_path.text().strip()
+        scale = self.pixel.value() / max(self.mag.value(), 0.001)
+        scale_label = "预估比例"
+        path = self.calibration_path.text().strip()
+        cfg = self.app.frontend_config
+        saved_record = cfg.get("calibration")
+        optical_text = "保存时校验所选像素标定" if path else "像素标定缺失"
+        if path and path == cfg.get("calibration_path") and isinstance(saved_record, dict):
+            try:
+                record = CalibrationRecord.from_mapping(saved_record)
+            except (TypeError, ValueError):
+                optical_text = "保存时重新校验像素标定"
+            else:
+                scale = record.pixel_to_micron
+                scale_label = "标定比例"
+                optical_text = "已加载像素标定"
+        self.scale_summary.setText(
+            f"{scale_label}\n{scale:.6f} μm/px\n\n目标直径\n{self.target.value():.2f} μm"
+        )
         plant_path=self.plant_calibration_path.text().strip()
-        optical_text="已选择像素标定" if path else "像素标定缺失"
         plant_text="已选择动力学标定；初始化时校验独立验证授权" if plant_path else "动力学标定缺失，实时闭环禁止"
         self.calibration_summary.setText(f"标定状态\n{optical_text}\n{plant_text}")
-        self.calibration_summary.setProperty("status","ok" if path else "warning")
+        self.calibration_summary.setProperty("status","ok" if scale_label == "标定比例" else "warning")
         self.calibration_summary.style().unpolish(self.calibration_summary); self.calibration_summary.style().polish(self.calibration_summary)
 
     def _browse_calibration(self):
@@ -581,6 +595,7 @@ class ParameterPage(Page):
                       disturbance_feedforward_enabled=self.disturbance_feedforward.isChecked(),
                       calibration_path=calibration_path,calibration=calibration,
                       plant_calibration_path=plant_calibration_path,plant_calibration=plant_calibration)
+        self._refresh_summary()
         self.app.show_page("video")
 
 

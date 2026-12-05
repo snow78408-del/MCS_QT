@@ -6,11 +6,21 @@
 
 | 文档 | 用途 |
 | --- | --- |
+| [control_tier1_paper_and_experiment_plan_20261206.md](control_tier1_paper_and_experiment_plan_20261206.md) | **【当前主用】国外控制大类一区 Top（*IEEE TIE / T-MECH / TII*，兼容 *CEJ / LOC*）论文蓝图与 `5–7 片` 务实真机方案（2026-12-06 定版）**：视觉观测器 + 历史先验热启动 + 停启恢复自适应 MPC 三支柱架构 |
+| [codex_task_control_tier1_alignment_20261206.md](codex_task_control_tier1_alignment_20261206.md) | **【当前执行】Codex 控制一区对齐任务指令书（2026-12-06）**：先提交上传既有 Git 基线，再完成一区审评、三支柱代码一体化、理论证明与全场景高保真仿真收官 |
+| [nc_evolving_expert_library_outline_20261205.md](nc_evolving_expert_library_outline_20261205.md) | （备选归档）4-Figure *Nature Communications* 跨尺度自进化专家库大纲 |
+| [nc_experimental_plan_and_protocol_20261205.md](nc_experimental_plan_and_protocol_20261205.md) | （备选归档）对应 *NC* 跨尺度路线的 18–22 片三批次实验协议（v2） |
+| [codex_task_p0_wall_closeout_20261205.md](codex_task_p0_wall_closeout_20261205.md) | **Codex P0 终极收口指令书（2026-12-05，已验收）**：稳健线性内点壁线配对修复与 12-04 扩库曲线重算 |
+| [codex_task_hotfix_and_blur_physics_20261205.md](codex_task_hotfix_and_blur_physics_20261205.md) | **Codex 第 3 批热修与物理计量指令书（2026-12-05，任务 2–4 已验收）**：斜照明管壁预检修复、80 µs 运动拖影物理拆解、全分母摊薄耗油曲线与空气泡跨片诊断 |
+| [codex_task_offline_sprint_20261205.md](codex_task_offline_sprint_20261205.md) | **Codex 离线冲刺任务指令书（2026-12-05 第 2 批，已验收）**：12-04 观察区自由球校准 $c$、历史束流图库、12-04 视觉验收、母库曲线修复与 Fig. 3 归因干跑 |
+| [codex_task_compatibility_and_library_20261205.md](codex_task_compatibility_and_library_20261205.md) | **Codex 开发任务指令书（2026-12-05 第 1 批，已完成）**：管壁防 0 覆盖、YOLO 跨宽度缩放、计量契约 $c/\phi$ 与母库学习曲线预演 |
 | [../AGENTS.md](../AGENTS.md) | 最高优先级开发规范、数据有效性约定、四类复核口径与 MPC 三项调节准则 |
 | [../README.md](../README.md) | 系统概览、启动方式、虚拟环境配置与安全前提 |
 | [project_status_report_20261201.md](project_status_report_20261201.md) | 截至 2026-12-01 的项目综合进展汇报与证据索引 `E1`–`E8` |
-| [ablation_and_mpc_experiment_plan_20261201.md](ablation_and_mpc_experiment_plan_20261201.md) | 第二章识别消融与公私库 MPC 对照实验方案 |
-| [paper_series_and_nc_outline_20261201.md](paper_series_and_nc_outline_20261201.md) | 三篇论文规划（`sjr1`/`sjr2`/`sjr3`）与第一篇 *Nature Communications* 详细目录架构 |
+| [ablation_and_mpc_experiment_plan_20261201.md](ablation_and_mpc_experiment_plan_20261201.md) | （历史参考）第二章识别消融与公私库 MPC 对照实验方案 |
+| [chapter2_droplet_recognition_20261202.md](chapter2_droplet_recognition_20261202.md) | 第二章识别方法、逐模块消融结果、Fig. 2 与复现入口 |
+| [chapter3_mpc_experiment_plan_20261202.md](chapter3_mpc_experiment_plan_20261202.md) | （历史参考）第三章控制器离线/实机方案 |
+| [paper_series_and_nc_outline_20261201.md](paper_series_and_nc_outline_20261201.md) | （旧版归档参考）原拆篇矩阵与旧版 NC 目录架构 |
 
 ## 2. 视觉识别、计量与标定
 

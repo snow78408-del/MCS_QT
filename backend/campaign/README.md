@@ -7,9 +7,21 @@
 - `models.py`：`FlowPair`（强制 `Q1 - Q2 >= 0.2 µL/min`）、`WindowObservation`、`PumpTransactionRecord`（对齐 5 阶段单调时标）、`CampaignProtocol`（不可变事前冻结协议及 `protocol_sha256()`）。
 - `gates.py`：跨度可行性门禁 `check_span_feasibility`（$D_{\max}-D_{\min} \ge 2\varepsilon + 2\sigma_{\text{win}} + u$）、基线稳态与漂移门禁 `check_baseline_ready`、连续窗口保持验收 `evaluate_hold_qualification`、与 [AGENTS.md](../../AGENTS.md) 优先级一致的分层配对 `compare_paired_win_ratio`。
 - `protocols.py`：极简插件协议 `CampaignController`、`ChangeDetector`、`BenchGateway`（真实台架适配器或离线 Mock 均可注入）。
-- `runners.py`：四套标准实验模板——
+- `runners.py`：标准实验模板包括
   - `run_sealed_scan` + `SealedScanOracle`：单次封存网格扫描（含反向来路迟滞核查）与方案 B 盲选预言机（低覆盖/失败尝试全记账）；
   - `run_isolated_restart`：孤立原流量停启及双向阶跃事件对齐采集；
   - `run_paired_closed_loop`：AB/BA 复位配对闭环对照（禁止跨补液、超漂移自动拦截、自动输出 Win Ratio）；
+  - `run_multi_arm_closed_loop`：按指定顺序轮换多臂，复用基线与验停流程，保留复位、超时、不可比和未执行记录；以主动达标、确认停启、额外纠偏和最终油水比逐级比较。
   - `run_long_horizon_watch`：数小时连续监控（遮挡/低覆盖自动静默保持、可插拔变点检测、结束强核验停泵）。
 - `bundle.py`：`write_campaign_bundle` 生成拒绝覆盖的不可变审计包（`protocol.json`、`result.json`、`manifest.json`，绑定 `git_sha`、视觉模型与物理标定 SHA256）。
+- `chapter3_controllers.py`：本片整定 PI、冻结模型 MPC、稀疏自适应 MPC 和普通在线 MPC。离线归档曲线对照通过 `tools/benchmark_chapter3_local_mpc.py` 执行，真实设备只使用通过本片独立验证的参数与观测。
+- 用于有时间漂移的实机预演时，可在协议的 `metadata.chapter3` 中设置 `record_baseline_drift=true`。各臂使用复位后的实测基线，继续采集并保留探索性结果。基线差超限的配对在正式胜负中标记不可比。
+
+## sjr1 离线验证与实机接口
+
+- `decoupled_controller.py` 接受同一芯片、同测量口径的合格 `calibration_nodes`。落点按达标概率、路径停启数和油水比排序。每次确认动作后用新观测重规划，目标带内保持。该控制器是稳态模型与事件触发对照，动态辨识配对使用既有的 `paired_mpc` 路径。
+- 调用方可传入 `TargetAuthority`，登记当前芯片已确认的尺寸带和带有尺寸证据的安全流量点。尺寸带之外须有安全网格上的有界可达路径，否则保持并记录 `out_of_domain_rejected`。安全流量点约束计划路径，每次启步和回执登记请求、编码、读回及计量参数。
+- `ReplayFrameBenchGateway` 可显式接收已完成整套光学复核的归档区间，用于离线控制器诊断。几何门禁与遮挡注入仍先于光学测量，结果继续使用条件等效直径。
+- `LiveOrchestratorGateway` 从 `SystemSnapshot.pump_state` 读取回读参数，从 `recognition` 读取源帧及测量质量。保留窗口以预期轮询数计算覆盖，跨窗去重并排除当前动作前的尺寸样本。可用油水体积由调用方传入。
+- 实机调用方需在独占控制会话内注入 `flow_executor(q1, q2, kind=...)`。回执给出实际回读及停泵发起、停泵确认、写入确认、重启发起和运行确认的单调时标。退出通过编排器 `stop()` 并读取验停状态。桌面编排器目前未注册此网关作为控制入口。
+- 视觉候选消融可用 `tools/benchmark_sjr1_route1_v2.py --candidate-ablation OUTPUT_JSON` 执行。主动标定回放支持 `tools/benchmark_sjr1_decoupled_mpc.py --start-oil 50 --output OUTPUT_JSON`。固定扫档、仅私库主动选档、公库质量和质量加历史尺寸四组共用稳态预测模型的基础形式、预算和验收口径。

@@ -71,7 +71,8 @@ def load_yolo_bundle(path: Path, *, flow_direction: str | None = None):
 
     os.environ.setdefault("YOLO_AUTOINSTALL", "false")
     os.environ["YOLO_OFFLINE"] = "true"
-    os.environ.setdefault("YOLO_CONFIG_DIR", str(ensure_user_subdir("recognition/runtime")))
+    if "YOLO_CONFIG_DIR" not in os.environ:
+        os.environ["YOLO_CONFIG_DIR"] = str(ensure_user_subdir("recognition/runtime"))
     from ultralytics import YOLO, settings
 
     settings.update({name: False for name in ("sync", "hub") if name in settings})

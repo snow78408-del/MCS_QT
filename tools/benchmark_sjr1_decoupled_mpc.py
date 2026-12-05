@@ -59,12 +59,24 @@ from tools.benchmark_target_range import START_FLOW, band_width, merge_bands
 DEFAULT_COHORT = Path(r"E:\MCS_QT_Data\analysis\quality_calibration_20261128_v1\cohort.json")
 DEFAULT_EXPERIMENTS = Path(r"E:\MCS_QT_Data\experiments")
 
+_PRIVATE_PHYSICS_ARM = {
+    "family": "decoupled",
+    "slope_mean": DEFAULT_PHYSICS_SLOPE_MEAN,
+    "slope_sd": DEFAULT_PHYSICS_SLOPE_SD,
+    "explore_size": False,
+    "explore_quality": False,
+    "target_size": False,
+    "target_quality_mode": "floor_gate",
+}
+
 ARM_SPECS: dict[str, dict[str, Any]] = {
     "fixed_private": {"family": "baseline"},
     "local": {"family": "baseline"},
     "shared_size": {"family": "baseline"},
     "shared_quality_only": {"family": "baseline"},
     "shared_size_quality": {"family": "baseline"},
+    "decoupled_phys_fixed": {**_PRIVATE_PHYSICS_ARM, "fixed_exploration": True},
+    "decoupled_phys_private": _PRIVATE_PHYSICS_ARM,
     "decoupled_uk0_local_tgt": {
         "family": "decoupled",
         "slope_mean": 0.0,
@@ -114,13 +126,14 @@ def _replay_one(
     budget: int,
     grid: tuple[tuple[float, float], ...],
     reserved: tuple[float, float],
+    start_flow: tuple[float, float] = START_FLOW,
 ) -> dict[str, Any]:
     rows = {tuple(r["flow"]): r for r in chip["attempts"] if tuple(r["flow"]) in grid}
-    anchor = rows.get(START_FLOW)
     records = {flow: SteadyNode(**row["node"]) for flow, row in rows.items() if row["state"] == "usable"}
     reference = band_width(merge_bands([b for n in records.values() if (b := evidence_band(n, tol))]))
-    if START_FLOW not in records:
+    if start_flow not in records:
         return {"start_ok": False, "reference_um": reference, "steps": []}
+    start_node = records[start_flow]
 
     spec = ARM_SPECS[arm]
     raw_quality = quality_profiles(histories, tol, grid)
@@ -128,7 +141,7 @@ def _replay_one(
     if spec["family"] == "baseline":
         use_size = arm in ("shared_size", "shared_size_quality")
         use_qual = arm in ("shared_quality_only", "shared_size_quality")
-        explore_belief = initial_belief(records[START_FLOW], grid, historical_shapes if use_size else None)
+        explore_belief = initial_belief(start_node, grid, historical_shapes if use_size else None)
         target_belief = explore_belief
         explore_quality = raw_quality if use_qual else np.ones(len(grid))
         target_quality = explore_quality
@@ -136,31 +149,31 @@ def _replay_one(
     else:
         if spec.get("explore_stationary"):
             explore_belief = initial_belief(
-                records[START_FLOW], grid, historical_shapes if spec["explore_size"] else None
+                start_node, grid, historical_shapes if spec["explore_size"] else None
             )
         else:
             explore_belief = physics_trend_belief(
-                records[START_FLOW],
+                start_node,
                 grid,
                 historical_shapes if spec["explore_size"] else None,
                 slope_prior_mean=spec["slope_mean"],
                 slope_prior_sd=spec["slope_sd"],
             )
         target_belief = physics_trend_belief(
-            records[START_FLOW],
+            start_node,
             grid,
             historical_shapes if spec["target_size"] else None,
             slope_prior_mean=spec["slope_mean"],
             slope_prior_sd=spec["slope_sd"],
         )
         explore_quality = raw_quality if spec["explore_quality"] else np.ones(len(grid))
-        target_quality = raw_quality
+        target_quality = explore_quality
         target_mode = spec["target_quality_mode"]
 
-    current = grid.index(START_FLOW)
+    current = grid.index(start_flow)
     reserved_index = grid.index(reserved)
     remaining = set(range(len(grid))) - {current, reserved_index}
-    admitted = [records[START_FLOW]]
+    admitted = [start_node]
     steps: list[dict[str, Any]] = []
     censored = False
 
@@ -169,8 +182,8 @@ def _replay_one(
         if number > 1 and not censored:
             eligible = [i for i in sorted(remaining) if within_step(grid[current], grid[i], MAX_STEP)]
             if eligible:
-                if arm == "fixed_private":
-                    choice = min(eligible, key=lambda i: (abs(grid[i][0] - START_FLOW[0]), grid[i][0]))
+                if arm == "fixed_private" or spec.get("fixed_exploration"):
+                    choice = min(eligible, key=lambda i: (abs(grid[i][0] - start_flow[0]), grid[i][0]))
                 else:
                     # Compatible range_scores call on sub-grid
                     scores = range_scores(explore_belief, known, eligible, explore_quality, tol)
@@ -196,7 +209,7 @@ def _replay_one(
                 censored = True
                 action = None
         else:
-            action = {"flow": list(START_FLOW), "status": "usable"} if number == 1 else None
+            action = {"flow": list(start_flow), "status": "usable"} if number == 1 else None
 
         known = merge_bands([b for n in admitted if (b := evidence_band(n, tol))])
         options_1step = (
@@ -232,6 +245,7 @@ def _replay_one(
                         current,
                         quality_mode=target_mode,
                         quality_floor=DEFAULT_TARGET_QUALITY_FLOOR,
+                        max_step_ul_min=MAX_STEP,
                     )
                     proposed = grid[idx] if idx is not None else None
                     observed = diameter(records[proposed], WIDTH) if proposed in records else None
@@ -270,7 +284,9 @@ def _replay_one(
     return {"start_ok": True, "reference_um": reference, "steps": steps}
 
 
-def benchmark_21case_cohort(cohort: dict[str, Any], *, budget: int = 3) -> dict[str, Any]:
+def benchmark_21case_cohort(
+    cohort: dict[str, Any], *, budget: int = 3, start_flow: tuple[float, float] = START_FLOW,
+) -> dict[str, Any]:
     chips = cohort["chips"]
     shapes = {}
     for chip in chips:
@@ -287,12 +303,14 @@ def benchmark_21case_cohort(cohort: dict[str, Any], *, budget: int = 3) -> dict[
             by_chip_b3: dict[str, dict[str, dict[str, int]]] = defaultdict(
                 lambda: {a: {"checks": 0, "joint_1step": 0, "joint_2step": 0} for a in ARM_SPECS}
             )
-            for r_oil in (30, 50, 60, 70):
-                (reserved,) = [q for q in grid if round(q[0]) == r_oil]
+            for reserved in (q for q in grid if 30.0 <= q[0] <= 70.5 and q != start_flow):
                 for chip in chips:
                     others = [h for h in chips if h["chip"] != chip["chip"] and h["donor_eligible"]]
                     ref = TransitionReference([sh for name, sh in shapes.items() if name != chip["chip"]])
-                    runs = {a: _replay_one(chip, ref, others, a, tol, budget, grid, reserved) for a in ARM_SPECS}
+                    runs = {
+                        a: _replay_one(chip, ref, others, a, tol, budget, grid, reserved, start_flow)
+                        for a in ARM_SPECS
+                    }
                     if not runs["local"]["start_ok"]:
                         continue
                     for arm, run in runs.items():
@@ -357,7 +375,9 @@ def benchmark_21case_cohort(cohort: dict[str, Any], *, budget: int = 3) -> dict[
     return summaries
 
 
-def benchmark_15case_six_window_hold(cohort: dict[str, Any], experiments_root: Path) -> dict[str, Any]:
+def benchmark_15case_six_window_hold(
+    cohort: dict[str, Any], experiments_root: Path, *, start_flow: tuple[float, float] = START_FLOW,
+) -> dict[str, Any]:
     """Run the strict 15-case 6-window-hold benchmark comparing baselines vs decoupled arms."""
     donors = {}
     for chip in cohort["chips"]:
@@ -366,10 +386,13 @@ def benchmark_15case_six_window_hold(cohort: dict[str, Any], experiments_root: P
             donors[chip["chip"]] = HistoricalShape(eligible)
 
     hold_arms = (
+        "fixed_private",
         "local",
         "shared_size",
         "shared_quality_only",
         "shared_size_quality",
+        "decoupled_phys_fixed",
+        "decoupled_phys_private",
         "decoupled_uk0_local_tgt",
         "decoupled_phys_local_tgt",
         "decoupled_phys_size_tgt",
@@ -377,26 +400,26 @@ def benchmark_15case_six_window_hold(cohort: dict[str, Any], experiments_root: P
     )
     cases: list[dict[str, Any]] = []
     grid = COMMON_GRID
-    anchor = grid.index(START_FLOW)
+    anchor = grid.index(start_flow)
 
     for chip in cohort["chips"]:
         name = chip["chip"]
         rows = {tuple(r["flow"]): r for r in chip["attempts"]}
         windows, _ = validation_windows(experiments_root, name)
-        if rows.get(START_FLOW, {}).get("state") != "usable" or START_FLOW not in windows:
+        if rows.get(start_flow, {}).get("state") != "usable" or start_flow not in windows:
             continue
         others = [other for other in cohort["chips"] if other["donor_eligible"] and other["chip"] != name]
         reference = TransitionReference([shape for group, shape in donors.items() if group != name])
         raw_quality = quality_profiles(others, HOLD_TOLERANCE, grid)
 
-        for held in combinations([q for q in grid if q != START_FLOW], 2):
+        for held in combinations([q for q in grid if q != start_flow], 2):
             targets = {}
             for flow in held:
                 if rows.get(flow, {}).get("state") != "usable" or flow not in windows:
                     continue
                 val = median(windows[flow])
                 if within_hold(windows[flow], val, HOLD_TOLERANCE * val) and not within_hold(
-                    windows[START_FLOW], val, HOLD_TOLERANCE * val
+                    windows[start_flow], val, HOLD_TOLERANCE * val
                 ):
                     targets[flow] = val
             if not targets:
@@ -404,7 +427,7 @@ def benchmark_15case_six_window_hold(cohort: dict[str, Any], experiments_root: P
 
             for arm in hold_arms:
                 spec = ARM_SPECS[arm]
-                start_node = SteadyNode(**rows[START_FLOW]["node"])
+                start_node = SteadyNode(**rows[start_flow]["node"])
                 if spec["family"] == "baseline":
                     share_size = arm in ("shared_size", "shared_size_quality")
                     share_qual = arm in ("shared_quality_only", "shared_size_quality")
@@ -431,12 +454,12 @@ def benchmark_15case_six_window_hold(cohort: dict[str, Any], experiments_root: P
                         slope_prior_sd=spec["slope_sd"],
                     )
                     exp_qual = raw_quality if spec["explore_quality"] else np.ones(len(grid))
-                    tgt_qual = raw_quality
+                    tgt_qual = exp_qual
 
                 current = anchor
                 potential = {i for i, q in enumerate(grid) if q not in held and i != anchor}
-                actions = [START_FLOW]
-                measured = [START_FLOW]
+                actions = [start_flow]
+                measured = [start_flow]
                 blocked = False
 
                 for budget in HOLD_BUDGETS:
@@ -446,7 +469,10 @@ def benchmark_15case_six_window_hold(cohort: dict[str, Any], experiments_root: P
                             known = merge_bands(
                                 [b for q in measured if (b := stable_evidence_band(windows.get(q, ()), HOLD_TOLERANCE))]
                             )
-                            choice = legal[int(np.argmax(range_scores(exp_belief, known, legal, exp_qual, HOLD_TOLERANCE)))]
+                            if arm == "fixed_private" or spec.get("fixed_exploration"):
+                                choice = min(legal, key=lambda i: (abs(grid[i][0] - start_flow[0]), grid[i][0]))
+                            else:
+                                choice = legal[int(np.argmax(range_scores(exp_belief, known, legal, exp_qual, HOLD_TOLERANCE)))]
                             flow = grid[choice]
                             rec = rows.get(flow, {})
                             status = rec.get("state", "archive_missing")
@@ -472,10 +498,10 @@ def benchmark_15case_six_window_hold(cohort: dict[str, Any], experiments_root: P
                         "full_unmeasured_grid": [q for q in grid if q not in attempted],
                     }
                     for flow, target in targets.items():
-                        if not within_step(START_FLOW, flow, MAX_STEP):
+                        if not within_step(start_flow, flow, MAX_STEP):
                             continue
                         for scope, settings in option_sets.items():
-                            cands = [grid.index(q) for q in settings if within_step(START_FLOW, q, MAX_STEP)]
+                            cands = [grid.index(q) for q in settings if within_step(start_flow, q, MAX_STEP)]
                             if blocked or not cands:
                                 selected = None
                             elif spec["family"] == "baseline":
@@ -492,6 +518,7 @@ def benchmark_15case_six_window_hold(cohort: dict[str, Any], experiments_root: P
                                     anchor,
                                     quality_mode=spec["target_quality_mode"],
                                     quality_floor=DEFAULT_TARGET_QUALITY_FLOOR,
+                                    max_step_ul_min=MAX_STEP,
                                 )
                             proposed = grid[selected] if selected is not None else None
                             state = rows.get(proposed, {}).get("state", "archive_missing") if proposed else "not_run"
@@ -501,8 +528,11 @@ def benchmark_15case_six_window_hold(cohort: dict[str, Any], experiments_root: P
                             cases.append(
                                 {
                                     "chip": name,
+                                    "sealed_settings": held,
+                                    "target_flow": flow,
                                     "scope": scope,
                                     "budget": budget,
+                                    "calibration_attempts": len(actions),
                                     "arm": arm,
                                     "offered": offered,
                                     "first_move_held": hit,
@@ -514,6 +544,11 @@ def benchmark_15case_six_window_hold(cohort: dict[str, Any], experiments_root: P
     summary_rows: dict[str, Any] = {}
     for scope in ("sealed_pair", "full_unmeasured_grid"):
         summary_rows[scope] = {}
+        first_qualified: dict[tuple, int] = {}
+        for row in cases:
+            if row["scope"] == scope and row["joint"]:
+                key = row["arm"], row["chip"], row["sealed_settings"], row["target_flow"]
+                first_qualified[key] = min(first_qualified.get(key, math.inf), row["calibration_attempts"])
         for budget in HOLD_BUDGETS:
             bkey = f"budget_{budget}"
             summary_rows[scope][bkey] = {}
@@ -526,6 +561,9 @@ def benchmark_15case_six_window_hold(cohort: dict[str, Any], experiments_root: P
                     "offered": sum(r["offered"] for r in grp),
                     "first_move_held": sum(r["first_move_held"] for r in grp),
                     "offered_and_held": sum(r["joint"] for r in grp),
+                    "qualified_by_budget": sum(
+                        1 for key, attempts in first_qualified.items() if key[0] == arm and attempts <= budget
+                    ),
                     "mean_hit_oil_water_ratio": mean(ratios) if ratios else None,
                 }
     return summary_rows
@@ -536,16 +574,19 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--cohort", type=Path, default=DEFAULT_COHORT)
     parser.add_argument("--experiments", type=Path, default=DEFAULT_EXPERIMENTS)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--start-oil", type=int, choices=(40, 50), default=40)
     args = parser.parse_args(argv)
 
     cohort = read(args.cohort)
+    start_flow = next(q for q in COMMON_GRID if round(q[0]) == args.start_oil)
     report = {
         "schema": "sjr1-decoupled-physics-trend-mpc-benchmark-v1",
         "hardware_operations": 0,
+        "start_flow": start_flow,
         "cohort_path": str(args.cohort),
         "cohort_sha256": sha256(args.cohort),
-        "benchmark_21case_center_hit": benchmark_21case_cohort(cohort, budget=3),
-        "benchmark_15case_six_window_hold": benchmark_15case_six_window_hold(cohort, args.experiments),
+        "benchmark_21case_center_hit": benchmark_21case_cohort(cohort, budget=3, start_flow=start_flow),
+        "benchmark_15case_six_window_hold": benchmark_15case_six_window_hold(cohort, args.experiments, start_flow=start_flow),
     }
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")

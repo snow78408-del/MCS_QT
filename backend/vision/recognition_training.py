@@ -60,7 +60,7 @@ def train(plan_path: Path, output: Path, *, test_group: str, initialization: Pat
     from .model_bundle import DinoEncoder
     from .model_review import dino_candidate_crops, dino_candidate_features
     from .recognition_preprocess import model_view
-    from .yolo_recognition import axial_yolo_image
+    from .yolo_recognition import axial_yolo_input
 
     output.mkdir(parents=True, exist_ok=False)
     protocol = dict(schema='recognition-training-run-v1', plan_sha256=digest(plan_path),
@@ -85,10 +85,15 @@ def train(plan_path: Path, output: Path, *, test_group: str, initialization: Pat
         for row in items:
             gray = load_view(row)
             image = output / 'data/images' / split / (row['research_id'] + '.png')
-            if not cv2.imwrite(str(image), axial_yolo_image(gray)):
+            model_image, transform = axial_yolo_input(gray, return_transform=True)
+            if not cv2.imwrite(str(image), model_image):
                 raise OSError('Cannot save source-bound training image')
-            lines = [f'0 {(a+b)/2/gray.shape[1]:.10f} 0.5 {(b-a)/gray.shape[1]:.10f} 1.0'
-                     for a, b in row['references']]
+            model_height, model_width = model_image.shape[:2]
+            top, bottom = transform.content_rows
+            lines = [f'0 {(left+right)/2/model_width:.10f} {(top+bottom)/2/model_height:.10f} '
+                     f'{(right-left)/model_width:.10f} {(bottom-top)/model_height:.10f}'
+                     for left, right in ((transform.forward_x(start), transform.forward_x(end))
+                                         for start, end in row['references'])]
             (output / 'data/labels' / split / (row['research_id'] + '.txt')).write_text('\n'.join(lines), encoding='utf-8')
             if split != 'train':
                 continue

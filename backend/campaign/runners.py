@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import math
-from typing import Any, Sequence
+from itertools import combinations
+from typing import Any, Mapping, Sequence
 
+from . import chapter3_runtime as chapter3
 from .gates import (
     check_baseline_ready,
     check_steady_windows,
@@ -345,20 +347,27 @@ def _run_single_closed_loop_arm(
     controller: CampaignController,
     *,
     reference_baseline_um: float | None,
+    chapter3_timing: chapter3.Chapter3Timing | None = None,
+    reset_verified_s: float | None = None,
 ) -> dict[str, Any]:
     max_windows = max(protocol.hold_windows, int(math.ceil(protocol.max_acquisition_s / protocol.window_period_s)))
-    baseline_windows = _collect_windows(gateway, protocol.hold_windows)
-    baseline = check_baseline_ready(
-        baseline_windows,
-        required_windows=protocol.hold_windows,
-        min_coverage=protocol.min_window_coverage,
-        expected_flow=protocol.baseline_flow,
-        reference_um=reference_baseline_um,
-        max_drift_um=protocol.max_baseline_drift_um,
-        max_spread_um=protocol.max_steady_spread_um,
-        max_trend_um=protocol.max_steady_trend_um,
-        max_gap_s=protocol.max_window_gap_s,
-    )
+    if chapter3_timing is not None:
+        baseline_windows, baseline = chapter3.collect_baseline(
+            gateway, protocol, chapter3_timing, reference_baseline_um, reset_verified_s,
+        )
+    else:
+        baseline_windows = _collect_windows(gateway, protocol.hold_windows)
+        baseline = check_baseline_ready(
+            baseline_windows,
+            required_windows=protocol.hold_windows,
+            min_coverage=protocol.min_window_coverage,
+            expected_flow=protocol.baseline_flow,
+            reference_um=reference_baseline_um,
+            max_drift_um=protocol.max_baseline_drift_um,
+            max_spread_um=protocol.max_steady_spread_um,
+            max_trend_um=protocol.max_steady_trend_um,
+            max_gap_s=protocol.max_window_gap_s,
+        )
     if not baseline["ready"]:
         return {
             "arm": controller.name,
@@ -373,20 +382,32 @@ def _run_single_closed_loop_arm(
             "final_q1_q2_ratio": gateway.current_flow().ratio,
             "windows": [w.to_dict() for w in baseline_windows],
             "transactions": [],
+            "decisions": [],
         }
 
     baseline_um = float(baseline["baseline_median_um"])
+    baseline_metrology = baseline_windows[-1].metrology
+    if any(window.metrology != baseline_metrology for window in baseline_windows):
+        raise ValueError("Inconsistent metrology across baseline windows")
     start_out_of_band = abs(baseline_um - protocol.target_diameter_um) > protocol.tolerance_um
     controller.reset(
         {
             "protocol": protocol.to_dict(),
             "baseline_um": baseline_um,
+            "baseline_metrology": baseline_metrology,
             "baseline_flow": gateway.current_flow().to_dict(),
         }
     )
 
+    if chapter3_timing is not None:
+        result = chapter3.run_timeline(gateway, protocol, controller, chapter3_timing,
+                                       baseline_windows[-1].source_end_s)
+        return {"arm": controller.name, "baseline": baseline, "start_out_of_band": start_out_of_band,
+                "baseline_windows": [w.to_dict() for w in baseline_windows], **result}
+
     windows: list[WindowObservation] = []
     transactions: list[PumpTransactionRecord] = []
+    decisions: list[dict[str, Any]] = []
     t_start: float | None = None
     status = "timed_out"
     achieved_and_held = False
@@ -420,6 +441,14 @@ def _run_single_closed_loop_arm(
         if not obs.is_valid(protocol.min_window_coverage):
             continue
         action = controller.propose(obs, windows, transactions)
+        decisions.append({
+            "window_index": obs.window_index,
+            "epoch": obs.epoch,
+            "kind": action.kind,
+            "reason": action.reason,
+            "target_flow": action.target_flow.to_dict() if action.target_flow is not None else None,
+            "predicted_diameter_um": action.predicted_diameter_um,
+        })
         if action.kind == "safe_stop":
             status = f"controller_safe_stop:{action.reason}"
             break
@@ -444,6 +473,7 @@ def _run_single_closed_loop_arm(
     feedback_corrections = sum(1 for t in transactions if t.ok and t.kind == "feedback_correction")
     return {
         "arm": controller.name,
+        "decisions": decisions,
         "entered_closed_loop": True,
         "status": status,
         "baseline": baseline,
@@ -533,6 +563,112 @@ def run_paired_closed_loop(
         "arms": results,
         "reset_transactions": reset_transactions,
         "win_ratio": comparison,
+        "stop": stop_record,
+    }
+
+
+def run_multi_arm_closed_loop(
+    gateway: BenchGateway,
+    protocol: CampaignProtocol,
+    arms: Mapping[str, CampaignController],
+    *,
+    order: Sequence[str] | None = None,
+    time_threshold_s: float = 20.0,
+    ratio_threshold: float = 0.10,
+) -> dict[str, Any]:
+    """Rotate named arms on one baseline and apply the Chapter 3 outcome hierarchy."""
+    run_order = tuple(arms) if order is None else tuple(order)
+    if len(arms) < 2 or len(run_order) != len(arms) or set(run_order) != set(arms):
+        raise ValueError("order must be a permutation of at least two arms")
+    timing = chapter3.Chapter3Timing.from_protocol(protocol)
+    results = {name: {"arm": name, "status": "not_run", "entered_closed_loop": False,
+                      "active_arrival_proven": False} for name in run_order}
+    reset_transactions = []
+    aborted_reason = None
+    reference = None
+    active_name = run_order[0]
+    campaign_oil_start = None
+    campaign_oil_end = None
+    try:
+        campaign_oil_start = gateway.remaining_volume_ul()[0]
+        for index, active_name in enumerate(run_order):
+            if not chapter3.reserve_ok(gateway, protocol):
+                aborted_reason = "aborted_low_reserve_before_reset"
+                results[active_name]["status"] = aborted_reason
+                break
+            before = gateway.current_flow()
+            requested = protocol.baseline_flow
+            encoded = chapter3.request_encoding(requested, before, protocol, max_step=None)
+            reset_end = None
+            if index or not before.matches(encoded):
+                tx = gateway.apply_flow(requested, kind="baseline_reset")
+                reset_transactions.append({"for_arm": active_name, **chapter3.transaction_evidence(tx, None)})
+                error = chapter3.transaction_error(tx, requested, encoded, before, protocol, max_step=None,
+                                                   max_duration_s=timing.max_transaction_s)
+                if error is not None:
+                    aborted_reason = f"baseline_reset_failed:{error}"
+                    results[active_name]["status"] = aborted_reason
+                    break
+                reset_end = tx.run_verified_s
+            arm_result = _run_single_closed_loop_arm(
+                gateway, protocol, arms[active_name], reference_baseline_um=reference,
+                chapter3_timing=timing, reset_verified_s=reset_end,
+            )
+            results[active_name] = {**arm_result, "arm": active_name}
+            if not arm_result["entered_closed_loop"] or arm_result.get("safety_abort"):
+                aborted_reason = arm_result["status"]
+                break
+            if index == 0:
+                reference = arm_result["baseline"]["baseline_median_um"]
+        campaign_oil_end = gateway.remaining_volume_ul()[0]
+    except Exception as exc:
+        aborted_reason = f"campaign_error:{type(exc).__name__}:{exc}"
+        results[active_name]["status"] = aborted_reason
+    finally:
+        try:
+            stop_record = gateway.verify_stop()
+        except Exception as exc:
+            stop_record = {"verified": False, "reason": str(exc)}
+
+    stop_verified = _stop_is_verified(stop_record)
+    comparable = stop_verified and aborted_reason is None and all(
+        result["entered_closed_loop"] for result in results.values()
+    )
+    all_arms_comparable = comparable
+    comparisons = []
+    for name_a, name_b in combinations(run_order, 2):
+        a, b = results[name_a], results[name_b]
+        result = compare_paired_win_ratio(
+            name_a, a, name_b, b, time_threshold_s=time_threshold_s,
+            ratio_threshold=ratio_threshold, chapter3=True,
+        )
+        baseline_a = a.get("baseline", {}).get("baseline_median_um")
+        baseline_b = b.get("baseline", {}).get("baseline_median_um")
+        pair_drift = None if baseline_a is None or baseline_b is None else abs(baseline_a - baseline_b)
+        if not comparable:
+            result = {"winner": "incomparable", "decided_at_tier": 0,
+                      "criterion": aborted_reason or "stop_unverified"}
+        elif timing.record_baseline_drift and pair_drift is not None and pair_drift > protocol.max_baseline_drift_um:
+            all_arms_comparable = False
+            result = {"winner": "incomparable", "decided_at_tier": 0, "criterion": "baseline_drift_recorded",
+                      "exploratory_result": result}
+        time_a, time_b = a.get("time_to_confirmed_hold_s"), b.get("time_to_confirmed_hold_s")
+        comparisons.append({"arm_a": name_a, "arm_b": name_b, **result,
+                            "baseline_difference_um": pair_drift,
+                            "hold_time_difference_s": None if time_a is None or time_b is None else time_b - time_a,
+                            "hold_time_threshold_s": time_threshold_s})
+    return {
+        "mode": "multi_arm_closed_loop",
+        "completed": stop_verified and aborted_reason is None,
+        "stop_verified": stop_verified,
+        "comparable": all_arms_comparable,
+        "execution_order": list(run_order),
+        "arms": results,
+        "reset_transactions": reset_transactions,
+        "pairwise_win_ratio": comparisons,
+        "cumulative_oil_ul": None if campaign_oil_start is None or campaign_oil_end is None
+        else max(0.0, campaign_oil_start - campaign_oil_end),
+        "aborted_reason": aborted_reason,
         "stop": stop_record,
     }
 

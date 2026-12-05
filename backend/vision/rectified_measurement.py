@@ -25,6 +25,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field, fields
+from copy import deepcopy
+from itertools import combinations
+from typing import Sequence
 import math
 import hashlib
 
@@ -63,7 +66,8 @@ DUCT_GEOMETRY_TOLERANCE = 0.10
 逐帧之间有几个百分点的自然波动（实测同一场景 39–41 px）。2% 会把正常帧判成几何不一致。
 10% 仍然拦得住 2026-09-21 的现场错误（28.99 px 对 41 px，差 29%）。"""
 
-MID_OFFSET_TOLERANCE_PX = 6.0
+MID_OFFSET_TOLERANCE_PX = 2.0
+MID_OFFSET_TOLERANCE_FRACTION = 0.07
 """复用几何与当前画面中线位置的允许绝对偏差（像素）。"""
 
 TRACE_SUMMARY_KEYS = (
@@ -450,6 +454,221 @@ def _estimate_in_area(frame: np.ndarray, rows: tuple[int, int], columns: tuple[i
     }
 
 
+def wall_offset_risky(dy_px: float, span_px: float, *, absolute_limit: float = MID_OFFSET_TOLERANCE_PX) -> bool:
+    return abs(dy_px) >= absolute_limit or abs(dy_px) / span_px >= MID_OFFSET_TOLERANCE_FRACTION
+
+
+def _fit_wall_offsets(candidates: list[tuple[int, float]], segment_xs: np.ndarray) -> dict | None:
+    if len(candidates) < 5:
+        return None
+    segments, offsets = zip(*candidates, strict=True)
+    x = segment_xs[list(segments)]
+    y = np.asarray(offsets)
+    best = None
+    for first, last in combinations(range(len(x)), 2):
+        slope = (y[last] - y[first]) / (x[last] - x[first])
+        residual = np.abs(y - (y[first] + slope * (x - x[first])))
+        inliers = np.flatnonzero(residual <= .85)
+        errors = residual[inliers]
+        rank = (-len(inliers), float(errors.max()), float(errors.mean()))
+        if best is None or rank < best[0]:
+            best = rank, inliers
+    assert best is not None
+    inliers = best[1]
+    used = [segments[i] for i in inliers]
+    if len(used) < 5 or max(used) - min(used) < 4:
+        return None
+    inlier_x, inlier_y = x[inliers], y[inliers]
+    x_mean = float(inlier_x.mean())
+    y_mean = float(inlier_y.mean())
+    dx = inlier_x - x_mean
+    slope = float(dx @ (inlier_y - y_mean) / (dx @ dx))
+    residual = float(np.max(np.abs(inlier_y - (y_mean + slope * dx))))
+    if residual > .90:
+        return None
+    return dict(dy_mid_px=float(y_mean + slope * (segment_xs.mean() - x_mean)), slope=slope,
+                inlier_segments=used, max_residual_px=residual, inlier_shifts_px=inlier_y.tolist())
+
+
+def precheck_wall_centering(
+    frames: Sequence[np.ndarray], walls: list[dict[str, float]], *,
+    auto_center: bool = False, max_auto_shift_px: float = 5.0, radius: int = 8,
+    expected_span_px_range: tuple[float, float] | None = None,
+) -> dict:
+    """Qualify registered geometry and optionally correct its vertical translation."""
+    if (not frames or len({frame.shape for frame in frames}) != 1
+            or any(frame.ndim != 2 or not np.isfinite(frame).all() for frame in frames)
+            or type(radius) is not int or not 3 <= radius <= 16
+            or type(auto_center) is not bool or not math.isfinite(max_auto_shift_px)
+            or not 0 < max_auto_shift_px <= radius):
+        raise ValueError("Fixed finite grayscale frames and a bounded shift search are required")
+    height, width = frames[0].shape
+    span = None
+    if len(walls) == 2:
+        ys = sorted(_line_y_at(walls, (width - 1) / 2, width, height))
+        slope = _tilt_ratio(walls, width, height)
+        if len(ys) == 2 and slope is not None:
+            span = (ys[1] - ys[0]) / math.hypot(1., slope)
+    result = dict(status="wall_evidence_unresolved", feedback_allowed=False, frame_count=len(frames),
+                  original_walls=deepcopy(walls), effective_walls=deepcopy(walls), suggested_walls=None,
+                  dy_px=None, dy_fraction=None, confidence=0.0, wall_evidence_mode=None,
+                  span_px=span, auto_center=auto_center,
+                  max_auto_shift_px=max_auto_shift_px, alert_threshold_px=MID_OFFSET_TOLERANCE_PX,
+                  alert_threshold_fraction=MID_OFFSET_TOLERANCE_FRACTION)
+    if expected_span_px_range is not None:
+        lower, upper = expected_span_px_range
+        if not (0 < lower <= upper and math.isfinite(upper)):
+            raise ValueError("A finite positive expected span interval is required")
+    else:
+        lower, upper = 4., math.hypot(width, height)
+    if span is None or not lower <= span <= upper:
+        return dict(result, reason="span_outside_declared_range")
+    start = max(min(line['x1'], line['x2']) for line in walls) * width
+    end = min(max(line['x1'], line['x2']) for line in walls) * width
+    if end - start < 36:
+        return dict(result, reason="insufficient_axial_extent")
+    xs = np.linspace(start + .06 * (end - start), end - .06 * (end - start), 175, dtype=np.float32)
+    segment_xs = xs.reshape(7, 25).mean(axis=1, dtype=np.float64)
+    x_mid = float(segment_xs.mean())
+    offsets = np.arange(-radius - 2, radius + 3, .25, dtype=np.float32)
+    bases = np.sort(np.asarray([_line_y_at(walls, float(x), width, height) for x in xs], np.float32).T, axis=0)
+    sample_x = np.broadcast_to(xs, (len(offsets), len(xs))).copy()
+    if (bases.min() + offsets[0] < 0 or bases.max() + offsets[-1] > height - 1
+            or sample_x.min() < 0 or sample_x.max() > width - 1):
+        return dict(result, reason="search_band_outside_sensor")
+
+    def paired_shift(profiles: list[np.ndarray], mode: str) -> tuple[dict | None, list[dict]]:
+        inspected = []
+        fits = []
+        for polarity, profile in zip((-1, 1), profiles, strict=True):
+            if mode == "dark_trough_pair":
+                score = np.minimum(profile[:-16], profile[16:]) - profile[8:-8]
+                locations = offsets[8:-8]
+                threshold = 7.
+            else:
+                # The paired step has opposite polarity at the upper and lower walls.
+                score = polarity * (profile[6:] - profile[:-6])
+                locations = offsets[3:-3]
+                threshold = 2.5  # DN over the 1.5 px step baseline.
+            candidates = []
+            peaks = []
+            for segment in range(7):
+                values = score[:, segment]
+                best = int(np.argmax(values))
+                peak = float(values[best])
+                shift = float(locations[best])
+                if mode == "signed_edge_polarity_pair" and peak >= threshold:
+                    # A sampled step can peak across several adjacent offsets.
+                    # Use the center of the flat top, avoiding a first-pixel bias.
+                    high = values >= .98 * peak
+                    adjacent = np.flatnonzero(np.diff(np.r_[False, high, False]))
+                    center_left, center_right = next((lo, hi) for lo, hi in adjacent.reshape(-1, 2)
+                                                     if lo <= best < hi)
+                    shift = float((locations[center_left] + locations[center_right - 1]) / 2.)
+                competitors = values[np.abs(locations - shift) >= 1.75]
+                usable = abs(shift) < radius and peak >= threshold and (
+                    not len(competitors) or np.max(competitors) < .85 * peak)
+                if usable and mode == "signed_edge_polarity_pair":
+                    # Require the level change to persist on opposite shoulders.
+                    # An isolated bright reflection or dark streak has two edges
+                    # but returns to the same level beyond its other edge.
+                    center = int(round((shift - offsets[0]) / .25))
+                    before = profile[max(0, center - 10):center - 6, segment]
+                    after = profile[center + 7:center + 11, segment]
+                    usable = polarity * (float(np.median(after)) - float(np.median(before))) >= max(2., .55 * peak)
+                if usable:
+                    candidates.append((segment, shift))
+                peaks.append(dict(segment=segment, x_seg_px=float(segment_xs[segment]), dy_px=shift,
+                                  strength_dn=peak, segment_eligible=bool(usable)))
+            fit = _fit_wall_offsets(candidates, segment_xs)
+            fits.append(fit)
+            inspected.append(dict(polarity=polarity, peaks=peaks, line_fit=fit))
+        upper, lower = fits
+        if upper is None or lower is None:
+            return None, inspected
+        width_delta = abs(lower["dy_mid_px"] - upper["dy_mid_px"])
+        slopes = [fit["slope"] for fit in fits]
+        if (width_delta / span > .12 or max(map(abs, slopes)) > .015
+                or abs(slopes[0] - slopes[1]) > .015):
+            return None, inspected
+        segments = [fit["inlier_segments"] for fit in fits]
+        return dict(
+            dy_px=(upper["dy_mid_px"] + lower["dy_mid_px"]) / 2,
+            confidence=min(map(len, segments)) / 7,
+            paired_segments=sorted(set(segments[0]).intersection(segments[1])),
+            inlier_segments=segments, delta_span_px=width_delta, delta_span_fraction=width_delta / span,
+            wall_slope_deltas_px_per_px=slopes, max_line_residuals_px=[fit["max_residual_px"] for fit in fits],
+            per_wall_shifts_px=[fit["inlier_shifts_px"] for fit in fits],
+            per_wall_mid_offsets_px=[fit["dy_mid_px"] for fit in fits],
+            wall_evidence_mode=mode, x_mid_px=x_mid,
+        ), inspected
+
+    def estimate(images: Sequence[np.ndarray], correction: float = 0., mode: str | None = None
+                 ) -> tuple[dict | None, dict]:
+        if bases.min() + offsets[0] + correction < 0 or bases.max() + offsets[-1] + correction > height - 1:
+            return None, {}
+        scene = np.median(images, axis=0).astype(np.float32)
+        profiles = []
+        for base in bases:
+            transverse = cv2.remap(scene, sample_x, base[None, :] + offsets[:, None] + correction,
+                                   cv2.INTER_LINEAR)
+            profiles.append(np.median(transverse.reshape(len(offsets), 7, 25), axis=2))
+        diagnostics = {}
+        for name in (mode,) if mode else ("dark_trough_pair", "signed_edge_polarity_pair"):
+            found, measured = paired_shift(profiles, name)
+            diagnostics[name] = measured
+            if found is not None:
+                return found, diagnostics
+        return None, diagnostics
+
+    found, local_diagnostics = estimate(frames)
+    result["wall_peak_diagnostics"] = local_diagnostics
+    if found is None:
+        median_frame = np.median(frames, axis=0).astype(np.uint8)
+        coarse = verify_reused_walls(median_frame, walls, separation_tolerance_ratio=.10, tilt_tolerance=.015)
+        shift = coarse.get('dy_px')
+        if (shift is not None and coarse['separation_relative_delta'] <= .10 and coarse['tilt_delta'] <= .015
+                and coarse['current_frame_wall_slope_delta'] <= .015 and wall_offset_risky(shift, span)):
+            registered = sorted(_line_y_at(walls, (width - 1) / 2, width, height))
+            wall_shifts = [coarse['current_frame_upper_y_px'] - registered[0],
+                           coarse['current_frame_lower_y_px'] - registered[1]]
+            if all(value * shift > 0 for value in wall_shifts):
+                return dict(result, status="geometry_offset_unresolved", dy_px=shift, dy_fraction=shift / span,
+                            coarse_wall_shifts_px=wall_shifts, coarse_check=coarse,
+                            wall_evidence_mode="coarse_parallel_edges_warn_only",
+                            reason="coarse_parallel_edges_warn_only_no_rigid_wall_confirmation")
+        return dict(result, reason="no_consistent_rigid_wall_pair")
+    dy = found['dy_px']
+    fraction = dy / span
+    shifted = deepcopy(walls)
+    for wall in shifted:
+        for key in ('y1', 'y2'):
+            wall[key] += dy / height
+    fitted_walls = sorted(deepcopy(walls), key=lambda wall: _line_y_at([wall], x_mid, width, height)[0])
+    for wall, midpoint, slope in zip(fitted_walls, found["per_wall_mid_offsets_px"],
+                                     found["wall_slope_deltas_px_per_px"], strict=True):
+        for point in (1, 2):
+            wall[f'y{point}'] += (midpoint + slope * (wall[f'x{point}'] * width - x_mid)) / height
+    result.update(found, dy_fraction=fraction, suggested_walls=shifted, fitted_walls=fitted_walls)
+    if not wall_offset_risky(dy, span):
+        return dict(result, status="centered", feedback_allowed=True)
+    result.update(status="geometry_offset_unresolved", reason="offset_requires_review")
+    def can_translate(check: dict) -> bool:
+        slopes = check["wall_slope_deltas_px_per_px"]
+        return (check["confidence"] >= 6 / 7 and check["delta_span_fraction"] <= .10
+                and max(map(abs, slopes)) <= .012 and abs(slopes[0] - slopes[1]) <= .012)
+
+    if auto_center and len(frames) >= 4 and abs(dy) <= max_auto_shift_px and can_translate(found):
+        checks = [estimate(subset, dy, found["wall_evidence_mode"])[0] for subset in (frames[::2], frames[1::2])]
+        result['recheck'] = checks
+        residual_limit = min(1., MID_OFFSET_TOLERANCE_FRACTION * span * .8)
+        if all(check is not None and can_translate(check)
+               and abs(check['dy_px']) <= residual_limit for check in checks):
+            return dict(result, status="auto_centered", reason="split_frame_recheck_passed",
+                        feedback_allowed=True, effective_walls=shifted)
+    return result
+
+
 def verify_reused_walls(
     frame: np.ndarray,
     wall_lines: list[dict[str, float]],
@@ -560,7 +779,7 @@ def verify_reused_walls(
         reasons.append(f"间距不符（相对差 {separation_ratio:.3f}）")
     if tilt_delta > tilt_tolerance:
         reasons.append(f"倾角不符（差 {tilt_delta:.4f}）")
-    if mid_offset > mid_offset_tolerance_px:
+    if wall_offset_risky(mid_offset, separation, absolute_limit=mid_offset_tolerance_px):
         reasons.append(f"中线位置不符（差 {mid_offset:.1f} px）")
     if roi_covers is False:
         reasons.append("复用 ROI 没有包住当前画面的管壁")
@@ -577,6 +796,8 @@ def verify_reused_walls(
         current_frame_wall_slope_delta=float(current["wall_slope_delta"]),
         reused_roi_covers_current_walls=roi_covers,
         mid_offset_px=float(mid_offset),
+        dy_px=float(current["mid_y_px"]) - float(reused_mid),
+        dy_fraction=(float(current["mid_y_px"]) - float(reused_mid)) / separation,
         mid_offset_tolerance_px=float(mid_offset_tolerance_px),
         separation_relative_delta=float(separation_ratio),
         tilt_delta=float(tilt_delta),

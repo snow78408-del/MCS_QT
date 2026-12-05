@@ -95,6 +95,7 @@ class CandidateSpecialCaseDecision:
     hard_filament_evidence: bool = False
     bootstrap_eligible: bool = False
     foreground_residual_snr: float | None = None
+    upstream_neck_oil_run_px: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         payload = asdict(self)
@@ -180,6 +181,53 @@ def _foreground_residual_snr(
     return float(np.percentile(diff, 75) / max(noise, 0.5))
 
 
+def supplemental_endcap_evidence(gray, intervals):
+    """Check whether both proposed caps have a transverse edge in the native strip."""
+    if not intervals:
+        return []
+    height, width = gray.shape
+    derivative = np.abs(np.diff(cv2.GaussianBlur(gray.astype(np.float32), (0, 0), .85), axis=1))
+    inside = derivative[max(1, height // 6):min(height - 1, height - height // 6)]
+    bands = np.stack([np.mean(band, axis=0) for band in np.array_split(inside, 3)])
+    profile = np.median(bands, axis=0)
+    baseline = max(.5, float(np.median(profile)))
+    radius = .20 * (height - 1)
+    out = []
+    for a, b in intervals:
+        peaks = []
+        for cap in (a, b):
+            x0 = max(0, math.floor(cap - radius))
+            x1 = min(width - 1, math.ceil(cap + radius))
+            peaks.append(float(max(profile[x0:x1], default=0.)) / baseline)
+        weakest, strongest = min(peaks), max(peaks)
+        out.append(dict(left_snr=peaks[0], right_snr=peaks[1],
+                        supported=weakest >= 1.5 and strongest <= 3 * weakest))
+    return out
+
+
+def closed_water_phase_evidence(probability, interval, span, *, flow_direction):
+    """Check water in the body and a measurable carrier region beyond each endcap."""
+    if probability is None or flow_direction not in {"left_to_right", "right_to_left"}:
+        return None
+    left, right = interval
+    width = len(probability)
+    length = right - left
+    edge_margin = .06 * span
+    flank_extent = .42 * span
+    bounds = (
+        (math.ceil(left - flank_extent), math.floor(left - edge_margin) + 1),
+        (math.ceil(left + .20 * length), math.floor(right - .20 * length) + 1),
+        (math.ceil(right + edge_margin), math.floor(right + flank_extent) + 1),
+    )
+    values = [probability[max(0, a):max(0, min(width, b))] for a, b in bounds]
+    if any(len(zone) < 3 or not np.isfinite(zone).all() for zone in values):
+        return None
+    left_p, body, right_p = (float(np.mean(zone)) for zone in values)
+    upstream, downstream = (left_p, right_p) if flow_direction == "left_to_right" else (right_p, left_p)
+    return dict(body_water_probability=body, upstream_water_probability=upstream,
+                downstream_water_probability=downstream)
+
+
 def _centerline_bright_core_bridge_snr(
     gray: np.ndarray,
     start_x: int,
@@ -212,6 +260,20 @@ def _centerline_bright_core_bridge_snr(
     return persistent_core / noise_eff
 
 
+def _neck_bounds(shape, left, right, side, cfg):
+    height, width = shape
+    span = float(max(height - 1, 1))
+    if side == "right":
+        a = right + cfg.neck_start_channel_heights * span
+        b = right + cfg.neck_end_channel_heights * span
+    else:
+        a = left - cfg.neck_end_channel_heights * span
+        b = left - cfg.neck_start_channel_heights * span
+    if b <= 0 or a >= width - 1:
+        return 0, 0
+    return max(0, int(math.floor(a))), min(width, int(math.ceil(b)) + 1)
+
+
 def _neck_metrics(
     gray: np.ndarray,
     cnn_prob_native: np.ndarray | None,
@@ -223,18 +285,8 @@ def _neck_metrics(
     bg_bright_core_profile: np.ndarray | None = None,
     noise: float | None = None,
 ) -> tuple[float | None, float | None, float | None]:
-    height, width = gray.shape
-    span = float(max(height - 1, 1))
-    if side == "right":
-        a = right + cfg.neck_start_channel_heights * span
-        b = right + cfg.neck_end_channel_heights * span
-    else:
-        a = left - cfg.neck_end_channel_heights * span
-        b = left - cfg.neck_start_channel_heights * span
-    if b <= 0 or a >= width - 1:
-        return None, None, None
-    x0 = max(0, int(math.floor(a)))
-    x1 = min(width, int(math.ceil(b)) + 1)
+    width = gray.shape[1]
+    x0, x1 = _neck_bounds(gray.shape, left, right, side, cfg)
     if x1 - x0 < 3:
         return None, None, None
 
@@ -251,6 +303,13 @@ def _neck_metrics(
     return min_cnn, mean_cnn, bright_snr
 
 
+def _longest_oil_run(probability, bounds, ceiling):
+    left, right = bounds
+    region = probability[left:right]
+    changes = np.diff(np.r_[False, region < ceiling, False].astype(np.int8))
+    return int(max(np.flatnonzero(changes == -1) - np.flatnonzero(changes == 1), default=0))
+
+
 def evaluate_special_case_gate(
     gray: np.ndarray,
     candidates: Sequence[dict[str, Any]],
@@ -259,6 +318,8 @@ def evaluate_special_case_gate(
     ignored_ranges: Sequence[Sequence[float]] = (),
     config: SpecialCaseGateConfig | None = None,
     background_gray: np.ndarray | None = None,
+    resolve_ribbon_conflict: bool = False,
+    foreground_background_gray: np.ndarray | None = None,
 ) -> dict[str, Any]:
     """Evaluate all candidates in a frame with dormant-by-default special-case routing.
 
@@ -325,6 +386,7 @@ def evaluate_special_case_gate(
         best_min_cnn: float | None = None
         best_mean_cnn: float | None = None
         best_bright_snr: float | None = None
+        oil_runs = []
         for side in sides:
             min_c, mean_c, b_snr = _neck_metrics(
                 gray,
@@ -339,6 +401,9 @@ def evaluate_special_case_gate(
             if min_c is not None and (best_min_cnn is None or min_c > best_min_cnn):
                 best_min_cnn = min_c
                 best_mean_cnn = mean_c
+            if min_c is not None and cnn_prob_native is not None:
+                bounds = _neck_bounds(gray.shape, left, right, side, cfg)
+                oil_runs.append(_longest_oil_run(cnn_prob_native, bounds, cfg.soft_filament_cnn_gap_ceiling))
             if b_snr is not None and (best_bright_snr is None or b_snr > best_bright_snr):
                 best_bright_snr = b_snr
 
@@ -351,20 +416,32 @@ def evaluate_special_case_gate(
 
         # 4. Gray-zone weak YOLO or YOLO-vs-CNN disagreement
         yolo_conf = row.get("yolo_confidence")
+        cnn_proposal = row.get("proposal_source") == "cnn"
         cnn_body = row.get("cnn_body_probability")
         cnn_agree = row.get("cnn_agreement")
         if yolo_conf is not None and float(yolo_conf) < cfg.primary_yolo_confidence:
             triggers.append("weak_yolo_confidence")
+        if cnn_proposal:
+            triggers.append("cnn_supplement")
         if cnn_body is not None and float(cnn_body) < cfg.min_cnn_body_probability:
             triggers.append("low_cnn_body_support")
         if cnn_agree is not None and float(cnn_agree) < cfg.min_cnn_agreement:
             triggers.append("yolo_cnn_disagreement")
 
-        fg_snr = _foreground_residual_snr(img_f32, background_gray, left, right, noise)
+        residual_background = foreground_background_gray if foreground_background_gray is not None else background_gray
+        fg_snr = _foreground_residual_snr(img_f32, residual_background, left, right, noise)
 
         # Classify into explicit four-class taxonomy (+ clean bypass)
-        has_hard_filament = any(
-            t in triggers for t in ("unclosed_axial_ribbon", "upstream_cnn_neck_continuous", "abnormal_elongation")
+        ribbon_conflict = (
+            resolve_ribbon_conflict and overlaps_ribbon and row.get("proposal_source") == "yolo"
+            and cnn_agree is not None and cnn_agree >= 0.5
+            and best_mean_cnn is not None and best_mean_cnn < cfg.soft_filament_cnn_gap_ceiling
+            and best_bright_snr is not None and best_bright_snr <= 0
+        )
+        if ribbon_conflict:
+            triggers.append("ribbon_conflicting_with_closed_body")
+        has_hard_filament = (overlaps_ribbon and not ribbon_conflict) or any(
+            t in triggers for t in ("upstream_cnn_neck_continuous", "abnormal_elongation")
         )
         has_bright_bridge = "upstream_bright_core_bridge_continuous" in triggers
         # If ONLY bright_core fired while CNN explicitly sees a clean oil gap (< 0.25),
@@ -392,7 +469,7 @@ def evaluate_special_case_gate(
         # + clean physical topology (+ transient foreground residual if temporal background supplied),
         # deliberately NOT deadlocking when a domain-shifted CNN disagrees with YOLO.
         fg_ok = fg_snr is None or fg_snr >= cfg.min_bootstrap_foreground_snr
-        yolo_primary_ok = yolo_conf is None or float(yolo_conf) >= cfg.primary_yolo_confidence
+        yolo_primary_ok = not cnn_proposal and (yolo_conf is None or float(yolo_conf) >= cfg.primary_yolo_confidence)
         bootstrap_ok = (not has_physical_blocker) and yolo_primary_ok and fg_ok
 
         if any(t in triggers for t in ("explicit_occluded_region", "frame_low_phase_snr")):
@@ -403,11 +480,11 @@ def evaluate_special_case_gate(
             category = "half_droplet"
             invoke_deep = False
             size_ok = False
-        elif has_hard_filament or has_bright_bridge:
+        elif has_hard_filament or has_bright_bridge or ribbon_conflict:
             category = "unbroken_filament"
             invoke_deep = True
             size_ok = False
-        elif any(t in triggers for t in ("weak_yolo_confidence", "low_cnn_body_support", "yolo_cnn_disagreement")):
+        elif any(t in triggers for t in ("weak_yolo_confidence", "cnn_supplement", "low_cnn_body_support", "yolo_cnn_disagreement")):
             category = "gray_zone_disputed"
             invoke_deep = True
             size_ok = False
@@ -431,6 +508,7 @@ def evaluate_special_case_gate(
                 hard_filament_evidence=hard_filament,
                 bootstrap_eligible=bootstrap_ok,
                 foreground_residual_snr=fg_snr,
+                upstream_neck_oil_run_px=min(oil_runs) if len(oil_runs) == len(sides) else None,
             )
         )
 

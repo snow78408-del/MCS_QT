@@ -126,6 +126,15 @@ def effective_area_px2(height_px: float, width_px: float) -> float:
     return height * width - (4.0 - np.pi) * inverse_sum ** -2
 
 
+def conditional_plug_metrology(width_um: float, height_um: float, correction: float = 1.0) -> dict:
+    """Identify the geometry and correction shared by measurement and control."""
+    if not all(np.isfinite(value) and value > 0 for value in (width_um, height_um, correction)):
+        raise ValueError("Finite positive duct dimensions and volume correction required")
+    return dict(version="conditional_rounded_duct_plug_v1", channel_width_um=float(width_um),
+                channel_height_um=float(height_um), volume_correction_factor=float(correction),
+                end_correction_widths=DEFAULT_END_CORRECTION_WIDTHS, physical_diameter_validated=False)
+
+
 def plug_volume_px3(
     length_px: float,
     height_px: float,
@@ -150,6 +159,43 @@ def plug_volume_px3(
     if not np.isfinite(filled) or filled <= 0.0:
         raise ValueError("柱塞长度不足以形成有效体积")
     return factor * effective_area_px2(height_px, width_px) * filled
+
+
+def motion_blur_length_um(
+    total_flow_ul_min: float,
+    channel_width_um: float,
+    channel_height_um: float,
+    exposure_time_s: float,
+    velocity_factor: float = 1.0,
+) -> float:
+    """Return axial travel during exposure for a scaled mean duct velocity."""
+    if not all(np.isfinite(value) and value > 0 for value in (channel_width_um, channel_height_um)):
+        raise ValueError("Finite positive channel dimensions are required")
+    if not all(np.isfinite(value) and value >= 0 for value in
+               (total_flow_ul_min, exposure_time_s, velocity_factor)):
+        raise ValueError("Finite nonnegative flow, exposure and velocity factor are required")
+    displacement = (total_flow_ul_min * (1e9 / 60.) / (channel_width_um * channel_height_um)
+                    * exposure_time_s * velocity_factor)
+    if not np.isfinite(displacement):
+        raise ValueError("Non-finite motion blur length")
+    return float(displacement)
+
+
+def motion_blur_compensated_plug_length_um(
+    apparent_length_um: float,
+    total_flow_ul_min: float,
+    channel_width_um: float,
+    channel_height_um: float,
+    exposure_time_s: float = 0.,
+    velocity_factor: float = 1.0,
+) -> float:
+    """Subtract exposure travel and enforce the existing plug end-cap limit."""
+    motion_um = motion_blur_length_um(total_flow_ul_min, channel_width_um, channel_height_um,
+                                      exposure_time_s, velocity_factor)
+    length = apparent_length_um - motion_um
+    if not np.isfinite(length) or length <= channel_width_um / 3.:
+        raise ValueError("Compensated plug length must exceed one third of the channel width")
+    return float(length)
 
 
 def equivalent_sphere_diameter_px(

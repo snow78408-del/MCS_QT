@@ -14,15 +14,34 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 from pathlib import Path
 import sys
-from typing import Any
+from typing import Any, Iterator
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from backend.pump_hardware.invariants import STRICT_Q1_Q2_GAP_UL_MIN, q1_is_strictly_above_q2
+from backend.pump_hardware.invariants import STRICT_Q1_Q2_GAP_UL_MIN, q1_is_strictly_above_q2  # noqa: E402
+
+
+def _transaction_groups(payload: dict[str, Any]) -> Iterator[tuple[str, list, bool]]:
+    roots = [payload]
+    if isinstance(payload.get("result"), dict) and payload["result"].get("mode") == "multi_arm_closed_loop":
+        roots.append(payload["result"])
+    for root in roots:
+        strict = root.get("mode") == "multi_arm_closed_loop"
+        if isinstance(root.get("transactions"), list):
+            yield "transactions", root["transactions"], strict
+        if not strict:
+            continue
+        if isinstance(root.get("reset_transactions"), list):
+            yield "baseline_reset", root["reset_transactions"], True
+        arms = root.get("arms", {})
+        for name, arm in arms.items():
+            if isinstance(arm, dict) and isinstance(arm.get("transactions"), list):
+                yield f"arm:{name}", arm["transactions"], True
 
 
 def validate_session_directory(session_dir: str | Path) -> dict[str, Any]:
@@ -96,32 +115,42 @@ def validate_session_directory(session_dir: str | Path) -> dict[str, Any]:
             continue
         if not isinstance(payload, dict):
             continue
-        if payload.get("stop_verified") is False:
+        result = payload.get("result")
+        if payload.get("stop_verified") is False or (
+            isinstance(result, dict) and result.get("mode") == "multi_arm_closed_loop"
+            and result.get("stop_verified") is not True
+        ) or (payload.get("mode") == "multi_arm_closed_loop" and payload.get("stop_verified") is not True):
             stop_verified_all = False
-        txs = payload.get("transactions")
-        if isinstance(txs, list):
+        for group, txs, strict in _transaction_groups(payload):
             for tx in txs:
                 if not isinstance(tx, dict):
+                    if strict:
+                        tx_violations.append(f"{jf.name}:{group}:invalid_transaction")
                     continue
                 tx_count += 1
+                identity = f"{jf.name}:{group}:{tx.get('transaction_id')}"
                 for field in ("requested", "encoded", "readback"):
                     fp = tx.get(field)
-                    if isinstance(fp, dict) and "q1_ul_min" in fp and "q2_ul_min" in fp:
+                    try:
                         q1, q2 = float(fp["q1_ul_min"]), float(fp["q2_ul_min"])
-                        if not q1_is_strictly_above_q2(q1, q2):
-                            tx_violations.append(
-                                f"{jf.name}:{tx.get('transaction_id')}:{field}=({q1},{q2}) violates gap>={STRICT_Q1_Q2_GAP_UL_MIN}"
-                            )
+                    except (KeyError, TypeError, ValueError):
+                        if strict or fp is not None:
+                            tx_violations.append(f"{identity}:{field}:missing_or_invalid_flow")
+                        continue
+                    if not q1_is_strictly_above_q2(q1, q2):
+                        tx_violations.append(
+                            f"{identity}:{field}=({q1},{q2}) violates gap>={STRICT_Q1_Q2_GAP_UL_MIN}"
+                        )
                 stamps = [
                     tx.get(k)
                     for k in ("stop_started_s", "stop_verified_s", "params_verified_s", "start_called_s", "run_verified_s")
                 ]
-                if tx.get("ok") and any(s is None for s in stamps):
-                    tx_violations.append(f"{jf.name}:{tx.get('transaction_id')}:missing_monotonic_timestamps")
+                if tx.get("ok") and any(not isinstance(s, (int, float)) or not math.isfinite(s) for s in stamps):
+                    tx_violations.append(f"{identity}:missing_or_invalid_monotonic_timestamps")
                 elif all(isinstance(s, (int, float)) for s in stamps) and any(
                     stamps[i] > stamps[i + 1] for i in range(len(stamps) - 1)
                 ):
-                    tx_violations.append(f"{jf.name}:{tx.get('transaction_id')}:non_monotonic_timestamps")
+                    tx_violations.append(f"{identity}:non_monotonic_timestamps")
 
     checks.append(
         {

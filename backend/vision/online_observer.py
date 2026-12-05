@@ -402,7 +402,14 @@ class OnlineDropletObserver:
         prepared = None
         if geometry_ok:
             view = cv2.warpPerspective(image, self._model_transform, self._model_size, flags=cv2.INTER_LINEAR)
-            prepared = self.reviewed_model.prepare(view, ignored_ranges=self._ignored_ranges)
+            prepare_ordered = getattr(self.reviewed_model, "prepare_ordered", None)
+            if callable(prepare_ordered):
+                prepared = prepare_ordered(
+                    view, ignored_ranges=self._ignored_ranges, capture_id=f"observer:{id(self)}",
+                    frame_number=hid,
+                )
+            else:
+                prepared = self.reviewed_model.prepare(view, ignored_ranges=self._ignored_ranges)
         context = dict(
             capture_monotonic=stamp,
             hardware_frame_id=hid,
@@ -487,6 +494,8 @@ class OnlineDropletObserver:
             if context["epoch"] != self._epoch or self._stop.is_set():
                 return None
         result = (self.reviewed_model.review(view, prepared) if reviewed_result is None else reviewed_result) if prepared is not None else {}
+        detected = result.get("detected_intervals", result.get("intervals", []))
+        pending = result.get("size_pending_intervals", [])
         lengths = [float(b - a) for a, b in result.get("intervals", [])]
         span = self._model_size[1] - 1
         metric_lengths = lengths
@@ -529,7 +538,8 @@ class OnlineDropletObserver:
             latency_ms=(completed - context["capture_monotonic"]) * 1000,
             processing_ms=context["fast_processing_ms"] + review_ms,
             review_processing_ms=review_ms,
-            complete_candidate_count=len(diameters),
+            complete_candidate_count=len(detected),
+            measurable_candidate_count=len(diameters),
             conditional_diameters_um=diameters,
             feedback_conditional_diameters_um=feedback_diameters,
             feedback_lengths_px=feedback_lengths,
@@ -545,7 +555,7 @@ class OnlineDropletObserver:
             if not context["geometry_valid"]
             else "reviewed_measurement_stale"
             if not fresh
-            else "phase_or_completeness_unresolved",
+            else "size_pending" if pending else "phase_or_completeness_unresolved",
             measurement_source=result.get('measurement_source',"async_cnn_endpoint_dino"),
             flow_direction=self.flow_direction,
             physical_accuracy_validated=False,
@@ -567,6 +577,8 @@ class OnlineDropletObserver:
             selected_parameters=result.get("selected_parameters", []),
             excluded=result.get("excluded", []),
             intervals=result.get("intervals", []),
+            detected_intervals=detected,
+            size_pending_intervals=pending,
             view_shape=[self._model_size[1], self._model_size[0]],
             replaced_pending_frames=self.replaced,
             replaced_review_frames=self.review_replaced,

@@ -74,6 +74,22 @@ def test_online_feedback_excludes_isolated_size_and_retains_raw_candidates(tmp_p
     assert worker._bin['sum'] == pytest.approx(np.mean(row['feedback_conditional_diameters_um']))
 
 
+def test_detected_drop_with_size_pending_does_not_reach_feedback(tmp_path):
+    class PendingModel(FakeReviewedModel):
+        def review(self, image, prepared):
+            return dict(intervals=[], detected_intervals=[[40., 120.]], size_pending_intervals=[[40., 120.]])
+
+    worker, image = make_observer(tmp_path, model=PendingModel(), clock=lambda: 100.1)
+    worker.set_workpoint(40., 20., 100.)
+    row = finish_one(worker, image)
+    assert row['detected_intervals'] == row['size_pending_intervals'] == [[40., 120.]]
+    assert row['complete_candidate_count'] == 1
+    assert row['measurable_candidate_count'] == 0
+    assert row['valid'] is False and row['reason'] == 'size_pending'
+    assert row['feedback_conditional_diameters_um'] == []
+    assert worker._bin['sum'] == 0
+
+
 def wait_for(predicate):
     deadline = time.monotonic() + 3.0
     while not predicate():

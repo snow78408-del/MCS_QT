@@ -29,7 +29,9 @@ from typing import Any, Callable, Sequence
 import cv2
 import numpy as np
 
-from ..vision.plug_geometry import DEFAULT_END_CORRECTION_WIDTHS, effective_area_px2
+from ..vision.plug_geometry import (DEFAULT_END_CORRECTION_WIDTHS, conditional_plug_metrology,
+                                    equivalent_sphere_diameter_px)
+from ..vision.rectified_measurement import precheck_wall_centering
 from ..vision.rectified_roi import rectify_channel_frame
 from ..vision.special_case_gate import SpecialCaseGateConfig, evaluate_special_case_gate
 from .models import FlowPair, PumpTransactionRecord, WindowObservation
@@ -46,6 +48,7 @@ class SequencedFrame:
     hardware_frame_id: int | None
     gray_rectified: np.ndarray
     source_sha256: str
+    geometry_status: str = "pre_rectified_or_unspecified"
 
 
 class ChronologicalFrameStream:
@@ -60,22 +63,40 @@ class ChronologicalFrameStream:
         max_frames: int | None = None,
         fallback_fps: float = 20.0,
         walls: Sequence[dict[str, Any]] | None = None,
+        auto_center: bool = False,
+        max_auto_shift_px: float = 5.0,
+        expected_span_px_range: tuple[float, float] | None = None,
+        phase_elapsed_range_s: tuple[float, float] | None = None,
     ) -> None:
         self.capture_dir = Path(capture_dir)
         if not self.capture_dir.exists():
             raise FileNotFoundError(f"Capture directory not found: {self.capture_dir}")
         if stride < 1:
             raise ValueError("stride must be >= 1")
+        if phase_elapsed_range_s is not None:
+            start_s, end_s = phase_elapsed_range_s
+            if not 0 <= start_s < end_s or not math.isfinite(end_s):
+                raise ValueError("A finite ordered elapsed-time interval is required")
         self._walls = list(walls) if walls is not None else self._load_registered_walls()
         self._entries = self._load_entries(
             phase_filter=phase_filter,
             stride=stride,
             max_frames=max_frames,
             fallback_fps=fallback_fps,
+            phase_elapsed_range_s=phase_elapsed_range_s,
         )
         if not self._entries:
             raise ValueError(f"No readable chronological frames found under {self.capture_dir}")
         self._cursor = 0
+        self.geometry_precheck = None
+        if self._walls is not None:
+            samples = [self._read_raw(entry["path"]) for entry in self._entries[:9]]
+            self.geometry_precheck = precheck_wall_centering(
+                [image for image, _ in samples], self._walls, auto_center=auto_center,
+                max_auto_shift_px=max_auto_shift_px, expected_span_px_range=expected_span_px_range,
+            )
+            self.geometry_precheck["source_sha256"] = [digest for _, digest in samples]
+            self._walls = self.geometry_precheck["effective_walls"]
 
     def _load_registered_walls(self) -> list[dict[str, Any]] | None:
         geom_path = self.capture_dir / "registered_geometry.json"
@@ -94,6 +115,7 @@ class ChronologicalFrameStream:
         stride: int,
         max_frames: int | None,
         fallback_fps: float,
+        phase_elapsed_range_s: tuple[float, float] | None,
     ) -> list[dict[str, Any]]:
         manifest_path = self.capture_dir / "frame_manifest.ndjson"
         entries: list[dict[str, Any]] = []
@@ -107,6 +129,10 @@ class ChronologicalFrameStream:
                 phase = str(row.get("phase", "unknown"))
                 if allowed is not None and phase not in allowed:
                     continue
+                if phase_elapsed_range_s is not None:
+                    elapsed = row.get("elapsed_s")
+                    if elapsed is None or not phase_elapsed_range_s[0] <= float(elapsed) < phase_elapsed_range_s[1]:
+                        continue
                 rel_img = row.get("image")
                 if not rel_img:
                     continue
@@ -132,6 +158,8 @@ class ChronologicalFrameStream:
             )
             dt = 1.0 / max(fallback_fps, 0.1)
             for idx, img_path in enumerate(files):
+                if phase_elapsed_range_s is not None and not phase_elapsed_range_s[0] <= idx * dt < phase_elapsed_range_s[1]:
+                    continue
                 entries.append(
                     {
                         "timestamp_s": idx * dt,
@@ -163,6 +191,21 @@ class ChronologicalFrameStream:
     def reset(self) -> None:
         self._cursor = 0
 
+    @staticmethod
+    def _read_raw(path: Path) -> tuple[np.ndarray, str]:
+        import io
+
+        raw_bytes = path.read_bytes()
+        if path.suffix.lower() == ".npy":
+            raw = np.load(io.BytesIO(raw_bytes), allow_pickle=False)
+            if raw.ndim != 2:
+                raw = cv2.cvtColor(raw, cv2.COLOR_BGR2GRAY)
+        else:
+            raw = cv2.imdecode(np.frombuffer(raw_bytes, dtype=np.uint8), cv2.IMREAD_GRAYSCALE)
+        if raw is None:
+            raise ValueError(f"Failed to decode frame image: {path}")
+        return raw, hashlib.sha256(raw_bytes).hexdigest()
+
     def next_frame(self, *, wrap: bool = True) -> SequencedFrame:
         if self._cursor >= len(self._entries):
             if not wrap:
@@ -172,18 +215,10 @@ class ChronologicalFrameStream:
         self._cursor += 1
         entry = self._entries[idx]
         path: Path = entry["path"]
-        raw_bytes = path.read_bytes()
-        digest = hashlib.sha256(raw_bytes).hexdigest()
-        if path.suffix.lower() == ".npy":
-            raw = np.load(path)
-            rectified = raw if raw.ndim == 2 else cv2.cvtColor(raw, cv2.COLOR_BGR2GRAY)
-        else:
-            raw = cv2.imdecode(np.frombuffer(raw_bytes, dtype=np.uint8), cv2.IMREAD_GRAYSCALE)
-            if raw is None:
-                raise ValueError(f"Failed to decode frame image: {path}")
-            rectified = rectify_channel_frame(raw, self._walls) if self._walls is not None else raw
-            if rectified is None:
-                raise ValueError(f"Failed to rectify frame using registered walls: {path}")
+        raw, digest = self._read_raw(path)
+        rectified = rectify_channel_frame(raw, self._walls) if self._walls is not None else raw
+        if rectified is None:
+            raise ValueError(f"Failed to rectify frame using registered walls: {path}")
         return SequencedFrame(
             seq_index=idx,
             timestamp_s=float(entry["rel_timestamp_s"]),
@@ -192,6 +227,7 @@ class ChronologicalFrameStream:
             hardware_frame_id=entry["hardware_frame_id"],
             gray_rectified=np.asarray(rectified, dtype=np.uint8),
             source_sha256=digest,
+            geometry_status=self.geometry_precheck['status'] if self.geometry_precheck else "pre_rectified_or_unspecified",
         )
 
     def export_slow_video(self, output_mp4: str | Path, *, fps: float = 10.0, max_frames: int = 200) -> dict[str, Any]:
@@ -224,7 +260,10 @@ def encode_ts_pump_flow(flow_ul_min: float) -> float:
     """Exact TS syringe pump rate quantization (10000 / round(10000 / q))."""
     if not math.isfinite(flow_ul_min) or flow_ul_min <= 0.0:
         raise ValueError("flow_ul_min must be finite and positive")
-    return 10000.0 / round(10000.0 / flow_ul_min)
+    divisor = round(10000.0 / flow_ul_min)
+    if divisor <= 0:
+        raise ValueError("Flow cannot be encoded as a positive TS pump period")
+    return 10000.0 / divisor
 
 
 class MockTSPumpPlant:
@@ -305,10 +344,14 @@ class MockTSPumpPlant:
                 error="injected_write_readback_failure",
             )
 
-        readback = FlowPair(
-            q1_ul_min=encoded.q1_ul_min + self.readback_bias_q1,
-            q2_ul_min=encoded.q2_ul_min,
-        )
+        try:
+            readback = FlowPair(encoded.q1_ul_min + self.readback_bias_q1, encoded.q2_ul_min)
+        except ValueError:
+            readback = None
+        if readback is None or not readback.matches(encoded):
+            self.stopped = True
+            return PumpTransactionRecord(tx_id, kind, requested, encoded, self._flow, False,
+                                         t0, t1, None, None, None, "invalid_or_mismatched_mock_readback")
         self._flow = readback
         self._epoch_id += 1
         self.stopped = False
@@ -346,19 +389,19 @@ def plug_lengths_to_conditional_diameters_um(
     intervals: Sequence[Sequence[float]],
     channel_span_px: float,
     channel_width_um: float = 50.0,
+    *, channel_height_um: float | None = None, volume_correction_factor: float = 1.0,
 ) -> list[float]:
     """Convert native pixel intervals to conditional equivalent sphere diameters (um)."""
-    if channel_span_px <= 0.0 or channel_width_um <= 0.0:
-        raise ValueError("Positive channel_span_px and channel_width_um required")
+    if not math.isfinite(channel_span_px) or channel_span_px <= 0.0:
+        raise ValueError("Finite positive channel_span_px required")
+    height = channel_width_um if channel_height_um is None else channel_height_um
+    conditional_plug_metrology(channel_width_um, height, volume_correction_factor)
     scale = channel_width_um / channel_span_px
-    area = effective_area_px2(channel_width_um, channel_width_um)
     out: list[float] = []
     for a, b in intervals:
-        length_um = max(0.0, (float(b) - float(a)) * scale)
-        net = length_um - DEFAULT_END_CORRECTION_WIDTHS * channel_width_um
-        if net > 0.0:
-            vol = area * net
-            out.append(float((6.0 * vol / math.pi) ** (1.0 / 3.0)))
+        length_um = (float(b) - float(a)) * scale
+        if math.isfinite(length_um) and length_um > DEFAULT_END_CORRECTION_WIDTHS * channel_width_um:
+            out.append(equivalent_sphere_diameter_px(length_um, height, channel_width_um, volume_correction_factor))
     return out
 
 
@@ -372,23 +415,29 @@ class ReplayFrameBenchGateway:
         frame_analyzer: Callable[[np.ndarray], dict[str, Any]],
         *,
         channel_width_um: float = 50.0,
+        channel_height_um: float | None = None,
+        volume_correction_factor: float = 1.0,
         frames_per_window: int = 5,
         window_duration_s: float = 10.0,
         gate_config: SpecialCaseGateConfig | None = None,
         inject_occluded_window_indices: Sequence[int] = (),
         flow_diameter_shift_um_per_ul: float = 0.0,
         reference_flow_q1: float = 40.0,
+        reviewed_optical_intervals: bool = False,
     ) -> None:
         self.stream = stream
         self.pump = pump
         self.frame_analyzer = frame_analyzer
         self.channel_width_um = float(channel_width_um)
+        self.channel_height_um = self.channel_width_um if channel_height_um is None else float(channel_height_um)
+        self.metrology = conditional_plug_metrology(self.channel_width_um, self.channel_height_um, volume_correction_factor)
         self.frames_per_window = int(frames_per_window)
         self.window_duration_s = float(window_duration_s)
         self.gate_config = gate_config or SpecialCaseGateConfig()
         self._occluded_windows = set(inject_occluded_window_indices)
         self._flow_shift = float(flow_diameter_shift_um_per_ul)
         self._ref_q1 = float(reference_flow_q1)
+        self._reviewed_optical_intervals = reviewed_optical_intervals
         self._window_index = 0
         self.frame_audit_log: list[dict[str, Any]] = []
 
@@ -420,25 +469,34 @@ class ReplayFrameBenchGateway:
         for _ in range(self.frames_per_window):
             sf = self.stream.next_frame(wrap=True)
             frame_hashes.append(sf.source_sha256)
+            if sf.geometry_status in {"geometry_offset_unresolved", "wall_evidence_unresolved"}:
+                special_counts[sf.geometry_status] = special_counts.get(sf.geometry_status, 0) + 1
+                self.frame_audit_log.append(dict(window_index=self._window_index, source=str(sf.path),
+                                                 source_sha256=sf.source_sha256,
+                                                 geometry_status=sf.geometry_status, metrology=dict(self.metrology)))
+                continue
             gray = np.full_like(sf.gray_rectified, 128) if inject_occluded else sf.gray_rectified
-            analysis = self.frame_analyzer(gray)
-            cands = analysis.get("candidates", [])
-            cnn_prob = analysis.get("cnn_prob_native")
-            ignored = analysis.get("ignored_ranges", ())
-            gate = evaluate_special_case_gate(
-                gray,
-                cands,
-                cnn_prob_native=cnn_prob,
-                ignored_ranges=ignored,
-                config=self.gate_config,
-            )
+            analysis = {} if inject_occluded and self._reviewed_optical_intervals else self.frame_analyzer(gray)
+            if self._reviewed_optical_intervals:
+                intervals = analysis.get("intervals", ()) if analysis.get("frame_status") == "reviewed_optical_candidates" else ()
+                clean = [(float(a), float(b)) for a, b in intervals if 0. < a < b < gray.shape[1] - 1]
+                gate = dict(size_feedback_eligible_intervals=clean, clean_bypass_count=0,
+                            deep_review_triggered_count=analysis.get("model_calls", {}).get("dino_candidates", 0),
+                            category_counts={}, measurement_path="reviewed_archived_optical_chain")
+            else:
+                gate = evaluate_special_case_gate(
+                    gray, analysis.get("candidates", []), cnn_prob_native=analysis.get("cnn_prob_native"),
+                    ignored_ranges=analysis.get("ignored_ranges", ()), config=self.gate_config,
+                )
             deep_wakeups += int(gate["deep_review_triggered_count"])
             for k, v in gate["category_counts"].items():
                 special_counts[k] = special_counts.get(k, 0) + int(v)
             clean_intervals = gate["size_feedback_eligible_intervals"]
             span_px = float(max(gray.shape[0] - 1, 1))
             frame_diams = plug_lengths_to_conditional_diameters_um(
-                clean_intervals, span_px, channel_width_um=self.channel_width_um
+                clean_intervals, span_px, channel_width_um=self.channel_width_um,
+                channel_height_um=self.channel_height_um,
+                volume_correction_factor=self.metrology['volume_correction_factor'],
             )
             if frame_diams:
                 valid_frames += 1
@@ -447,16 +505,24 @@ class ReplayFrameBenchGateway:
             self.frame_audit_log.append(
                 {
                     "window_index": self._window_index,
+                    "source": str(sf.path),
                     "seq_index": sf.seq_index,
                     "source_sha256": sf.source_sha256,
                     "inject_occluded": inject_occluded,
                     "clean_bypass_count": gate["clean_bypass_count"],
                     "deep_review_triggered_count": gate["deep_review_triggered_count"],
                     "frame_median_um": float(median(frame_diams)) if frame_diams else None,
+                    "geometry_status": sf.geometry_status,
+                    "measurement_path": gate.get("measurement_path", "special_case_gate"),
+                    "metrology": dict(self.metrology),
                 }
             )
 
-        if inject_occluded or (special_counts.get("occlusion_or_low_snr", 0) > 0 and valid_frames == 0):
+        geometry_failure = next((key for key in ("geometry_offset_unresolved", "wall_evidence_unresolved")
+                                 if special_counts.get(key)), None)
+        if geometry_failure:
+            regime, quality = "undetermined", geometry_failure
+        elif inject_occluded or (special_counts.get("occlusion_or_low_snr", 0) > 0 and valid_frames == 0):
             regime = "occluded"
             quality = "rejected"
         elif special_counts.get("unbroken_filament", 0) > 0 and valid_frames == 0:
@@ -485,6 +551,7 @@ class ReplayFrameBenchGateway:
             regime_label=regime,
             measurement_quality=quality,
             flow_readback=self.pump.current_flow,
+            metrology=dict(self.metrology),
         )
 
 
@@ -499,89 +566,137 @@ class LiveOrchestratorGateway:
         self,
         orchestrator: Any,
         *,
+        initial_oil_ul: float,
+        initial_water_ul: float,
+        flow_executor: Callable[..., dict[str, Any]],
         window_duration_s: float = 10.0,
         poll_interval_s: float = 0.25,
-        initial_oil_ul: float = 5000.0,
-        initial_water_ul: float = 5000.0,
         clock_fn: Callable[[], float] = time.monotonic,
         sleep_fn: Callable[[float], None] = time.sleep,
     ) -> None:
         self._orch = orchestrator
+        self._flow_executor = flow_executor
         self._window_duration_s = float(window_duration_s)
         self._poll_interval_s = float(poll_interval_s)
         self._oil_ul = float(initial_oil_ul)
         self._water_ul = float(initial_water_ul)
+        if not all(
+            math.isfinite(value) and value > 0.0
+            for value in (self._window_duration_s, self._poll_interval_s, self._oil_ul, self._water_ul)
+        ):
+            raise ValueError("Positive window times and available oil and water volumes are required")
         self._clock = clock_fn
         self._sleep = sleep_fn
         self._epoch_id = 0
         self._window_index = 0
         self._tx_counter = 0
-        self._last_flow = FlowPair(40.0, 20.0)
+        self._last_frame: tuple[str, int, int] | None = None
+        self._epoch_started_s = self._clock()
+        self._reserve_updated_s = self._epoch_started_s
+
+    @staticmethod
+    def _verified_flow(snapshot: Any) -> FlowPair:
+        pump = snapshot.pump_state
+        if (
+            pump is None or not pump.connected or not pump.comm_established or not pump.running
+            or pump.q1_actual is None or pump.q2_actual is None
+        ):
+            raise RuntimeError("Running pump parameter readback is unavailable")
+        return FlowPair(float(pump.q1_actual), float(pump.q2_actual))
 
     def current_flow(self) -> FlowPair:
-        snap = self._orch.get_snapshot()
-        q1 = getattr(snap, "oil_flow_ul_min", None) or getattr(snap, "q1_ul_min", None)
-        q2 = getattr(snap, "water_flow_ul_min", None) or getattr(snap, "q2_ul_min", None)
-        if q1 is not None and q2 is not None and float(q1) > float(q2) + 0.1999:
-            self._last_flow = FlowPair(float(q1), float(q2))
-        return self._last_flow
+        return self._verified_flow(self._orch.get_snapshot())
+
+    def _deduct_reserve(self, q1: float, q2: float) -> None:
+        now = self._clock()
+        dt_min = max(0.0, now - self._reserve_updated_s) / 60.0
+        self._reserve_updated_s = now
+        self._oil_ul = max(0.0, self._oil_ul - q1 * dt_min)
+        self._water_ul = max(0.0, self._water_ul - q2 * dt_min)
 
     def remaining_volume_ul(self) -> tuple[float, float]:
+        flow = self.current_flow()
+        self._deduct_reserve(flow.q1_ul_min, flow.q2_ul_min)
         return (self._oil_ul, self._water_ul)
 
     def apply_flow(self, flow: FlowPair, *, kind: str) -> PumpTransactionRecord:
         self._tx_counter += 1
         tx_id = f"live-tx-{self._tx_counter:04d}"
         encoded = FlowPair(encode_ts_pump_flow(flow.q1_ul_min), encode_ts_pump_flow(flow.q2_ul_min))
-        t_stop_sent = self._clock()
-        receipt = self._orch.apply_campaign_flow(flow.q1_ul_min, flow.q2_ul_min, kind=kind)
-        ok = bool(receipt.get("ok", False))
+        prior = self.current_flow()
+        self._deduct_reserve(prior.q1_ul_min, prior.q2_ul_min)
+        receipt = self._flow_executor(flow.q1_ul_min, flow.q2_ul_min, kind=kind)
+        self._deduct_reserve(max(prior.q1_ul_min, encoded.q1_ul_min), max(prior.q2_ul_min, encoded.q2_ul_min))
+        error = receipt.get("error")
         rb = receipt.get("readback")
-        readback = FlowPair(float(rb[0]), float(rb[1])) if (ok and rb is not None) else self._last_flow
-        if ok and rb is not None:
-            self._last_flow = readback
-            self._epoch_id += 1
-        return PumpTransactionRecord(
+        readback = prior
+        if rb is not None:
+            try:
+                readback = FlowPair(*map(float, rb))
+            except (TypeError, ValueError):
+                error = "Invalid pump readback"
+        stamps = {
+            name: receipt.get(name)
+            for name in ("stop_started_s", "stop_verified_s", "params_verified_s", "start_called_s", "run_verified_s")
+        }
+        ok = bool(receipt.get("ok")) and rb is not None and not error
+        if ok and not readback.matches(encoded, tol_ul_min=0.05):
+            ok, error = False, "Pump readback does not match encoded settings"
+        if ok and any(value is None for value in stamps.values()):
+            ok, error = False, "Incomplete pump transaction timestamps"
+        tx = PumpTransactionRecord(
             transaction_id=tx_id,
             kind=kind,
             requested=flow,
             encoded=encoded,
             readback=readback,
             ok=ok,
-            stop_started_s=float(receipt.get("stop_started_s", receipt.get("stop_sent_s", t_stop_sent))),
-            stop_verified_s=receipt.get("stop_verified_s"),
-            params_verified_s=receipt.get("params_verified_s", receipt.get("write_readback_s")),
-            start_called_s=receipt.get("start_called_s", receipt.get("start_sent_s")),
-            run_verified_s=receipt.get("run_verified_s"),
-            error=receipt.get("error"),
+            error=None if ok else error or "Unverified campaign flow transaction",
+            **stamps,
         )
+        if tx.ok:
+            self._epoch_id += 1
+            self._epoch_started_s = tx.run_verified_s
+        return tx
 
     def observe_window(self) -> WindowObservation:
         self._window_index += 1
         t_start = self._clock()
         deadline = t_start + self._window_duration_s
+        cur = self.current_flow()
         samples: list[float] = []
-        valid_frames = 0
-        total_frames = 0
-        last_frame_id = -1
+        expected_frames = 0
+        session: tuple[str, int] | None = None
+        flow_unchanged = True
         while self._clock() < deadline:
+            expected_frames += 1
             snap = self._orch.get_snapshot()
-            fid = int(getattr(snap, "frame_id", -1))
-            if fid > last_frame_id:
-                last_frame_id = fid
-                total_frames += 1
-                if getattr(snap, "measurement_quality_valid", False) and getattr(snap, "diameter_um", None) is not None:
-                    val = float(snap.diameter_um)
-                    if math.isfinite(val) and val > 0.0:
-                        valid_frames += 1
-                        samples.append(val)
+            flow_unchanged &= cur.matches(self._verified_flow(snap), tol_ul_min=0.05)
+            rec = snap.recognition
+            if rec is not None:
+                frame_key = (rec.session_id, rec.run_generation, rec.frame_id)
+                if session is None:
+                    session = frame_key[:2]
+                if frame_key[:2] != session:
+                    flow_unchanged = False
+                last = self._last_frame
+                if rec.frame_id > 0 and (last is None or last[:2] != frame_key[:2] or rec.frame_id > last[2]):
+                    self._last_frame = frame_key
+                    source_start = rec.measurement_sample_start
+                    if (
+                        t_start <= rec.capture_monotonic < deadline
+                        and (source_start if source_start is not None else rec.capture_monotonic) >= self._epoch_started_s
+                        and rec.measurement_quality_valid and rec.avg_diameter is not None
+                        and math.isfinite(rec.avg_diameter) and rec.avg_diameter > 0.0
+                    ):
+                        samples.append(float(rec.avg_diameter))
             self._sleep(min(self._poll_interval_s, max(0.0, deadline - self._clock())))
         t_end = self._clock()
-        dt_min = max(0.0, t_end - t_start) / 60.0
-        cur = self.current_flow()
-        self._oil_ul = max(0.0, self._oil_ul - cur.q1_ul_min * dt_min)
-        self._water_ul = max(0.0, self._water_ul - cur.q2_ul_min * dt_min)
-        accepted = bool(samples and total_frames > 0 and (valid_frames / total_frames) >= 0.6)
+        self._deduct_reserve(cur.q1_ul_min, cur.q2_ul_min)
+        if not flow_unchanged:
+            samples.clear()
+        valid_frames = len(samples)
+        accepted = expected_frames > 0 and valid_frames / expected_frames >= 0.6
         mean_val = float(np.mean(samples)) if samples else None
         med_val = float(median(samples)) if samples else None
         cv_val = (float(np.std(samples) / mean_val * 100.0) if (samples and mean_val and mean_val > 0.0) else None)
@@ -591,7 +706,7 @@ class LiveOrchestratorGateway:
             source_start_s=t_start,
             source_end_s=t_end,
             valid_frames=valid_frames,
-            expected_frames=max(total_frames, 1),
+            expected_frames=max(expected_frames, 1),
             mean_um=mean_val,
             median_um=med_val,
             cv_percent=cv_val,
@@ -601,7 +716,8 @@ class LiveOrchestratorGateway:
         )
 
     def verify_stop(self) -> dict[str, Any]:
-        ts = self._clock()
-        res = self._orch.stop_and_verify()
-        verified = bool(res.get("verified", False)) if isinstance(res, dict) else False
-        return {"verified": verified, "timestamp_s": ts, "detail": res}
+        self._orch.stop()
+        snap = self._orch.get_snapshot()
+        safety = snap.safety or {}
+        verified = bool(safety.get("stop_verified")) and snap.pump_state is not None and not snap.pump_state.running
+        return {"verified": verified, "timestamp_s": self._clock(), "detail": snap.error or snap.message}

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -40,6 +41,7 @@ from backend.pid_control.model_library.decoupled_quality_mpc import (
 from backend.pid_control.model_library.local_transition_goal import TransitionReference
 from backend.pid_control.model_library.steady_goal_transfer import HistoricalShape
 from backend.pid_control.model_library.steady_specialization import SteadyNode
+from backend.orchestrator.models import PumpRuntimeState, RecognitionSnapshot, SystemSnapshot, SystemState
 from backend.vision.calibration import reconcile_optical_scale
 from backend.vision.kymograph_guard import KymographGuardConfig, KymographTemporalGuard
 from backend.vision.per_chip_anomaly_dino import (
@@ -48,6 +50,7 @@ from backend.vision.per_chip_anomaly_dino import (
     expected_span_px_range_for_geometry,
     extract_droplet_and_upstream_neck_crops,
     route1_review_frame,
+    select_route1_candidates,
     summarize_ensemble_window,
 )
 from backend.vision.special_case_gate import SpecialCaseGateConfig, evaluate_special_case_gate
@@ -102,7 +105,7 @@ def test_decoupled_target_selection_floor_gate_and_low_oil_tie_break() -> None:
     assert chosen == 2
     assert 0 in meta["gated_out"]
 
-    # Fallback when every candidate is below the floor still returns a valid choice
+    # No eligible candidate means the controller abstains.
     chosen_fb, meta_fb = select_decoupled_target_index(
         belief,
         (math.log(2.20), math.log(2.30)),
@@ -113,8 +116,20 @@ def test_decoupled_target_selection_floor_gate_and_low_oil_tie_break() -> None:
         quality_mode="floor_gate",
         quality_floor=0.45,
     )
-    assert chosen_fb in (0, 4)
-    assert meta_fb["gated_out"] == []
+    assert chosen_fb is None
+    assert meta_fb["gated_out"] == [0, 4]
+
+    class EqualTargetProbability:
+        def band_probabilities(self, band):
+            return np.full(4, 0.8)
+
+    route_grid = [(50, 20), (30, 20), (55, 20), (40, 20)]
+    chosen_fast, meta_fast = select_decoupled_target_index(
+        EqualTargetProbability(), (0.0, 1.0), [1, 2], np.ones(4),
+        route_grid, current_index=0, max_step_ul_min=10,
+    )
+    assert chosen_fast == 2
+    assert meta_fast["trajectory"] == [[55, 20]]
 
 
 def test_bounded_oil_trajectory_and_exploration_trap_summary() -> None:
@@ -123,6 +138,10 @@ def test_bounded_oil_trajectory_and_exploration_trap_summary() -> None:
     assert traj[-1] == GRID[1]
     assert abs(traj[0][0] - GRID[5][0]) <= 22.0 + 1e-9
     assert abs(traj[1][0] - traj[0][0]) <= 22.0 + 1e-9
+    two_phase_grid = [(50, 20), (60, 22), (70, 24)]
+    assert plan_bounded_oil_trajectory(
+        two_phase_grid[0], two_phase_grid[-1], two_phase_grid, max_step_ul_min=10.0,
+    ) == two_phase_grid[1:]
 
     trap = bayesian_exploration_trap_summary(
         anchor_diameter_um=75.0,
@@ -299,20 +318,29 @@ def test_chronological_stream_mock_pump_replay_and_live_orchestrator_gateway(tmp
         def __init__(self) -> None:
             self.fid = 0
             self.q = (50.0, 20.0)
+            self.running = True
+            self.freeze_frame = False
 
         def get_snapshot(self):
-            self.fid += 1
-            return SimpleNamespace(
-                frame_id=self.fid,
-                oil_flow_ul_min=self.q[0],
-                water_flow_ul_min=self.q[1],
-                measurement_quality_valid=True,
-                diameter_um=74.8,
+            self.fid += int(not self.freeze_frame)
+            rec = RecognitionSnapshot(
+                1, 1, 1, 74.8, 1.0, True, _clock(), "",
+                1, 1, True, "", frame_id=self.fid, capture_monotonic=_clock(),
+                measurement_quality_valid=True, session_id="test", run_generation=1,
+            )
+            pump = PumpRuntimeState(
+                True, True, True, *self.q, self.running, "",
+                q1_actual=self.q[0], q2_actual=self.q[1],
+            )
+            return SystemSnapshot(
+                SystemState.RUNNING if self.running else SystemState.STOPPED, None,
+                rec, pump, None, "", "", safety={"stop_verified": not self.running},
             )
 
         def apply_campaign_flow(self, q1: float, q2: float, *, kind: str) -> dict:
             self.q = (q1, q2)
             base = _clock()
+            _sleep(0.5)
             return {
                 "ok": True,
                 "readback": (q1, q2),
@@ -323,16 +351,25 @@ def test_chronological_stream_mock_pump_replay_and_live_orchestrator_gateway(tmp
                 "run_verified_s": base + 0.5,
             }
 
-        def stop_and_verify(self) -> dict:
-            return {"verified": True}
+        def stop(self) -> None:
+            self.running = False
 
+    mock_orch = _MockOrch()
     live_gw = LiveOrchestratorGateway(
-        _MockOrch(),
+        mock_orch,
+        initial_oil_ul=1000.0,
+        initial_water_ul=1000.0,
+        flow_executor=mock_orch.apply_campaign_flow,
         window_duration_s=1.0,
         poll_interval_s=0.25,
         clock_fn=_clock,
         sleep_fn=_sleep,
     )
+    assert live_gw.current_flow() == FlowPair(50, 20)
+    assert live_gw.observe_window().coverage == 1.0
+    mock_orch.freeze_frame = True
+    assert live_gw.observe_window().coverage == 0.0
+    mock_orch.freeze_frame = False
     rst_proto = CampaignProtocol(
         protocol_id="unit-live-rst",
         paper_track="sjr1",
@@ -481,6 +518,61 @@ def test_decoupled_quality_mpc_controller_roundtrip_and_occlusion_abstention() -
     act_step = ctrl.propose(val_obs, [occ_obs, val_obs], [])
     assert act_step.kind == "nominal_step"
     assert act_step.target_flow is not None and act_step.target_flow.q1_ul_min > 40.0
+    reached = replace(
+        val_obs, epoch=1, window_index=3, source_start_s=20.0, source_end_s=30.0,
+        mean_um=target_d, median_um=target_d, flow_readback=act_step.target_flow,
+    )
+    assert ctrl.propose(reached, [val_obs, reached], []).reason == "within_target_band"
+
+
+def test_route1_cnn_candidates_supplement_without_duplicate_or_weak_threshold() -> None:
+    def row(a, b, origin, score=0.0, threshold=0.5):
+        return dict(interval=[a, b], origins=[[origin, "local_mlp"]], yolo_confidence=score,
+                    cnn_thresholds=[threshold], cnn_body_probability=0.8)
+
+    primary = row(30, 75, "yolo", score=0.8)
+    additional = row(90, 140, "cnn")
+    additional["origins"].append(["yolo", "raw"])
+    additional["yolo_confidence"] = 0.9
+    candidates = [row(38, 81, "cnn"), row(150, 190, "cnn", threshold=0.3), additional, primary]
+    assert select_route1_candidates(candidates, "local_mlp") == [primary]
+    assert select_route1_candidates(candidates, "local_mlp", include_cnn=True) == [
+        primary, {**additional, "yolo_confidence": 0.0},
+    ]
+
+
+def test_decoupled_replans_after_first_hop_reaches_target() -> None:
+    from backend.campaign import WindowObservation
+
+    start, intermediate, goal = FlowPair(50, 20), FlowPair(55, 21), FlowPair(60, 22)
+    baseline_um, target_um = 78.0, 74.0
+    nodes = [
+        replace(
+            _make_node(flow.as_tuple(), math.exp(diameter_um_to_log_ratio(diameter))),
+            chip="same_chip",
+            standard_error=0.002,
+        )
+        for flow, diameter in ((start, baseline_um), (goal, target_um))
+    ]
+    controller = DecoupledQualityMPCController(
+        grid_flows=[start, intermediate, goal], calibration_nodes=nodes,
+        settle_windows_after_move=1, max_step_ul_min=5.0,
+    )
+    controller.reset({
+        "protocol": {"chip_id": "same_chip", "target_diameter_um": target_um, "tolerance_um": 0.2},
+        "baseline_flow": start.to_dict(), "baseline_um": baseline_um,
+    })
+    initial = WindowObservation(
+        epoch=0, window_index=1, source_start_s=0.0, source_end_s=10.0,
+        valid_frames=10, expected_frames=10, mean_um=baseline_um, median_um=baseline_um, flow_readback=start,
+    )
+    assert controller.propose(initial, [initial], []).target_flow == intermediate
+    assert controller.decision_trace[-1]["remaining_planned_hops"] == 1
+    arrived = replace(
+        initial, epoch=1, window_index=2, source_start_s=10.0, source_end_s=20.0,
+        mean_um=target_um, median_um=target_um, flow_readback=intermediate,
+    )
+    assert controller.propose(arrived, [initial, arrived], []).reason == "within_target_band"
 
 
 def test_route1_v2_flat_field_baseline_bootstrap_dual_channel_and_ensemble() -> None:

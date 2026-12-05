@@ -34,6 +34,7 @@ from .runners import (
     SealedScanOracle,
     run_isolated_restart,
     run_long_horizon_watch,
+    run_multi_arm_closed_loop,
     run_paired_closed_loop,
     run_sealed_scan,
 )
@@ -65,6 +66,7 @@ __all__ = [
     "plug_lengths_to_conditional_diameters_um",
     "run_isolated_restart",
     "run_long_horizon_watch",
+    "run_multi_arm_closed_loop",
     "run_paired_closed_loop",
     "run_sealed_scan",
     "write_campaign_bundle",

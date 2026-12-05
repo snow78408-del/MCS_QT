@@ -23,6 +23,7 @@ import math
 from typing import Any, Sequence
 
 import numpy as np
+from scipy.interpolate import PchipInterpolator
 from scipy.special import ndtr
 
 from .goal_calibration_design import (
@@ -111,32 +112,34 @@ def _evaluate_donor_shape_scale_invariant(
     geometry: ChannelGeometry | None = None,
     donor_geometry: ChannelGeometry = REFERENCE_50UM_GEOMETRY,
 ) -> np.ndarray:
-    """Evaluate a donor HistoricalShape on target grid with exact dimensionless transfer.
-
-    1. When geometry matches donor_geometry (or is None), evaluates ``shape(grid_arr)`` directly.
-    2. For a new chip geometry (e.g., 80/100 um), first maps flows via matched superficial
-       velocity ``Q_ref = s_hyd * Q_target``.
-    3. If the donor shape is 1D (e.g., fixed Q2 = 20 uL/min on 50 um chips) and the user
-       sweeps a non-matched Q2 on the new chip, smoothly projects onto the donor's flow-ratio
-       curve ``ln(Q1/Q2)`` at the donor's own Q2 so cross-size shape transfer never silently
-       drops to NaN!
-    """
-    if geometry is None or math.isclose(geometry.hydraulic_scale_to(donor_geometry), 1.0, rel_tol=1e-9):
+    """Transfer on log(phi), without extrapolating in capillary proxy or branch."""
+    if geometry is None or geometry == donor_geometry:
         return np.asarray(shape(grid_arr), dtype=np.float64)
 
+    if not math.isclose(geometry.height_um / geometry.width_um,
+                        donor_geometry.height_um / donor_geometry.width_um, rel_tol=1e-6):
+        return np.full(len(grid_arr), np.nan)
     ref_flows = geometry.to_reference_flows(grid_arr, donor_geometry)
-    direct = np.asarray(shape(ref_flows), dtype=np.float64)
-    if int(np.isfinite(direct).sum()) >= 2:
-        return direct
+    points = np.asarray([node.flow for node in shape.nodes], dtype=np.float64)
+    if shape.rank != 1 or np.ptp(points[:, 1]) > 1e-7:
+        return np.asarray(shape(ref_flows), dtype=np.float64)
 
-    # 1D ratio-matched projection for fixed-Q2 donors evaluated at arbitrary new-chip Q2.
-    nodes = getattr(shape, "nodes", ())
-    if len(nodes) >= 2:
-        donor_q2 = float(np.median([n.flow[1] for n in nodes]))
-        ratios = grid_arr[:, 0] / grid_arr[:, 1]
-        ratio_matched_flows = np.column_stack((ratios * donor_q2, np.full(len(grid_arr), donor_q2)))
-        return np.asarray(shape(ratio_matched_flows), dtype=np.float64)
-    return direct
+    donor_coordinates = _coordinates(points)
+    order = np.argsort(donor_coordinates[:, 0])
+    donor_phi, donor_total = donor_coordinates[order].T
+    target_phi, target_total = _coordinates(ref_flows).T
+    if not np.allclose(ref_flows[:, 1], points[0, 1], rtol=1e-7, atol=1e-7):
+        # A 1-D fixed-water experiment contains no independent total-flow support
+        # at a matched ratio. Marginal coordinate ranges cannot establish it.
+        supported_branch = np.isclose(ref_flows[:, 1], points[0, 1], rtol=1e-7, atol=1e-7)
+    else:
+        supported_branch = np.ones(len(ref_flows), dtype=bool)
+    supported = (supported_branch & (target_phi >= donor_phi[0] - 1e-10)
+                 & (target_phi <= donor_phi[-1] + 1e-10)
+                 & (target_total >= donor_total.min() - 1e-10) & (target_total <= donor_total.max() + 1e-10))
+    log_sizes = np.log([node.mean_ratio for node in shape.nodes])[order]
+    curve = PchipInterpolator(donor_phi, log_sizes, extrapolate=False)
+    return np.where(supported, curve(np.clip(target_phi, donor_phi[0], donor_phi[-1])), np.nan)
 
 
 @dataclass(frozen=True, slots=True)
@@ -145,7 +148,7 @@ class EventTriggerConfig:
 
     horizon_windows: int = 6
     switch_cost_windows: float = 0.85
-    oil_penalty_weight: float = 0.08
+    oil_penalty_weight: float = 0.0
     conformal_z: float = 1.96
     min_prob_gain: float = 0.05
     max_filament_fraction: float = 0.25
@@ -198,6 +201,7 @@ def evaluate_event_trigger(
     current_flow: Flow,
     candidate_flow: Flow,
     measurement_se_um: float | None = None,
+    planned_restarts: int = 1,
     config: EventTriggerConfig | None = None,
 ) -> dict[str, Any]:
     """Event-triggered impulse control Bellman criterion + conformal uncertainty deadband.
@@ -208,10 +212,13 @@ def evaluate_event_trigger(
          [target_um - tol, target_um + tol], hold silently (never chase single-window noise).
       2. Impulse switching criterion over horizon H:
            J_stay   = H * (1 - P_stay)
-           J_switch = C_switch + (H - 1) * (1 - P_cand) + lambda_oil * max(0, ratio_cand - ratio_cur)
+           J_switch = k * C_switch + (k - 1) * (1 - P_stay) + (H - k) * (1 - P_cand)
+                      + lambda_oil * max(0, ratio_cand - ratio_cur)
          Actuate ONLY when J_stay - J_switch > 0 and P_cand - P_stay >= min_prob_gain.
     """
     cfg = config or EventTriggerConfig()
+    if planned_restarts < 1:
+        raise ValueError("A corrective route must have at least one pump restart")
     err_um = float(measured_um) - float(target_um)
     half_width_um = (
         float(cfg.conformal_z * max(0.0, measurement_se_um))
@@ -232,7 +239,12 @@ def evaluate_event_trigger(
 
     h = float(cfg.horizon_windows)
     j_stay = h * (1.0 - p_stay)
-    j_switch = cfg.switch_cost_windows + max(0.0, h - 1.0) * (1.0 - p_cand) + cfg.oil_penalty_weight * oil_inc
+    j_switch = (
+        planned_restarts * cfg.switch_cost_windows
+        + min(h - 1.0, planned_restarts - 1.0) * (1.0 - p_stay)
+        + max(0.0, h - planned_restarts) * (1.0 - p_cand)
+        + cfg.oil_penalty_weight * oil_inc
+    )
     net_benefit = j_stay - j_switch
     prob_gain = p_cand - p_stay
 
@@ -242,6 +254,9 @@ def evaluate_event_trigger(
     elif half_width_um > 0.0 and ci_overlaps_band:
         should_actuate = False
         reason = "within_conformal_uncertainty_band"
+    elif planned_restarts > cfg.horizon_windows:
+        should_actuate = False
+        reason = "route_exceeds_event_horizon"
     elif prob_gain < cfg.min_prob_gain:
         should_actuate = False
         reason = "insufficient_attainment_probability_gain"
@@ -384,17 +399,17 @@ def select_decoupled_target_index(
     quality_mode: str = "floor_gate",
     quality_floor: float = DEFAULT_TARGET_QUALITY_FLOOR,
     probability_equivalence: float = DEFAULT_PROBABILITY_EQUIVALENCE,
+    max_step_ul_min: float | None = None,
 ) -> tuple[int | None, dict[str, Any]]:
     """Select target flow with decoupled feasibility gating and low-oil tie-breaking.
 
     Priority order (aligned with AGENTS.md):
     1. Filter out candidates below ``quality_floor`` when ``quality_mode == "floor_gate"``
-       (falling back to all candidates if every candidate is below the floor).
+       and skip unreachable candidates when a step limit is supplied.
     2. Maximize target band attainment probability (without multiplicative quality
        skew distorting interior targets when ``floor_gate`` or ``none`` is used).
-    3. Among near-equivalent candidates (within ``probability_equivalence`` of the
-       best probability), prefer lower oil-to-water ratio Q1/Q2, lower Q1, higher
-       probability, and smaller step distance from current flow.
+    3. Among near-equivalent candidates, prefer fewer pump restarts, then lower
+       oil-to-water ratio Q1/Q2 and lower Q1.
     """
     if not candidates:
         return None, {"pool": [], "gated_out": [], "quality_mode": quality_mode}
@@ -404,12 +419,8 @@ def select_decoupled_target_index(
 
     gated_out: list[int] = []
     if quality_mode == "floor_gate":
-        safe_pool = [i for i in candidates if float(qual[i]) >= quality_floor]
-        if safe_pool:
-            gated_out = [i for i in candidates if i not in safe_pool]
-            pool = safe_pool
-        else:
-            pool = list(candidates)
+        pool = [i for i in candidates if float(qual[i]) >= quality_floor]
+        gated_out = [i for i in candidates if i not in pool]
         scores = probs
     elif quality_mode == "multiplicative":
         pool = list(candidates)
@@ -420,12 +431,28 @@ def select_decoupled_target_index(
     else:
         raise ValueError(f"Unsupported quality_mode: {quality_mode!r}")
 
+    routes: dict[Flow, list[Flow]] = {}
+    if max_step_ul_min is not None and pool:
+        route_grid = (
+            [q for i, q in enumerate(grid) if float(qual[i]) >= quality_floor]
+            if quality_mode == "floor_gate" else grid
+        )
+        routes = _bounded_flow_paths(grid[current_index], route_grid, max_step_ul_min)
+        pool = [i for i in pool if grid[i] in routes and routes[grid[i]]]
+    if not pool:
+        return None, {"pool": [], "gated_out": gated_out, "quality_mode": quality_mode}
+
+    pool = [i for i in pool if math.isfinite(scores[i]) and scores[i] > 0.0]
+    if not pool:
+        return None, {"pool": [], "gated_out": gated_out, "quality_mode": quality_mode,
+                      "reason": "no_positive_attainment_probability"}
     best = max(float(scores[i]) for i in pool)
     threshold = max(0.95 * best, best - probability_equivalence)
     equivalent = [i for i in pool if float(scores[i]) >= threshold]
     chosen = min(
         equivalent,
         key=lambda i: (
+            len(routes.get(grid[i], ())),
             grid[i][0] / grid[i][1],
             grid[i][0],
             -float(scores[i]),
@@ -437,6 +464,7 @@ def select_decoupled_target_index(
         "chosen_flow": list(grid[chosen]),
         "chosen_prob": float(probs[chosen]),
         "chosen_quality": float(qual[chosen]),
+        "trajectory": [list(q) for q in routes.get(grid[chosen], ())],
         "pool": list(pool),
         "gated_out": gated_out,
         "equivalent_indices": list(equivalent),
@@ -457,33 +485,26 @@ def plan_bounded_oil_trajectory(
     target (e.g., at Q1=80 uL/min when target is at Q1=50 uL/min on grid 30..110),
     respecting the pump's per-step slew limit without abandoning reachable targets.
     """
-    if start_flow == target_flow:
-        return []
-    if abs(target_flow[0] - start_flow[0]) <= max_step_ul_min + 1e-9 and abs(target_flow[1] - start_flow[1]) <= max_step_ul_min + 1e-9:
-        return [target_flow]
+    return _bounded_flow_paths(start_flow, (*grid, target_flow), max_step_ul_min).get(target_flow, [])
 
-    # BFS on legal grid edges for exact minimal-hop path.
-    same_q2 = [q for q in grid if math.isclose(q[1], start_flow[1], abs_tol=1e-6) and math.isclose(q[1], target_flow[1], abs_tol=1e-6)]
-    if start_flow not in same_q2:
-        same_q2.append(start_flow)
-    if target_flow not in same_q2:
-        same_q2.append(target_flow)
-    queue: list[tuple[Flow, list[Flow]]] = [(start_flow, [])]
-    visited = {start_flow}
-    while queue:
-        cur, path = queue.pop(0)
+
+def _bounded_flow_paths(start: Flow, grid: Sequence[Flow], max_step: float) -> dict[Flow, list[Flow]]:
+    """Find shortest transaction paths while respecting the step limits on both pumps."""
+    if not valid_flows(start) or not math.isfinite(max_step) or max_step <= 0.0:
+        return {}
+    unexplored = dict.fromkeys(q for q in grid if q != start and valid_flows(q))
+    paths: dict[Flow, list[Flow]] = {start: []}
+    queue = [start]
+    for current in queue:
         neighbors = [
-            q for q in same_q2
-            if q not in visited and abs(q[0] - cur[0]) <= max_step_ul_min + 1e-9
+            q for q in unexplored
+            if max(abs(q[0] - current[0]), abs(q[1] - current[1])) <= max_step + 1e-9
         ]
-        neighbors.sort(key=lambda q: abs(q[0] - target_flow[0]))
-        for nxt in neighbors:
-            nxt_path = path + [nxt]
-            if nxt == target_flow:
-                return nxt_path
-            visited.add(nxt)
-            queue.append((nxt, nxt_path))
-    return []
+        for q in neighbors:
+            del unexplored[q]
+            paths[q] = [*paths[current], q]
+        queue.extend(neighbors)
+    return paths
 
 
 def bayesian_exploration_trap_summary(

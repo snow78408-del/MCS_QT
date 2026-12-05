@@ -303,9 +303,9 @@ def render_flowchart(output_dir: Path, *, lang: str = "en") -> dict[str, str]:
         0.172,
         "1. 实时取帧与\n管壁扶正定位" if zh else "1. Live Frame &\nWall Rectification",
         (
-            "明场工业相机 / 时序帧流\n沿内壁几何扶正为通道条带\n50 µm 通道像素先验核验\n（20–38 px 防误锁护栏）"
+            "明场相机 100 FPS 高速混叠流\n沿内壁几何扶正为通道条带\n几何自适应通道像素先验\n（随 50/80/100 µm 自动放缩）"
             if zh
-            else "Bright-field CMOS\n(100 FPS / chron. stream)\nAlign walls → strip\n50 µm span prior check\n(20–38 px sanity gate)"
+            else "Bright-field CMOS (100 FPS)\nAlign walls → rectified strip\nGeometry-aware span prior\n(scales 50 → 80/100 µm)"
         ),
         fc=BLUE_BG,
         ec=BLUE,
@@ -352,11 +352,11 @@ def render_flowchart(output_dir: Path, *, lang: str = "en") -> dict[str, str]:
         0.668,
         0.168,
         0.172,
-        "4. 第三层 A：物理拓扑\n与 Kymograph 守卫" if zh else "4. Tier 3A: Physical &\nKymograph Guard",
+        "4. 第三层 A：平场拓扑\n与 Kymograph 守卫" if zh else "4. Tier 3A: Flat-Field &\nKymograph Guard",
         (
-            "上游亮芯-暗壁圆柱透镜连丝桥\nCNN 上游油隙断离连续性检查\n半滴边界截断 / 低信噪比门禁\nKymograph v=0 固定污点过滤"
+            "空管道平场扣除后亮芯连丝桥\n硬连丝(丝带/CNN闭合)硬拦截\n软连丝疑点交 DINO 颈部仲裁\n半滴/遮挡/v=0 静止脏污门禁"
             if zh
-            else "Upstream bright-core\n  cylindrical-lens bridge\nCNN upstream oil gap\nHalf-droplet / SNR gate\nKymograph v=0 dust filter"
+            else "Flat-field bright-core bridge\nHard filament → block directly\nSoft suspect → DINO neck vote\nHalf / occluded / v=0 dust gate"
         ),
         fc=AMBER_BG,
         ec=AMBER,
@@ -480,13 +480,13 @@ def render_flowchart(output_dir: Path, *, lang: str = "en") -> dict[str, str]:
         0.520,
         0.492,
         0.098,
-        "连续多帧时空上下文（8 帧滚动 Kymograph 时空图缓存）" if zh else "Continuous Multi-Frame Spatiotemporal Context (Rolling 8-Frame Kymograph Buffer)",
+        "高速混叠流时空背景与群体共识（15 帧时间中位背景 + Kymograph + 窗口 MAD）" if zh else "High-Speed Aliased-Flow Temporal Background & Ensemble Consensus (No ID Tracking)",
         (
-            "沿时间轴堆叠通道中心线强度 (t, x)：真实液滴呈平行斜条纹（下游匀速平推 v > 0）；\n"
-            "固定污点/遮挡呈竖直静止线（v = 0，4 帧预热后 100% 剔除）；连续射流呈上游持续不断带。"
+            "100 FPS 下液滴高速跨视野（vΔt > FOV）：按像素取滚动时间中位背景精确扣除管壁暗影；\n"
+            "静止污点/划痕呈 v=0 竖线 100% 剔除；稳态窗口按群体 MAD 滤除单帧跳变并输出共形不确定度 σ_vis。"
             if zh
-            else "Stacks rectified 1D centerline intensity over time (t, x): moving droplets form coherent diagonal stripes (v > 0),\n"
-            "fixed dirt/occlusions form vertical stripes (v = 0 → 100% rejected after 4 frames), continuous jetting forms persistent upstream band."
+            else "At 100 FPS (vΔt > FOV), fast uncorrelated droplets yield exact pixel-wise temporal median background I_bg;\n"
+            "fixed dust forms vertical v=0 streaks (100% rejected); window MAD consensus rejects glitches & outputs σ_vis."
         ),
         fc="#FFFFFF",
         ec="#607D8B",
@@ -540,11 +540,11 @@ def render_flowchart(output_dir: Path, *, lang: str = "en") -> dict[str, str]:
         0.278,
         0.165,
         0.124,
-        "本片启动期干净液滴\n（N = 5–10 滴）" if zh else "Clean Startup\nDroplets (N = 5–10)",
+        "两级无标注启动自举\n（N = 5–8 滴）" if zh else "Two-Tier Label-Free\nBootstrap (N = 5–8)",
         (
-            "经第三层 A 核验的当前芯片\n任意稳定流量干净完整液滴\n（同芯片、同光照、同光路）"
+            "优先采纯干净滴；不足 3 颗则\n降级到高置信拓扑洁净滴兜底\n（解开弱 CNN 新片建库死锁）"
             if zh
-            else "Verified by Tier 3A on\ncurrent chip (any Q1/Q2,\nany channel width W).\nSame lighting & optics."
+            else "Tier-1 clean droplets first;\nfallback to topology-clean\nhigh-YOLO (unblocks weak CNN)"
         ),
         fc="#FFFFFF",
         ec=PURPLE,
@@ -629,11 +629,11 @@ def render_flowchart(output_dir: Path, *, lang: str = "en") -> dict[str, str]:
         0.044,
         0.180,
         0.174,
-        "计算到本片库 M_chip 的\n余弦最近邻异常距离" if zh else "Cosine NN Distance\nto Chip Bank M_chip",
+        "双通道独立余弦距离\n（防本体/颈部互相掩盖）" if zh else "Dual-Channel Cosine NN\nDistances to M_chip",
         (
-            "d_body = min(1 − cos(e_b, M_b))\nd_neck = min(1 − cos(e_n, M_n))\nd = 0.35 d_body + 0.65 d_neck\n\n同芯片同光照对照 →\n跨日域偏移在数学上抵消"
+            "d_body = min(1 − cos(e_b, M_b))\nd_neck = min(1 − cos(e_n, M_n))\n分别定标独立共形阈值 τ_b, τ_n\n\n同芯片同光照对照 →\n跨日域偏移在数学上抵消"
             if zh
-            else "d_body = min(1 − ⟨e_b, M_b⟩)\nd_neck = min(1 − ⟨e_n, M_n⟩)\nd = 0.35 d_body + 0.65 d_neck\n\nSame chip → illumination\nshift cancels identically"
+            else "d_body = min(1 − cos(e_b, M_b))\nd_neck = min(1 − cos(e_n, M_n))\nIndependent τ_body & τ_neck\n\nSame chip → illumination\nshift cancels identically"
         ),
         fc="#FFFFFF",
         ec=PURPLE,
@@ -646,11 +646,11 @@ def render_flowchart(output_dir: Path, *, lang: str = "en") -> dict[str, str]:
         0.044,
         0.182,
         0.174,
-        "共形统计裁决\n（p 值 vs τ_chip）" if zh else "Conformal Decision\n(p-value vs τ_chip)",
+        "双通道共形裁决\n（同步输出 p 值给 MPC）" if zh else "Dual Conformal Verdict\n(Feeds p-value to MPC)",
         (
-            "d ≤ τ_chip（符合本片正常分布）：\n  确认放行并送入闭环 MPC\n\nd > τ_chip（显著偏离本片库）：\n  拒识挂起，阻断脏尺寸反馈\n  全量写入审计追踪日志"
+            "d_b ≤ τ_b 且 d_n ≤ τ_n：\n  确认放行（含软连丝颈部平反）\n\n任一超限（异常/连丝）：\n  拒识挂起，连丝率直传 MPC\n  触发安全静默，绝不误停泵"
             if zh
-            else "d ≤ τ_chip (normal):\n  Confirm & rescue to MPC\n\nd > τ_chip (anomalous):\n  Abstain size feedback\n  Log full audit trace"
+            else "d_b ≤ τ_b AND d_n ≤ τ_n:\n  Rescue to MPC (with p-value)\n\nEither exceeds bound:\n  Abstain & send filament alert\n  to MPC Safe Hold (0 false trip)"
         ),
         fc="#FFFFFF",
         ec=TEAL,

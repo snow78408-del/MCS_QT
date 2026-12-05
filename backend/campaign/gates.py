@@ -315,6 +315,7 @@ def compare_paired_win_ratio(
     *,
     time_threshold_s: float = 20.0,
     ratio_threshold: float = 0.10,
+    chapter3: bool = False,
 ) -> dict[str, Any]:
     """Hierarchical paired comparison aligned with AGENTS.md 2026-11-28 priorities."""
     a_entered = bool(arm_a.get("entered_closed_loop", True))
@@ -326,11 +327,12 @@ def compare_paired_win_ratio(
             "criterion": "baseline_or_reset_mismatch",
         }
 
-    a_ok = bool(arm_a.get("achieved_and_held", False))
-    b_ok = bool(arm_b.get("achieved_and_held", False))
+    success_key = "active_arrival_proven" if chapter3 else "achieved_and_held"
+    a_ok = bool(arm_a.get(success_key, False))
+    b_ok = bool(arm_b.get(success_key, False))
     if a_ok != b_ok:
         winner = arm_a_name if a_ok else arm_b_name
-        return {"winner": winner, "decided_at_tier": 1, "criterion": "achieved_and_held"}
+        return {"winner": winner, "decided_at_tier": 1, "criterion": success_key}
     if not a_ok and not b_ok:
         return {"winner": "tie", "decided_at_tier": 1, "criterion": "both_failed"}
 
@@ -345,9 +347,15 @@ def compare_paired_win_ratio(
             "delta": b_actions - a_actions,
         }
 
+    if chapter3:
+        delta = int(arm_b.get("feedback_corrections", 0)) - int(arm_a.get("feedback_corrections", 0))
+        if delta:
+            return {"winner": arm_a_name if delta > 0 else arm_b_name, "decided_at_tier": 2,
+                    "criterion": "feedback_corrections", "delta": delta}
+
     a_time = arm_a.get("time_to_confirmed_hold_s")
     b_time = arm_b.get("time_to_confirmed_hold_s")
-    if a_time is not None and b_time is not None and abs(float(a_time) - float(b_time)) > time_threshold_s:
+    if not chapter3 and a_time is not None and b_time is not None and abs(float(a_time) - float(b_time)) > time_threshold_s:
         winner = arm_a_name if float(a_time) < float(b_time) else arm_b_name
         return {
             "winner": winner,
@@ -362,7 +370,7 @@ def compare_paired_win_ratio(
         winner = arm_a_name if float(a_ratio) < float(b_ratio) else arm_b_name
         return {
             "winner": winner,
-            "decided_at_tier": 4,
+            "decided_at_tier": 3 if chapter3 else 4,
             "criterion": "final_q1_q2_ratio",
             "delta_ratio": float(b_ratio) - float(a_ratio),
         }

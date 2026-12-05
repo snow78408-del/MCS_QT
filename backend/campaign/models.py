@@ -14,7 +14,7 @@ from backend.pump_hardware.invariants import (
 
 VALID_PAPER_TRACKS = frozenset({"sjr1", "sjr2", "sjr3", "shared"})
 VALID_CAMPAIGN_MODES = frozenset(
-    {"sealed_scan", "isolated_restart", "paired_closed_loop", "long_horizon_watch"}
+    {"sealed_scan", "isolated_restart", "paired_closed_loop", "multi_arm_closed_loop", "long_horizon_watch"}
 )
 VALID_REGIME_LABELS = frozenset(
     {"complete_droplet", "unbroken_filament", "half_droplet", "occluded", "no_droplets", "undetermined"}
@@ -93,6 +93,7 @@ class WindowObservation:
     effective_droplet_count: int | None = None
     conformal_p_median: float | None = None
     filament_frame_fraction: float | None = None
+    metrology: dict[str, Any] | None = None
 
     def __post_init__(self) -> None:
         if self.expected_frames <= 0:

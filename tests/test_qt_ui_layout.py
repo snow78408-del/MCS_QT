@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 from types import SimpleNamespace
 
@@ -107,6 +108,34 @@ def test_parameter_page_uses_bounded_inputs_with_units() -> None:
     assert page_app.saved["target_feedforward_enabled"] is True
     assert page_app.saved["disturbance_feedforward_enabled"] is False
     assert page_app.shown == "video"
+    page.close()
+
+
+def test_parameter_page_displays_saved_optical_calibration(tmp_path) -> None:
+    _application()
+    path = tmp_path / "optical.json"
+    record = {
+        "schema_version": 1,
+        "calibration_id": "stage-micrometer-test",
+        "created_at": "2026-12-04T14:00:00+08:00",
+        "magnification": "4x objective, 10x/22 eyepiece",
+        "view_id": "camera-full-frame",
+        "pixel_to_micron": 0.16,
+        "uncertainty_um_per_px": 0.001,
+        "calibration_image_sha256": "a" * 64,
+    }
+    path.write_text(json.dumps(record), encoding="utf-8")
+    page_app = _PageApp({"calibration_path": str(path), "calibration": record})
+    page = ParameterPage(page_app)
+
+    page.mag.setValue(4.0)
+    assert "标定比例\n0.160000" in page.scale_summary.text()
+    assert "已加载像素标定" in page.calibration_summary.text()
+    page.submit()
+    assert page_app.saved["pixel_to_micron"] == 0.16
+
+    page.calibration_path.clear()
+    assert "预估比例" in page.scale_summary.text()
     page.close()
 
 

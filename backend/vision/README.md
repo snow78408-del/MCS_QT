@@ -1,5 +1,25 @@
 # vision 模块
 
+## 第二章 Route 1
+
+`Route1RecognitionSession.from_verified_references` 使用同一片芯片的 5–10 个已确认完整液滴建立 DINO 局部参考库。输入保持为扶正后的原生灰度条带，返回通过相位、完整性和端点复核的区间。更换成像视野后需重新建库。
+
+- YOLO 锚定候选，CNN 的 0.3、0.5、0.7 相位交叉核对本体和油隙。两个交叉阈值支持且与 YOLO 不重叠的 CNN 候选进入复核。
+- 端点精修结合学习模型、分侧相位交叉和必要的原图边缘证据。端点移动受通道跨度和相邻候选约束。
+- 清晰完整滴直接通过。DINO 使用本体和上游颈部两个视角，复核疑似连接、光学证据冲突和靠近视野边缘的候选。明确遮挡、截断和长丝走物理拒识。
+
+离线消融从项目根目录用 `.venv/Scripts/python.exe -m tools.run_chapter2_optical_ablation --help` 查看参数。每个输出目录的 `protocol.json` 保存实际参数、输入及模型哈希，`summary.json` 保存各开关、逐片结果和检查状态。DINO 开关复用完全相同的候选，端点按同一个原始锚点配对。传入 `optics=None` 可复跑较早冻结的 Route 1 方案。
+
+跨芯片归档诊断使用 `tools.run_chapter2_review_followup`，连续和间隔帧的固定纹理对照使用 `tools.run_chapter2_temporal_probe`。两者读取先前冻结的实验输入并核对权重。前者核对历史两组实际输出，保留固定候选池的 DINO 单因素臂、同锚点端点对照和严格逐滴尺寸指标。
+
+Route 1 默认在有采集顺序的输入上使用滚动背景。背景仅使用同一采集标识下此前帧，允许递增帧号有间隔。背景就绪后，对 YOLO 和 CNN 候选都核对前景残差。核验故障、重置工作点或更换视野时重新建立背景。
+
+`Route1RecognitionSession.from_verified_references(..., endpoint_refiner=...)` 可用 `JointEndpointRefiner` 单独精修已确认完整滴的两端。启用后只在原始锚点上校正一次。原图轴向梯度峰限制轴长变化的方向与幅度。每端需要 CNN 局部相位跃迁或原图相对梯度证据，并检查平移扰动后端点稳定性。完整滴的原始区间、提议端点、风险和光学测量状态写入候选轨迹。尺寸存疑的完整滴记录在 `size_pending_intervals`。观察器用 `intervals` 计算尺寸，另外记录完整滴和可测滴数。
+
+离线权重由 `tools.train_route1_joint_endpoints` 训练，用精确参考匹配实际候选，按实验日外层留出，并仅用其余日内层选择端点模型和尺寸门槛。`tools.run_route1_optics_repair --endpoint-holdout --stage-ablation --dino-ablation --include-core` 分别复核历史扩展组和核心组。DINO 开关使用同一批候选，尺寸误差沿用端点修正前的配对。各工具的 `--help` 列出冻结包、原图归档和输出参数。光学像素结果按芯片及权重暴露范围汇总。
+
+前瞻离线验收用 `tools.run_chapter2_acceptance freeze --joint-endpoint <report.json> --dual-endcaps` 固定新候选、权重和训练来源。`run` 使用新芯片的独立启动参考与评分原图，按常规稳态和故障压力分别统计。尺寸验收采用有精确端点的原图。近似标注仅用于检出和误差诊断。
+
 2026-11-19离线难例研究增加同一DINO复核器的可选三输出契约
 `review_task='phase_object_and_extent'`：水相、独立完整滴、端点范围分别训练。
 线性头和已有`context_mlp_v1`保持原特征/骨干；旧单输出和双输出模型行为不变。
@@ -232,6 +252,12 @@ SAM2提示掩膜另存复核结果；复核状态、端点误差和物理尺寸�
 2026-11-09：在线相机识别与正式/实验MPC入口见
 [在线实机验证](../../docs/live_mpc_validation.md)。当前视野识别配置和尺度证据在
 同一会话绑定；复用壁线核验保留原图梯度、沿程支持及位置/倾角检查。
+
+`precheck_wall_centering()` 支持对称暗谷和斜照明带符号阶跃两种刚性双壁证据，
+记录 `wall_evidence_mode`、各分段峰值及两壁的线性内点。偏心判定采用轴向中点的平移。
+`fitted_walls` 供审图，自动居中只应用通过更严格宽差、倾角及交错子集检查的纯平移。
+粗定位只用于偏心告警。曝光位移和补偿长度的纯函数位于 `plug_geometry.py`，
+供离线敏感性分析显式调用，常规等效直径仍沿用原计量入口。
 
 2026-11-07：新增`tools/full_vision_replay.py`全正式帧冻结识别与中断续算，
 区别于此前1Hz识别抽样及全帧光学代理频谱。并列五分支，按时间加权，

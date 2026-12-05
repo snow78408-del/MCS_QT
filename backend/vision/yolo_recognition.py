@@ -6,6 +6,7 @@ import copy
 import hashlib
 import threading
 import uuid
+from dataclasses import dataclass
 
 import cv2
 import numpy as np
@@ -18,8 +19,24 @@ from .object_size_review import finish_object_review, validate_object_policy
 
 
 YOLO_PREPROCESS_MODES = frozenset(
-    {"percentile_1_99", "robust_interior_iqr", "channel_model_view"}
+    {"percentile_1_99", "robust_interior_iqr", "channel_model_view",
+     "isotropic_percentile_1_99", "isotropic_padded_1_99"}
 )
+
+
+@dataclass(frozen=True)
+class AxialYoloTransform:
+    x_scale: float = 1.0
+    x_offset: float = 0.0
+    y_scale: float = 1.0
+    y_offset: float = 0.0
+    content_rows: tuple[float, float] = (0.0, 128.0)
+
+    def forward_x(self, value: float) -> float:
+        return value * self.x_scale + self.x_offset
+
+    def inverse_x(self, value: float) -> float:
+        return (value - self.x_offset) / self.x_scale
 
 
 def axial_yolo_input(
@@ -28,20 +45,40 @@ def axial_yolo_input(
     preprocess_mode: str = "percentile_1_99",
     normalized=None,
     matrix=None,
+    return_transform: bool = False,
 ):
-    """Build YOLO BGR input AND return exact horizontal scale factor from native coordinates.
-
-    For ``percentile_1_99`` and ``robust_interior_iqr``, width equals ``gray.shape[1]`` and
-    ``x_scale == 1.0``. For ``channel_model_view``, the isotropic width produced by
-    ``model_view`` is preserved and ``x_scale == matrix[0, 0]`` must be used to map YOLO
-    horizontal boxes back to native coordinates via ``x_native = x_yolo / x_scale``.
-    """
+    """Return BGR and exact axial scale, or the full affine when requested."""
     if preprocess_mode not in YOLO_PREPROCESS_MODES:
         raise ValueError(f"Unsupported YOLO preprocess_mode: {preprocess_mode!r}")
+
+    def pack(image: np.ndarray, transform: AxialYoloTransform):
+        return cv2.cvtColor(image, cv2.COLOR_GRAY2BGR), transform if return_transform else transform.x_scale
+
+    def stretch(view: np.ndarray) -> np.ndarray:
+        low, high = np.percentile(view, [1, 99])
+        return np.clip((view.astype(np.float32) - low) * 255 / max(float(high - low), 2.0), 0, 255).astype(np.uint8)
+
+    def resize(view: np.ndarray, *, x_scale: float = 1.0, y_scale: float = 1.0):
+        vertical_resize = 128 / view.shape[0]
+        return pack(cv2.resize(view, (view.shape[1], 128)), AxialYoloTransform(
+            x_scale=x_scale, y_scale=y_scale * vertical_resize, y_offset=(vertical_resize - 1) / 2,
+        ))
+
     if preprocess_mode == "percentile_1_99":
-        low, high = np.percentile(gray, [1, 99])
-        image = np.clip((gray.astype(np.float32) - low) * 255 / max(float(high - low), 2.0), 0, 255).astype(np.uint8)
-        return cv2.cvtColor(cv2.resize(image, (gray.shape[1], 128)), cv2.COLOR_GRAY2BGR), 1.0
+        return resize(stretch(gray))
+    if preprocess_mode == "isotropic_percentile_1_99":
+        view, mat = model_view(gray, dict(channel_span_px=31, row_center=False))
+        return resize(stretch(view), x_scale=float(mat[0, 0]), y_scale=float(mat[1, 1]))
+    if preprocess_mode == "isotropic_padded_1_99":
+        height, width = gray.shape
+        if min(height, width) < 2:
+            raise ValueError("Padded YOLO preprocessing requires a two-dimensional channel strip")
+        scale = min(111 / (height - 1), 8191 / (width - 1))
+        pad = (127 - (height - 1) * scale) / 2
+        view = cv2.warpAffine(stretch(gray), np.array([[scale, 0., 0.], [0., scale, pad]]),
+                              (min(8192, int(np.ceil((width - 1) * scale)) + 1), 128),
+                              flags=cv2.INTER_LINEAR, borderValue=114)
+        return pack(view, AxialYoloTransform(scale, 0., scale, pad, (pad, 128 - pad)))
     if preprocess_mode == "robust_interior_iqr":
         height = int(gray.shape[0])
         margin = max(1, int(round(0.10 * height))) if height >= 10 else 0
@@ -52,7 +89,7 @@ def axial_yolo_input(
         low = med - 2.5 * iqr
         high = med + 2.5 * iqr
         image = np.clip((gray.astype(np.float32) - low) * 255 / max(high - low, 2.0), 0, 255).astype(np.uint8)
-        return cv2.cvtColor(cv2.resize(image, (gray.shape[1], 128)), cv2.COLOR_GRAY2BGR), 1.0
+        return resize(image)
     # channel_model_view preserves model_view width and reports exact horizontal scale matrix[0, 0].
     if normalized is not None and matrix is not None:
         view, mat = normalized, matrix
@@ -61,7 +98,7 @@ def axial_yolo_input(
     x_scale = float(mat[0, 0])
     low, high = np.percentile(view, [2, 98])
     image = np.clip((view.astype(np.float32) - low) * 255 / max(float(high - low), 1e-3), 0, 255).astype(np.uint8)
-    return cv2.cvtColor(cv2.resize(image, (view.shape[1], 128)), cv2.COLOR_GRAY2BGR), x_scale
+    return resize(image, x_scale=x_scale, y_scale=float(mat[1, 1]))
 
 
 def axial_yolo_image(gray, *, preprocess_mode: str = "percentile_1_99", normalized=None):
@@ -159,11 +196,12 @@ class YoloReviewedRecognition:
         normalized, matrix = model_view(gray, dict(channel_span_px=31, row_center=True))
         with self._lock:
             probability = self.cnn.probability(normalized)
-            yolo_img, yolo_x_scale = axial_yolo_input(
+            yolo_img, yolo_transform = axial_yolo_input(
                 gray,
                 preprocess_mode=self.parameters.get("preprocess_mode", "percentile_1_99"),
                 normalized=normalized,
                 matrix=matrix,
+                return_transform=True,
             )
             output = self.yolo.predict(
                 yolo_img,
@@ -180,11 +218,11 @@ class YoloReviewedRecognition:
             maps = self._correction_maps(gray, normalized)
         kept = []
         for box, score in sorted(zip(boxes, confidence), key=lambda v: -float(v[1])):
-            pair = [float(box[0]) / yolo_x_scale, float(box[2]) / yolo_x_scale]
+            pair = [yolo_transform.inverse_x(float(box[index])) for index in (0, 2)]
             if (
                 float(score) >= 0.1
                 and 0 < pair[0] < pair[1] < gray.shape[1] - 1
-                and not any(min(pair[1], p[1]) > max(pair[0], p[0]) for p, _ in kept)
+                and not any(min(pair[1], p[1]) >= max(pair[0], p[0]) for p, _ in kept)
             ):
                 kept.append((pair, float(score)))
         kept.sort(key=lambda v: v[0][0])
@@ -240,6 +278,7 @@ class YoloReviewedRecognition:
                 and not any(min(row['interval'][1], b) > max(row['interval'][0], a)
                             for a, b in ignored_ranges)],
             normalized=normalized,
+            normalized_cnn_probability=probability,
             matrix=matrix.tolist(),
             native_shape=list(gray.shape),
             native_sha256=hashlib.sha256(gray.tobytes()).hexdigest(),

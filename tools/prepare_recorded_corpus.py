@@ -98,7 +98,8 @@ def main(argv: list[str] | None = None) -> int:
     source_names = [Path(__file__), *[repo / "backend/pid_control/model_library" / name for name in
                     ("session_corpus.py", "corpus_review.py", "models.py")],
                     repo / "backend/vision/capsule_outline.py", repo / "backend/vision/completeness.py",
-                    repo / "backend/vision/rectified_roi.py", repo / "tools/precision_vision_lab.py",
+                    repo / "backend/vision/rectified_roi.py", repo / "backend/vision/rectified_measurement.py",
+                    repo / "tools/precision_vision_lab.py",
                     repo / "tools/full_vision_replay.py"]
     fingerprints = {str(p.relative_to(repo)): sha256(p) for p in source_names}
     sessions = discover_sessions(root)

@@ -19,6 +19,7 @@ Evaluates three complementary real-data checks (zero hardware operations):
 """
 from __future__ import annotations
 
+import argparse
 from collections import defaultdict
 import json
 from pathlib import Path
@@ -39,9 +40,10 @@ from backend.vision.per_chip_anomaly_dino import (
     PerChipAnomalyDinoBank,
     TemporalBackgroundEstimator,
     route1_review_frame,
+    select_route1_candidates,
     summarize_ensemble_window,
 )
-from backend.vision.recognition_scoring import compare as official_compare
+from backend.vision.recognition_scoring import aggregate, compare as official_compare
 from backend.vision.special_case_gate import SpecialCaseGateConfig, evaluate_special_case_gate
 
 JOINT_DIR = Path(r"E:\MCS_QT_Data\analysis\droplet_all_history_joint_20261127")
@@ -56,17 +58,77 @@ def _load_json(path: Path) -> Any:
 
 
 def _dedup_yolo(prep: dict[str, Any], primary_variant: str, min_conf: float = 0.15) -> list[dict[str, Any]]:
-    raw = [
-        c for c in prep["candidates"]
-        if ["yolo", primary_variant] in c["origins"] and float(c["yolo_confidence"]) >= min_conf
-    ]
-    raw.sort(key=lambda c: -float(c["yolo_confidence"]))
-    dedup: list[dict[str, Any]] = []
-    for c in raw:
-        a, b = c["interval"]
-        if not any(min(b, p["interval"][1]) > max(a, p["interval"][0]) for p in dedup):
-            dedup.append(c)
-    return dedup
+    return select_route1_candidates(prep["candidates"], primary_variant, min_yolo_confidence=min_conf)
+
+
+def eval_disjoint_candidate_ablation(recognizer: Any, encoder: Any, variant: str) -> dict[str, Any]:
+    """Compare the candidate sources on identical frames excluded from the DINO bank."""
+    by_chip: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for row in _load_json(JOINT_DIR / "known.json"):
+        if not row.get("partial_positive") and Path(row["view_path"]).exists():
+            by_chip[str(row["chip_group"])].append(row)
+
+    all_scores: dict[str, list[dict]] = defaultdict(list)
+    results = {}
+    cfg = SpecialCaseGateConfig(flow_direction=recognizer.metadata["flow_direction"], primary_yolo_confidence=0.75)
+    for chip, rows in sorted(by_chip.items()):
+        if len(rows) < 5 or sum(len(row["references"]) for row in rows) < 10:
+            continue
+        n_startup = min(6, len(rows) // 3)
+        startup, held_out = rows[:n_startup], rows[n_startup:40]
+        startup_sources = {row["source_sha256"] for row in startup}
+        examples = []
+        scores: dict[str, list[dict]] = defaultdict(list)
+        bank = None
+        for index, row in enumerate([*startup, *held_out]):
+            training = index < n_startup
+            if not training and row["source_sha256"] in startup_sources:
+                continue
+            gray = np.load(row["view_path"])
+            excluded = row.get("ignored_ranges") or ()
+            prep = recognizer.prepare(gray, ignored_ranges=excluded)
+            raw_prob = recognizer.cnn.probability(prep["normalized"])
+            scale = float(prep["matrix"][0][0])
+            prob = np.interp(np.arange(gray.shape[1]) * scale, np.arange(len(raw_prob)), raw_prob)
+            review_args = dict(
+                cnn_prob_native=prob, ignored_ranges=excluded, gate_config=cfg,
+                expected_span_px_range=(16.0, 45.0),
+            )
+            yolo = _dedup_yolo(prep, variant)
+            if training:
+                decisions = evaluate_special_case_gate(
+                    gray, yolo, cnn_prob_native=prob, ignored_ranges=excluded, config=cfg,
+                )["decisions"]
+                examples.extend((gray, dec["interval"]) for dec in decisions if dec["bootstrap_eligible"])
+                continue
+            if bank is None and len(examples) >= 3:
+                bank = PerChipAnomalyDinoBank(chip_id=chip, flow_direction=cfg.flow_direction)
+                bank.fit_from_clean_samples(encoder, examples[:8], source_label="disjoint_archived_startup")
+            combined = select_route1_candidates(prep["candidates"], variant, include_cnn=True)
+            original = recognizer.review(gray, prep)["intervals"]
+            outputs = {"current_chain": original}
+            for arm, candidates in (("route1_yolo", yolo), ("route1_yolo_cnn", combined)):
+                outputs[arm] = route1_review_frame(
+                    gray, candidates, dino_bank=bank, dino_encoder=encoder, **review_args,
+                )["size_feedback_eligible_intervals"]
+            for arm, intervals in outputs.items():
+                scores[arm].append(official_compare(
+                    intervals, row["references"], gray.shape[1],
+                    excluded=[*excluded, *(row.get("scoring_excluded_ranges") or ())],
+                ))
+        for arm, rows_scored in scores.items():
+            all_scores[arm].extend(rows_scored)
+        results[chip] = {
+            "startup_sources": sorted(startup_sources),
+            "bank_size": bank.bank_size if bank is not None else 0,
+            "arms": {arm: aggregate(values) for arm, values in scores.items()},
+        }
+    return {
+        "split": "Within-chip source-disjoint development check in archive order",
+        "hardware_operations": 0,
+        "by_chip": results,
+        "overall": {arm: aggregate(values) for arm, values in all_scores.items()},
+    }
 
 
 def eval_20_chips(recognizer: Any, encoder: Any, primary_variant: str) -> dict[str, Any]:
@@ -459,9 +521,20 @@ def eval_chrono_ensemble(recognizer: Any, encoder: Any, primary_variant: str) ->
 
 
 def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--candidate-ablation", type=Path, metavar="OUTPUT_JSON")
+    args = parser.parse_args()
     recognizer, _ = load_yolo_bundle(ONLINE_BUNDLE)
     encoder = recognizer.classifier.encoder
     primary_variant = recognizer.parameters.get("variant", "raw")
+
+    if args.candidate_ablation:
+        result = eval_disjoint_candidate_ablation(recognizer, encoder, primary_variant)
+        args.candidate_ablation.parent.mkdir(parents=True, exist_ok=True)
+        with args.candidate_ablation.open("x", encoding="utf-8") as stream:
+            json.dump(result, stream, indent=2, ensure_ascii=False)
+        print(json.dumps(result["overall"], ensure_ascii=False))
+        return 0
 
     chips_v2 = eval_20_chips(recognizer, encoder, primary_variant)
     fil_safety = eval_connected_filament_safety(recognizer, encoder)

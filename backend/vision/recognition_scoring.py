@@ -5,7 +5,8 @@ import numpy as np
 from scipy.optimize import linear_sum_assignment
 
 
-def compare(intervals: list, references: list, width: int, excluded=()) -> dict:
+def compare(intervals: list, references: list, width: int, excluded=(), *, association_intervals=None,
+            prefer_cardinality=False) -> dict:
     """One-to-one matches; count extra proposals instead of hiding them."""
     if any(not 0 < a < b < width - 1 or any(min(b, d) > max(a, c) for c, d in excluded) for a, b in references):
         raise ValueError("reference bodies must be complete and inside the declared scoring scope")
@@ -13,12 +14,18 @@ def compare(intervals: list, references: list, width: int, excluded=()) -> dict:
     # that overshoots an uncertain boundary still has a measurable endpoint
     # error and must not vanish from both recall and size scoring.
     usable = list(intervals)
+    locations = usable if association_intervals is None else list(association_intervals)
+    if len(locations) != len(usable):
+        raise ValueError("Each measurement needs exactly one detection association")
     overlap = np.array(
-        [[max(0.0, min(b, d) - max(a, c)) / (max(b, d) - min(a, c)) for c, d in usable] for a, b in references]
+        [[max(0.0, min(b, d) - max(a, c)) / (max(b, d) - min(a, c)) for c, d in locations] for a, b in references]
     ).reshape(len(references), len(usable))
     pairs = []
     if overlap.size:
-        ii, jj = linear_sum_assignment(1 - overlap)
+        benefit = overlap
+        if prefer_cardinality:
+            benefit = overlap + (overlap >= 0.5) * (min(overlap.shape) + 1)
+        ii, jj = linear_sum_assignment(benefit, maximize=True)
         pairs = [(int(i), int(j)) for i, j in zip(ii, jj) if overlap[i, j] >= 0.5]
     matches = [
         dict(
@@ -34,7 +41,8 @@ def compare(intervals: list, references: list, width: int, excluded=()) -> dict:
     extras = [
         p
         for j, p in enumerate(usable)
-        if j not in {b for _, b in pairs} and not any(min(p[1], d) > max(p[0], c) for c, d in excluded)
+        if j not in {b for _, b in pairs}
+        and not any(min(locations[j][1], d) > max(locations[j][0], c) for c, d in excluded)
     ]
     return dict(
         reference_count=len(references),
