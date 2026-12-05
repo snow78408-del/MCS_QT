@@ -72,6 +72,13 @@ class CalibratedPIController:
         self._integral = 0.0
         self._last_window = None
 
+    def set_target(self, target_um: float) -> None:
+        if not math.isfinite(target_um) or target_um <= 0:
+            raise ValueError("A positive finite reference is required")
+        if self._target != target_um:
+            self._target = target_um
+            self._integral = 0.0
+
     def propose(
         self, observation: WindowObservation, history: Sequence[WindowObservation],
         transactions: Sequence[PumpTransactionRecord],

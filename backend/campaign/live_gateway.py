@@ -35,6 +35,7 @@ from ..vision.rectified_measurement import precheck_wall_centering
 from ..vision.rectified_roi import rectify_channel_frame
 from ..vision.special_case_gate import SpecialCaseGateConfig, evaluate_special_case_gate
 from .models import FlowPair, PumpTransactionRecord, WindowObservation
+from .tier1_supervision import Tier1Metrology
 
 
 @dataclass(frozen=True, slots=True)
@@ -424,6 +425,7 @@ class ReplayFrameBenchGateway:
         flow_diameter_shift_um_per_ul: float = 0.0,
         reference_flow_q1: float = 40.0,
         reviewed_optical_intervals: bool = False,
+        tier1_metrology: Tier1Metrology | None = None,
     ) -> None:
         self.stream = stream
         self.pump = pump
@@ -438,6 +440,11 @@ class ReplayFrameBenchGateway:
         self._flow_shift = float(flow_diameter_shift_um_per_ul)
         self._ref_q1 = float(reference_flow_q1)
         self._reviewed_optical_intervals = reviewed_optical_intervals
+        self._tier1_metrology = tier1_metrology
+        if tier1_metrology is not None:
+            from ..vision.kymograph_guard import KymographTemporalGuard
+
+            self._tier1_temporal = KymographTemporalGuard()
         self._window_index = 0
         self.frame_audit_log: list[dict[str, Any]] = []
 
@@ -464,11 +471,15 @@ class ReplayFrameBenchGateway:
         special_counts: dict[str, int] = {}
         deep_wakeups = 0
         frame_hashes: list[str] = []
+        wall_statuses: set[str] = set()
+        static_artifact = optical_fault = False
+        filament_frames = 0
 
         inject_occluded = self._window_index in self._occluded_windows
         for _ in range(self.frames_per_window):
             sf = self.stream.next_frame(wrap=True)
             frame_hashes.append(sf.source_sha256)
+            wall_statuses.add(sf.geometry_status)
             if sf.geometry_status in {"geometry_offset_unresolved", "wall_evidence_unresolved"}:
                 special_counts[sf.geometry_status] = special_counts.get(sf.geometry_status, 0) + 1
                 self.frame_audit_log.append(dict(window_index=self._window_index, source=str(sf.path),
@@ -493,11 +504,27 @@ class ReplayFrameBenchGateway:
                 special_counts[k] = special_counts.get(k, 0) + int(v)
             clean_intervals = gate["size_feedback_eligible_intervals"]
             span_px = float(max(gray.shape[0] - 1, 1))
-            frame_diams = plug_lengths_to_conditional_diameters_um(
-                clean_intervals, span_px, channel_width_um=self.channel_width_um,
-                channel_height_um=self.channel_height_um,
-                volume_correction_factor=self.metrology['volume_correction_factor'],
-            )
+            if self._tier1_metrology is None:
+                frame_diams = plug_lengths_to_conditional_diameters_um(
+                    clean_intervals, span_px, channel_width_um=self.channel_width_um,
+                    channel_height_um=self.channel_height_um,
+                    volume_correction_factor=self.metrology['volume_correction_factor'],
+                )
+            else:
+                temporal = self._tier1_temporal.update(gray, clean_intervals,
+                                                        cnn_prob_native=analysis.get("cnn_prob_native"))
+                static_artifact |= bool(temporal["rejected_stationary_intervals"])
+                optical_fault |= bool(gate["category_counts"].get("occlusion_or_low_snr", 0))
+                filament_frames += int(bool(gate["category_counts"].get("unbroken_filament", 0)
+                                            or temporal["upstream_continuous_jetting_detected"]))
+                frame_diams = []
+                for a, b in temporal["accepted_intervals"]:
+                    apparent = (b - a) * self._tier1_metrology.width_um / span_px
+                    try:
+                        frame_diams.append(self._tier1_metrology.diameter_um(apparent, self.pump.current_flow))
+                    except ValueError:
+                        # A rejected physical interval contributes to the coverage denominator.
+                        continue
             if frame_diams:
                 valid_frames += 1
                 shift = self._flow_shift * (self.pump.current_flow.q1_ul_min - self._ref_q1)
@@ -538,6 +565,13 @@ class ReplayFrameBenchGateway:
         mean_val = float(np.mean(diameters)) if diameters else None
         med_val = float(median(diameters)) if diameters else None
         cv_val = (float(np.std(diameters) / mean_val * 100.0) if (diameters and mean_val and mean_val > 0.0) else None)
+        tier1_evidence = None
+        if self._tier1_metrology is not None:
+            tier1_evidence = self._tier1_metrology.evidence(
+                wall_status="centered" if wall_statuses == {"centered"} else "wall_evidence_unresolved",
+                static_artifact=static_artifact, optical_fault=optical_fault or inject_occluded,
+                source_frames=tuple(frame_hashes),
+            )
         return WindowObservation(
             epoch=self.pump.epoch_id,
             window_index=self._window_index,
@@ -551,7 +585,8 @@ class ReplayFrameBenchGateway:
             regime_label=regime,
             measurement_quality=quality,
             flow_readback=self.pump.current_flow,
-            metrology=dict(self.metrology),
+            metrology=tier1_evidence if tier1_evidence is not None else dict(self.metrology),
+            filament_frame_fraction=filament_frames / self.frames_per_window if tier1_evidence is not None else None,
         )
 
 

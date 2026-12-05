@@ -7,7 +7,8 @@
 | 文档 | 用途 |
 | --- | --- |
 | [control_tier1_paper_and_experiment_plan_20261206.md](control_tier1_paper_and_experiment_plan_20261206.md) | **【当前主用】国外控制大类一区 Top（*IEEE TIE / T-MECH / TII*，兼容 *CEJ / LOC*）论文蓝图与 `5–7 片` 务实真机方案（2026-12-06 定版）**：视觉观测器 + 历史先验热启动 + 停启恢复自适应 MPC 三支柱架构 |
-| [codex_task_control_tier1_alignment_20261206.md](codex_task_control_tier1_alignment_20261206.md) | **【当前执行】Codex 控制一区对齐任务指令书（2026-12-06）**：先提交上传既有 Git 基线，再完成一区审评、三支柱代码一体化、理论证明与全场景高保真仿真收官 |
+| [codex_task_control_tier1_alignment_20261206.md](codex_task_control_tier1_alignment_20261206.md) | **Codex 控制一区对齐任务指令书（2026-12-06，Phase 0/1/C 已验收）**：先提交上传既有 Git 基线（`55bd7d6`），再完成一区审评、三支柱代码重构、理论证明与首轮全场景仿真 |
+| [codex_task_control_tier1_hotfix_20261206.md](codex_task_control_tier1_hotfix_20261206.md) | **【当前执行】Codex 控制一区热修指令书（2026-12-06）**：修复去拖影先验口径 5 倍错配、2D 联合偏置/斜率防乒乓震荡、21 档精细 TS 编码网格与平滑 Pareto 代价，重跑 `v2` 全场景仿真 |
 | [nc_evolving_expert_library_outline_20261205.md](nc_evolving_expert_library_outline_20261205.md) | （备选归档）4-Figure *Nature Communications* 跨尺度自进化专家库大纲 |
 | [nc_experimental_plan_and_protocol_20261205.md](nc_experimental_plan_and_protocol_20261205.md) | （备选归档）对应 *NC* 跨尺度路线的 18–22 片三批次实验协议（v2） |
 | [codex_task_p0_wall_closeout_20261205.md](codex_task_p0_wall_closeout_20261205.md) | **Codex P0 终极收口指令书（2026-12-05，已验收）**：稳健线性内点壁线配对修复与 12-04 扩库曲线重算 |

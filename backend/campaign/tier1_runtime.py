@@ -1,0 +1,161 @@
+"""A single campaign execution path for replay, simulation and injected gateways."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+import math
+from time import perf_counter_ns
+
+from .chapter3_runtime import request_encoding, transaction_error, transaction_evidence
+from .models import CampaignProtocol, PumpTransactionRecord, WindowObservation
+from .protocols import BenchGateway
+from .tier1_control import PriorGuidedRestartMPCController
+from .tier1_supervision import FaultTolerantSupervisoryGate
+
+OIL_RESERVE_UL = 150.0
+
+
+@dataclass(frozen=True, slots=True)
+class ReferenceSchedule:
+    """One or more (elapsed seconds, reference in micrometres) pairs."""
+
+    steps: tuple[tuple[float, float], ...]
+
+    def __post_init__(self) -> None:
+        if (not self.steps or self.steps[0][0] != 0.0
+                or any(not (math.isfinite(t) and math.isfinite(d) and d > 0) for t, d in self.steps)
+                or any(right[0] <= left[0] for left, right in zip(self.steps, self.steps[1:]))):
+            raise ValueError("Reference schedule starts at zero and uses ordered finite changes")
+
+    def index_at(self, elapsed_s: float) -> int:
+        return max(i for i, (start, _) in enumerate(self.steps) if elapsed_s >= start)
+
+
+def run_tier1_campaign(gateway: BenchGateway, controller: PriorGuidedRestartMPCController,
+                       schedule: ReferenceSchedule, *, chip_id: str, windows: int,
+                       mode: str = "simulation", baseline_attempts: int = 3) -> dict:
+    """Check all observations before updates and verify every confirmed actuation.
+
+    A future native adapter supplies this interface after physical acceptance. It
+    must deliver full guarded windows, five timestamped events and syringe readback.
+    The CLI constructs only simulated or recorded-frame gateways.
+    """
+    if mode not in {"simulation", "recorded", "live"} or windows < 1 or baseline_attempts < 1:
+        raise ValueError("Valid mode and positive finite window budgets required")
+    if mode == "live" and not controller.metrology.physical_diameter_validated:
+        raise ValueError("Live gateway requires independently validated metrology")
+    s = controller.settings
+    initial = gateway.current_flow()
+    protocol = CampaignProtocol("control-tier1-v1", "sjr1", "multi_arm_closed_loop", chip_id,
+                                "fluorinated_oil_water", initial, schedule.steps[0][1], s.tolerance_um,
+                                window_period_s=s.period_s, min_window_coverage=s.min_coverage,
+                                fixed_q2_ul_min=initial.q2_ul_min, min_water_reserve_ul=0.0)
+    start_oil, _ = gateway.remaining_volume_ul()
+    baseline = []
+    history: list[WindowObservation] = []
+    transactions: list[PumpTransactionRecord] = []
+    dispatches: list[float] = []
+    trace: list[dict] = []
+    validated_transactions = 0
+    targets: list[dict] = []
+    status = "completed"
+    anchor_gate = FaultTolerantSupervisoryGate(min_coverage=s.min_coverage, filament_windows=s.filament_windows)
+
+    def can_sample() -> bool:
+        oil, water = gateway.remaining_volume_ul()
+        flow = gateway.current_flow()
+        return (oil >= OIL_RESERVE_UL + flow.q1_ul_min * s.period_s / 60.0
+                and water >= flow.q2_ul_min * s.period_s / 60.0)
+
+    def qualify_clock(window: WindowObservation, previous_end: float) -> None:
+        if (window.source_start_s < previous_end - 1e-6
+                or not math.isclose(window.source_end_s - window.source_start_s, s.period_s, abs_tol=.25)):
+            raise ValueError("Tier 1 requires causal, nonoverlapping observation windows")
+        if mode == "live" and (window.metrology or {}).get("physical_diameter_validated") is not True:
+            raise ValueError("Live window metrology provenance is missing")
+
+    try:
+        anchor = None
+        previous_end = -math.inf
+        for _ in range(baseline_attempts):
+            if not can_sample():
+                status = "oil_or_water_reserve_stop"
+                break
+            window = gateway.observe_window()
+            qualify_clock(window, previous_end)
+            previous_end = window.source_end_s
+            decision = anchor_gate.evaluate(window, restarting=False, exploring=False, safe_anchor=None)
+            baseline.append(dict(window=window.to_dict(), gate=decision.state))
+            if decision.allow_measurement and window.flow_readback == initial:
+                anchor = window
+                break
+        if anchor is None:
+            if status == "completed":
+                status = "baseline_rejected"
+        else:
+            controller.reset(dict(protocol=protocol.to_dict(), baseline_um=anchor.center_um,
+                                  baseline_flow=initial.to_dict()))
+            origin = anchor.source_end_s
+            active_step = -1
+            reference_status = "uninitialized"
+            for _ in range(windows):
+                if not can_sample():
+                    status = "oil_or_water_reserve_stop"
+                    break
+                window = gateway.observe_window()
+                qualify_clock(window, previous_end)
+                previous_end = window.source_end_s
+                elapsed = window.source_start_s - origin
+                step = schedule.index_at(max(0.0, elapsed))
+                target = schedule.steps[step][1]
+                if step != active_step:
+                    active_step = step
+                    reference_status = controller.set_target(target)
+                    targets.append(dict(step=step, elapsed_s=elapsed, target_um=target, status=reference_status))
+                history.append(window)
+                clock = perf_counter_ns()
+                action = controller.propose(window, history, transactions)
+                solve_ms = (perf_counter_ns() - clock) / 1e6
+                current = gateway.current_flow()
+                row = dict(window=window.to_dict(), elapsed_s=elapsed, ref_step=step, target_um=target,
+                           target_status=reference_status, true_diameter_um=getattr(gateway, "last_truth_um", None),
+                           plant_event=getattr(gateway, "last_event", None),
+                           plant_evidence=getattr(gateway, "last_plant_evidence", None),
+                           oil_used_ul=start_oil - gateway.remaining_volume_ul()[0], action=action.kind,
+                           action_reason=action.reason, command=action.target_flow.to_dict() if action.target_flow else None,
+                           solve_ms=solve_ms, decision=controller.last_audit, transaction_id=None)
+                trace.append(row)
+                if action.kind == "safe_stop":
+                    status = action.reason
+                    break
+                if action.target_flow is None or action.kind == "hold":
+                    continue
+                encoded = request_encoding(action.target_flow, current, protocol, max_step=s.max_step_ul_min)
+                oil, water = gateway.remaining_volume_ul()
+                if (oil < OIL_RESERVE_UL + max(encoded.q1_ul_min, current.q1_ul_min) * s.transaction_deadline_s / 60.0
+                        or water < current.q2_ul_min * s.transaction_deadline_s / 60.0):
+                    status = "oil_or_water_reserve_stop"
+                    break
+                tx = gateway.apply_flow(action.target_flow, kind=action.kind)
+                transactions.append(tx)
+                dispatches.append(window.source_end_s)
+                row["transaction_id"] = tx.transaction_id
+                failure = transaction_error(tx, action.target_flow, encoded, current, protocol,
+                                            max_step=s.max_step_ul_min, max_duration_s=s.transaction_deadline_s)
+                if failure or tx.readback != encoded or gateway.current_flow() != tx.readback:
+                    status = f"pump_transaction_failed:{failure or 'noncanonical_readback'}"
+                    break
+                validated_transactions += 1
+    finally:
+        stop = gateway.verify_stop()
+    oil_remaining, _ = gateway.remaining_volume_ul()
+    if stop.get("verified") is not True:
+        status = "safe_stop_unverified"
+    if oil_remaining < OIL_RESERVE_UL - 1e-8:
+        status = "oil_reserve_breached"
+    return dict(chip=chip_id, arm=controller.name, status=status, simulation_only=mode != "live",
+                physical_diameter_validated=mode == "live" and controller.metrology.physical_diameter_validated,
+                mode=mode, metrology=controller.metrology.evidence(wall_status="per_window"),
+                planned_windows=windows, completed_windows=len(trace), baseline=baseline, reference=targets,
+                schedule=schedule.steps, transitions=[transaction_evidence(t, d) for t, d in zip(transactions, dispatches, strict=True)],
+                confirmed_restarts=validated_transactions, trace=trace, stop=stop,
+                oil_used_ul=start_oil - oil_remaining, oil_remaining_ul=oil_remaining)

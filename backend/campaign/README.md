@@ -25,3 +25,9 @@
 - `LiveOrchestratorGateway` 从 `SystemSnapshot.pump_state` 读取回读参数，从 `recognition` 读取源帧及测量质量。保留窗口以预期轮询数计算覆盖，跨窗去重并排除当前动作前的尺寸样本。可用油水体积由调用方传入。
 - 实机调用方需在独占控制会话内注入 `flow_executor(q1, q2, kind=...)`。回执给出实际回读及停泵发起、停泵确认、写入确认、重启发起和运行确认的单调时标。退出通过编排器 `stop()` 并读取验停状态。桌面编排器目前未注册此网关作为控制入口。
 - 视觉候选消融可用 `tools/benchmark_sjr1_route1_v2.py --candidate-ablation OUTPUT_JSON` 执行。主动标定回放支持 `tools/benchmark_sjr1_decoupled_mpc.py --start-oil 50 --output OUTPUT_JSON`。固定扫档、仅私库主动选档、公库质量和质量加历史尺寸四组共用稳态预测模型的基础形式、预算和验收口径。
+
+## 控制一区多台阶入口
+
+- `tier1_supervision.py` 在同一入口完成去拖影与等效球径换算，并逐窗判定墙线、静止污点、遮挡、覆盖率和长丝证据。仅监督批准窗可更新控制器。计量状态默认 `provisional_blur_physics`。
+- `tier1_control.py` 通过 `CampaignController` 提供五臂及 `set_target()`。`tier1_runtime.py::run_tier1_campaign` 按 `ReferenceSchedule` 运行、验证请求及编码和回读、检查油量并记录确认停启。注入实机网关须提供已验证计量、完整监督元数据和五项事务时标。
+- `tools/run_control_tier1_experiment.py --output NEW_JSON` 演练多台阶、遮挡与域外拒接。用 `--capture`、`--phase` 和 `--bundle` 指定一段保存好的录制做离线回放。命令行构造离线网关。完整压力场景通过 `tools/benchmark_control_tier1_sim.py` 在独立新目录封存。[模型与理论假设](../../docs/control_tier1_theory_and_stability_20261206.md)
