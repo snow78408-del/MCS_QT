@@ -35,7 +35,7 @@ from ..vision.rectified_measurement import precheck_wall_centering
 from ..vision.rectified_roi import rectify_channel_frame
 from ..vision.special_case_gate import SpecialCaseGateConfig, evaluate_special_case_gate
 from .models import FlowPair, PumpTransactionRecord, WindowObservation
-from .tier1_supervision import Tier1Metrology
+from .tier1_supervision import Tier1LivePreflight, Tier1Metrology
 
 
 @dataclass(frozen=True, slots=True)
@@ -406,6 +406,29 @@ def plug_lengths_to_conditional_diameters_um(
     return out
 
 
+def tier1_frame_diameters(measurement: dict, metrology: Tier1Metrology, flow: FlowPair) -> list[float]:
+    """Use complete apparent lengths from this frame, never an old diameter average."""
+    flags = measurement.get("complete_plug_flags", ())
+    lengths = measurement.get("plug_lengths_um", ())
+    if metrology.scale_um_per_px is not None and measurement.get("plug_lengths_px"):
+        lengths = [length * metrology.scale_um_per_px for length in measurement["plug_lengths_px"]]
+    elif metrology.scale_um_per_px is not None:
+        scale = (measurement.get("scale") or {}).get("um_per_px")
+        if type(scale) not in (float, int) or not math.isclose(scale, metrology.scale_um_per_px, rel_tol=.005):
+            return []
+    if len(flags) != len(lengths):
+        return []
+    result = []
+    for length, complete in zip(lengths, flags, strict=True):
+        if complete is not True or type(length) not in (float, int) or not math.isfinite(length) or length <= 0:
+            continue
+        try:
+            result.append(metrology.diameter_um(length, flow))
+        except ValueError:
+            continue
+    return result
+
+
 class ReplayFrameBenchGateway:
     """Offline BenchGateway running real saved frames + vision + SpecialCaseGate + MockTSPumpPlant."""
 
@@ -608,6 +631,10 @@ class LiveOrchestratorGateway:
         poll_interval_s: float = 0.25,
         clock_fn: Callable[[], float] = time.monotonic,
         sleep_fn: Callable[[float], None] = time.sleep,
+        tier1_metrology: Tier1Metrology | None = None,
+        wall_status_provider: Callable[[], str] | None = None,
+        special_case_checker: Callable[[Any], dict[str, Any]] | None = None,
+        tier1_live_preflight: Tier1LivePreflight | None = None,
     ) -> None:
         self._orch = orchestrator
         self._flow_executor = flow_executor
@@ -626,8 +653,20 @@ class LiveOrchestratorGateway:
         self._window_index = 0
         self._tx_counter = 0
         self._last_frame: tuple[str, int, int] | None = None
+        self._tier1_metrology = tier1_metrology
+        self._wall_status_provider = wall_status_provider
+        self._special_case_checker = special_case_checker
+        self._tier1_live_preflight = tier1_live_preflight
+        self._run_flow: FlowPair | None = None
+        self._stopped = False
         self._epoch_started_s = self._clock()
         self._reserve_updated_s = self._epoch_started_s
+
+    def require_tier1_live_preflight(self, metrology: Tier1Metrology) -> None:
+        if (self._tier1_metrology != metrology or metrology.acceptance_status != "accepted"
+                or not metrology.physical_diameter_validated or self._tier1_live_preflight is None):
+            raise ValueError("Live Tier 1 requires the accepted archive and a documented preflight")
+        self._tier1_live_preflight.require()
 
     @staticmethod
     def _verified_flow(snapshot: Any) -> FlowPair:
@@ -640,7 +679,9 @@ class LiveOrchestratorGateway:
         return FlowPair(float(pump.q1_actual), float(pump.q2_actual))
 
     def current_flow(self) -> FlowPair:
-        return self._verified_flow(self._orch.get_snapshot())
+        flow = self._verified_flow(self._orch.get_snapshot())
+        self._run_flow = flow
+        return flow
 
     def _deduct_reserve(self, q1: float, q2: float) -> None:
         now = self._clock()
@@ -650,8 +691,9 @@ class LiveOrchestratorGateway:
         self._water_ul = max(0.0, self._water_ul - q2 * dt_min)
 
     def remaining_volume_ul(self) -> tuple[float, float]:
-        flow = self.current_flow()
-        self._deduct_reserve(flow.q1_ul_min, flow.q2_ul_min)
+        if not self._stopped:
+            flow = self.current_flow()
+            self._deduct_reserve(flow.q1_ul_min, flow.q2_ul_min)
         return (self._oil_ul, self._water_ul)
 
     def apply_flow(self, flow: FlowPair, *, kind: str) -> PumpTransactionRecord:
@@ -659,6 +701,10 @@ class LiveOrchestratorGateway:
         tx_id = f"live-tx-{self._tx_counter:04d}"
         encoded = FlowPair(encode_ts_pump_flow(flow.q1_ul_min), encode_ts_pump_flow(flow.q2_ul_min))
         prior = self.current_flow()
+        if self._tier1_metrology is not None and not (
+                self._tier1_metrology.covers_flow(flow) and self._tier1_metrology.covers_flow(encoded)):
+            return PumpTransactionRecord(tx_id, kind, flow, encoded, prior, False,
+                                         error="Requested flow is outside the calibrated domain")
         self._deduct_reserve(prior.q1_ul_min, prior.q2_ul_min)
         receipt = self._flow_executor(flow.q1_ul_min, flow.q2_ul_min, kind=kind)
         self._deduct_reserve(max(prior.q1_ul_min, encoded.q1_ul_min), max(prior.q2_ul_min, encoded.q2_ul_min))
@@ -692,7 +738,30 @@ class LiveOrchestratorGateway:
         if tx.ok:
             self._epoch_id += 1
             self._epoch_started_s = tx.run_verified_s
+            self._run_flow = tx.readback
         return tx
+
+    def _tier1_frame(self, rec, flow: FlowPair) -> tuple[str, dict, list[float], dict]:
+        measurement = getattr(rec, "generation_measurement", None) or {}
+        wall = (self._wall_status_provider() if self._wall_status_provider is not None
+                else measurement.get("wall_status", "wall_evidence_unresolved"))
+        guard = (self._special_case_checker(rec) if self._special_case_checker is not None
+                 else measurement.get("special_case_gate")) or {}
+        identity = measurement.get("frame") or {}
+        bound = ((identity.get("frame_id"), identity.get("capture_monotonic"))
+                 == (rec.frame_id, rec.capture_monotonic))
+        metrology = self._tier1_metrology
+        lengths = []
+        if (wall == "centered" and guard.get("regime_label") == "complete_droplet"
+                and guard.get("static_artifact") is False and guard.get("optical_fault") is False
+                and bound and measurement.get("valid") is True and rec.measurement_quality_valid
+                and metrology.covers_flow(flow)):
+            reported_exposure = measurement.get("exposure_us")
+            if reported_exposure is None or (
+                    type(reported_exposure) in (int, float)
+                    and math.isclose(reported_exposure * 1e-6, metrology.exposure_s, rel_tol=.005)):
+                lengths = tier1_frame_diameters(measurement, metrology, flow)
+        return wall, guard, lengths, identity
 
     def observe_window(self) -> WindowObservation:
         self._window_index += 1
@@ -703,6 +772,14 @@ class LiveOrchestratorGateway:
         expected_frames = 0
         session: tuple[str, int] | None = None
         flow_unchanged = True
+        tier1 = self._tier1_metrology
+        wall_statuses = set()
+        frame_sources = []
+        source_keys = []
+        frame_latency = []
+        aggregate_ns = 0
+        filament_frames = 0
+        static_artifact = optical_fault = evidence_missing = False
         while self._clock() < deadline:
             expected_frames += 1
             snap = self._orch.get_snapshot()
@@ -718,23 +795,63 @@ class LiveOrchestratorGateway:
                 if rec.frame_id > 0 and (last is None or last[:2] != frame_key[:2] or rec.frame_id > last[2]):
                     self._last_frame = frame_key
                     source_start = rec.measurement_sample_start
-                    if (
+                    eligible = (
                         t_start <= rec.capture_monotonic < deadline
                         and (source_start if source_start is not None else rec.capture_monotonic) >= self._epoch_started_s
-                        and rec.measurement_quality_valid and rec.avg_diameter is not None
+                    )
+                    if eligible and tier1 is not None:
+                        started_ns = time.perf_counter_ns()
+                        wall, guard, diameters, identity = self._tier1_frame(rec, cur)
+                        wall_statuses.add(wall)
+                        static_artifact |= guard.get("static_artifact") is True
+                        optical_fault |= guard.get("optical_fault") is True or guard.get("regime_label") == "occluded"
+                        filament_frames += int(guard.get("regime_label") == "unbroken_filament"
+                                               or guard.get("unbroken_filament") is True)
+                        evidence_missing |= (type(guard.get("static_artifact")) is not bool
+                                             or type(guard.get("optical_fault")) is not bool)
+                        source_id = f"{rec.session_id}/{rec.run_generation}/{rec.frame_id}"
+                        frame_sources.append(str(guard.get("source_sha256") or source_id))
+                        source_keys.append(dict(session_id=rec.session_id, run_generation=rec.run_generation,
+                                                frame_id=rec.frame_id, hardware_frame_id=identity.get("hardware_frame_id"),
+                                                capture_monotonic=rec.capture_monotonic))
+                        completed_s = getattr(rec, "processing_completed_monotonic", 0.)
+                        if math.isfinite(completed_s) and completed_s >= rec.capture_monotonic:
+                            frame_latency.append(1000 * (completed_s - rec.capture_monotonic))
+                        if diameters:
+                            samples.append(float(median(diameters)))
+                        aggregate_ns += time.perf_counter_ns() - started_ns
+                    elif eligible and tier1 is None and (
+                        rec.measurement_quality_valid and rec.avg_diameter is not None
                         and math.isfinite(rec.avg_diameter) and rec.avg_diameter > 0.0
                     ):
                         samples.append(float(rec.avg_diameter))
             self._sleep(min(self._poll_interval_s, max(0.0, deadline - self._clock())))
         t_end = self._clock()
+        started_ns = time.perf_counter_ns()
         self._deduct_reserve(cur.q1_ul_min, cur.q2_ul_min)
         if not flow_unchanged:
+            samples.clear()
+        wall_status = ("centered" if wall_statuses == {"centered"} else
+                       next(iter(wall_statuses)) if len(wall_statuses) == 1 else "wall_evidence_unresolved")
+        if tier1 is not None and (wall_status != "centered" or static_artifact or optical_fault
+                                  or evidence_missing or filament_frames):
             samples.clear()
         valid_frames = len(samples)
         accepted = expected_frames > 0 and valid_frames / expected_frames >= 0.6
         mean_val = float(np.mean(samples)) if samples else None
         med_val = float(median(samples)) if samples else None
         cv_val = (float(np.std(samples) / mean_val * 100.0) if (samples and mean_val and mean_val > 0.0) else None)
+        regime = ("occluded" if optical_fault else "unbroken_filament" if filament_frames
+                  else "complete_droplet" if accepted else "undetermined")
+        metrology = None
+        latency_ms = None
+        if tier1 is not None:
+            metrology = tier1.evidence(wall_status=wall_status, static_artifact=static_artifact,
+                                       optical_fault=optical_fault, source_frames=tuple(frame_sources))
+            metrology.update(frame_sources=source_keys, gate_evidence_missing=evidence_missing,
+                             readback_in_calibration_domain=tier1.covers_flow(cur), coherent_readback=flow_unchanged)
+            latency_ms = dict(capture_to_recognition_ms=frame_latency,
+                              window_aggregate_ms=(aggregate_ns + time.perf_counter_ns() - started_ns) / 1e6)
         return WindowObservation(
             epoch=self._epoch_id,
             window_index=self._window_index,
@@ -745,9 +862,12 @@ class LiveOrchestratorGateway:
             mean_um=mean_val,
             median_um=med_val,
             cv_percent=cv_val,
-            regime_label="complete_droplet" if accepted else "undetermined",
-            measurement_quality="accepted" if accepted else "unresolved",
+            regime_label=regime,
+            measurement_quality="accepted" if accepted else "rejected" if regime != "undetermined" else "unresolved",
             flow_readback=cur,
+            filament_frame_fraction=filament_frames / max(expected_frames, 1) if tier1 is not None else None,
+            metrology=metrology,
+            latency_ms=latency_ms,
         )
 
     def verify_stop(self) -> dict[str, Any]:
@@ -755,4 +875,7 @@ class LiveOrchestratorGateway:
         snap = self._orch.get_snapshot()
         safety = snap.safety or {}
         verified = bool(safety.get("stop_verified")) and snap.pump_state is not None and not snap.pump_state.running
+        if self._run_flow is not None and self._tier1_metrology is not None:
+            self._deduct_reserve(*self._run_flow.as_tuple())
+        self._stopped = snap.pump_state is not None and not snap.pump_state.running
         return {"verified": verified, "timestamp_s": self._clock(), "detail": snap.error or snap.message}

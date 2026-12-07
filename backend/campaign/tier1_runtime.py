@@ -43,13 +43,12 @@ def run_tier1_campaign(gateway: BenchGateway, controller: PriorGuidedRestartMPCC
         raise ValueError("Valid mode and positive finite window budgets required")
     if mode == "live" and not controller.metrology.physical_diameter_validated:
         raise ValueError("Live gateway requires independently validated metrology")
+    if mode == "live":
+        preflight = getattr(gateway, "require_tier1_live_preflight", None)
+        if preflight is None:
+            raise ValueError("Live Tier 1 requires a gateway with documented preflight support")
+        preflight(controller.metrology)
     s = controller.settings
-    initial = gateway.current_flow()
-    protocol = CampaignProtocol("control-tier1-v1", "sjr1", "multi_arm_closed_loop", chip_id,
-                                "fluorinated_oil_water", initial, schedule.steps[0][1], s.tolerance_um,
-                                window_period_s=s.period_s, min_window_coverage=s.min_coverage,
-                                fixed_q2_ul_min=initial.q2_ul_min, min_water_reserve_ul=0.0)
-    start_oil, _ = gateway.remaining_volume_ul()
     baseline = []
     history: list[WindowObservation] = []
     transactions: list[PumpTransactionRecord] = []
@@ -74,6 +73,12 @@ def run_tier1_campaign(gateway: BenchGateway, controller: PriorGuidedRestartMPCC
             raise ValueError("Live window metrology provenance is missing")
 
     try:
+        initial = gateway.current_flow()
+        protocol = CampaignProtocol("control-tier1-v1", "sjr1", "multi_arm_closed_loop", chip_id,
+                                    "fluorinated_oil_water", initial, schedule.steps[0][1], s.tolerance_um,
+                                    window_period_s=s.period_s, min_window_coverage=s.min_coverage,
+                                    fixed_q2_ul_min=initial.q2_ul_min, min_water_reserve_ul=0.0)
+        start_oil, _ = gateway.remaining_volume_ul()
         anchor = None
         previous_end = -math.inf
         for _ in range(baseline_attempts):
@@ -122,7 +127,8 @@ def run_tier1_campaign(gateway: BenchGateway, controller: PriorGuidedRestartMPCC
                            plant_evidence=getattr(gateway, "last_plant_evidence", None),
                            oil_used_ul=start_oil - gateway.remaining_volume_ul()[0], action=action.kind,
                            action_reason=action.reason, command=action.target_flow.to_dict() if action.target_flow else None,
-                           solve_ms=solve_ms, decision=controller.last_audit, transaction_id=None)
+                           solve_ms=solve_ms, decision=controller.last_audit, transaction_id=None,
+                           latency_ms={**(window.latency_ms or {}), "controller_solve_ms": solve_ms})
                 trace.append(row)
                 if action.kind == "safe_stop":
                     status = action.reason
@@ -139,6 +145,10 @@ def run_tier1_campaign(gateway: BenchGateway, controller: PriorGuidedRestartMPCC
                 transactions.append(tx)
                 dispatches.append(window.source_end_s)
                 row["transaction_id"] = tx.transaction_id
+                row["latency_ms"]["transaction_ms"] = {
+                    stage: None if duration is None else 1000 * duration
+                    for stage, duration in transaction_evidence(tx, window.source_end_s)["stages_s"].items()
+                }
                 failure = transaction_error(tx, action.target_flow, encoded, current, protocol,
                                             max_step=s.max_step_ul_min, max_duration_s=s.transaction_deadline_s)
                 if failure or tx.readback != encoded or gateway.current_flow() != tx.readback:

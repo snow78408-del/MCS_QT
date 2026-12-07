@@ -2,7 +2,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import json
+from hashlib import sha256
 import math
+from pathlib import Path
 
 from ..vision.plug_geometry import (
     conditional_plug_metrology,
@@ -20,6 +23,10 @@ class Tier1Metrology:
     exposure_s: float = 80e-6
     slip_ratio_kappa: float = 1.0
     physical_diameter_validated: bool = False
+    scale_um_per_px: float | None = None
+    q1_range: tuple[float, float] | None = None
+    fixed_q2_ul_min: float | None = None
+    acceptance_status: str | None = None
 
     def __post_init__(self) -> None:
         conditional_plug_metrology(self.width_um, self.height_um, self.volume_correction_factor)
@@ -28,7 +35,67 @@ class Tier1Metrology:
                 and type(self.physical_diameter_validated) is bool):
             raise ValueError("Valid exposure, slip factor and explicit validation status required")
 
+    @classmethod
+    def from_calibration_file(cls, path: str | Path, *, allow_unaccepted: bool = False) -> Tier1Metrology:
+        """Read the versioned nominal-duct calibration without promoting a candidate."""
+        with Path(path).open(encoding="utf-8-sig") as stream:
+            payload = json.load(stream)
+
+        def number(value: object) -> float:
+            if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
+                raise ValueError("Expected a finite positive calibration number")
+            return float(value)
+
+        try:
+            if payload["schema_version"] != 1 or type(payload["schema_version"]) is not int:
+                raise ValueError("Unsupported Tier 1 calibration version")
+            status = payload["acceptance_status"]
+            validated = payload["physical_diameter_validated"]
+            if status not in {"pending_architect_review", "accepted"} or type(validated) is not bool:
+                raise ValueError("Invalid calibration acceptance declaration")
+            if validated is not (status == "accepted"):
+                raise ValueError("Inconsistent calibration acceptance and physical validation")
+            domain = payload["applicability"]
+            width, height = map(number, domain["channel_um"])
+            q1_min, q1_max = map(number, domain["q1_range"])
+            exposure = number(domain["exposure_us"])
+            q2 = number(domain["q2_ul_min"])
+            scale = number(payload["scale_um_per_px"])
+            parameters = payload["recommended_model"]
+            model = parameters["name"]
+            film = number(parameters["c_film"])
+            slip = number(parameters["kappa"])
+        except (AttributeError, KeyError, TypeError) as exc:
+            raise ValueError("Incomplete Tier 1 calibration") from exc
+        if (model not in ("M1_mean_velocity", "M2_joint_blur_film")
+                or (model == "M1_mean_velocity" and slip != 1.0)
+                or not (.80 <= slip <= 1.50 and .50 <= film <= 1.05)
+                or (width, height) != (50., 50.) or exposure != 80. or q2 != 20.
+                or not 30. <= q1_min < q1_max <= 70.):
+            raise ValueError("Tier 1 calibration is outside its supported physical domain")
+        if not validated and not allow_unaccepted:
+            raise ValueError("Tier 1 calibration is awaiting independent acceptance")
+        if "manifest_sha256" in payload:
+            pointer = payload["manifest_sha256"]
+            if pointer is None:
+                if validated:
+                    raise ValueError("Accepted calibration requires a sealed manifest")
+            else:
+                manifest = Path(path).with_name("manifest.json")
+                if (not isinstance(pointer, str) or len(pointer) != 64 or not manifest.is_file()
+                        or sha256(manifest.read_bytes()).hexdigest() != pointer):
+                    raise ValueError("Tier 1 calibration manifest hash mismatch")
+        return cls(width, height, film, exposure * 1e-6, slip, validated,
+                   scale, (q1_min, q1_max), q2, status)
+
+    def covers_flow(self, flow: FlowPair) -> bool:
+        return (self.q1_range is None
+                or (self.q1_range[0] <= flow.q1_ul_min <= self.q1_range[1]
+                    and math.isclose(flow.q2_ul_min, self.fixed_q2_ul_min, abs_tol=1e-6)))
+
     def diameter_um(self, apparent_um: float, flow: FlowPair) -> float:
+        if not self.covers_flow(flow):
+            raise ValueError("Current readback is outside the metrology calibration domain")
         length = motion_blur_compensated_plug_length_um(
             apparent_um, flow.total, self.width_um, self.height_um, self.exposure_s, self.slip_ratio_kappa,
         )
@@ -43,6 +110,8 @@ class Tier1Metrology:
             metrology_scope="calibrated" if self.physical_diameter_validated else "provisional_blur_physics",
             wall_status=wall_status, static_artifact=static_artifact, optical_fault=optical_fault,
             source_frames=source_frames,
+            scale_um_per_px=self.scale_um_per_px, q1_range=self.q1_range,
+            fixed_q2_ul_min=self.fixed_q2_ul_min, acceptance_status=self.acceptance_status,
         )
 
 
@@ -53,6 +122,29 @@ class GateDecision:
     fallback: FlowPair | None = None
     failed_flow: FlowPair | None = None
     filament_windows: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class Tier1LivePreflight:
+    """Operator-verified checks required before authorizing a live campaign."""
+
+    hardware_and_reserve_confirmed: bool = False
+    optical_scale_confirmed: bool = False
+    wall_centering_confirmed: bool = False
+    raw_phase_and_air_reviewed: bool = False
+    versions_and_stop_path_frozen: bool = False
+
+    def require(self) -> None:
+        checks = {
+            "hardware_and_reserve": self.hardware_and_reserve_confirmed,
+            "optical_scale": self.optical_scale_confirmed,
+            "wall_centering": self.wall_centering_confirmed,
+            "raw_phase_and_air": self.raw_phase_and_air_reviewed,
+            "versions_and_stop_path": self.versions_and_stop_path_frozen,
+        }
+        missing = [name for name, passed in checks.items() if passed is not True]
+        if missing:
+            raise ValueError(f"Live Tier 1 preflight incomplete: {', '.join(missing)}")
 
 
 class FaultTolerantSupervisoryGate:

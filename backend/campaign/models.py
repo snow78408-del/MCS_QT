@@ -94,6 +94,7 @@ class WindowObservation:
     conformal_p_median: float | None = None
     filament_frame_fraction: float | None = None
     metrology: dict[str, Any] | None = None
+    latency_ms: dict[str, Any] | None = None
 
     def __post_init__(self) -> None:
         if self.expected_frames <= 0:

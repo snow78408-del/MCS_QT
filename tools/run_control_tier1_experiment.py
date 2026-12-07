@@ -63,6 +63,8 @@ def main() -> int:
     parser.add_argument("--capture", type=Path, help="Archived frame directory")
     parser.add_argument("--bundle", type=Path, help="Frozen local recognition bundle for a recorded run")
     parser.add_argument("--phase", help="Restrict the recording to a single uninterrupted phase")
+    parser.add_argument("--calibration", type=Path, help="Versioned Tier 1 metrology for recorded replay")
+    parser.add_argument("--generation-audit", type=Path, help="Recorded batch wall audit and native axial scale")
     args = parser.parse_args()
     if args.output.exists():
         raise FileExistsError(args.output)
@@ -70,15 +72,21 @@ def main() -> int:
         raise ValueError("The default registry is protected")
     if bool(args.capture) != bool(args.bundle) or (args.capture is not None and not args.phase):
         parser.error("A recorded run requires --capture, --phase and --bundle")
-    m = Tier1Metrology()
+    if args.calibration and not args.capture:
+        parser.error("Calibration candidates are exercised using recorded imagery")
+    if args.generation_audit and not args.calibration:
+        parser.error("The production-facing replay requires --calibration")
+    m = (Tier1Metrology.from_calibration_file(args.calibration, allow_unaccepted=True)
+         if args.calibration else Tier1Metrology())
     grid = tuple(encoded_flow(FlowPair(q, 20.0)) for q in range(30, 71, 2))
     authority = TargetAuthority((53.0, 65.0), tuple((f, (53.0, 65.0)) for f in grid))
-    pump = MockTSPumpPlant(initial_flow=encoded_flow(FlowPair(40.0, 20.0)), oil_volume_ul=1000.0)
+    pump = MockTSPumpPlant(initial_flow=encoded_flow(FlowPair(50. if args.generation_audit else 40., 20.0)),
+                           oil_volume_ul=1000.0)
     if args.capture is None:
         gateway = _DryGatewayAdapter(pump, m)
         mode = "simulation"
         windows = 30
-    else:
+    elif not args.generation_audit:
         from tools.dry_run_sjr1_frame_sequence import build_real_vision_analyzer
 
         stream = ChronologicalFrameStream(args.capture, phase_filter=(args.phase,))
@@ -93,6 +101,16 @@ def main() -> int:
     controller = PriorGuidedRestartMPCController(grid_flows=grid, authority=authority, prior=priors,
                                                  restart_model=RestartResidualModel(2.0, 12.0, rebound_amplitude_um=-1.2),
                                                  metrology=m, arm=args.arm)
+    if args.generation_audit:
+        from tools.batch1_recorded_readiness import run_batch1_drill
+
+        args.output.mkdir()
+        result = run_batch1_drill(args.capture, args.output, args.bundle, args.phase,
+                                  args.generation_audit, pump, controller)
+        write(args.output / "result.json", result)
+        print(f"{result['status']}: {result['completed_windows']}/{result['planned_windows']} windows, "
+              f"{result['confirmed_restarts']} restarts, stop_verified={result['stop_verified']}")
+        return 0 if result["status"] == "completed" else 2
     result = run_tier1_campaign(gateway, controller, ReferenceSchedule(((0, 58.0), (120, 90.0), (150, 54.0))),
                                chip_id="recorded" if args.capture else "dry-example", windows=windows, mode=mode)
     if args.capture:

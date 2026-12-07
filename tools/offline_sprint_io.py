@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import json
 import os
+from hashlib import sha256
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any, Iterable
 
 import cv2
@@ -71,6 +73,11 @@ def hashes(paths: Iterable[Path]) -> dict[str, str]:
     return {str(path): digest(path) for path in sorted(set(paths))}
 
 
+def json_sha256(value: dict) -> str:
+    encoded = json.dumps(value, sort_keys=True, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+    return sha256(encoded.encode("utf-8")).hexdigest()
+
+
 def offline_models(output: Path) -> None:
     os.environ.update(YOLO_CONFIG_DIR=str(output / "yolo_runtime"), YOLO_AUTOINSTALL="false",
                       YOLO_OFFLINE="true", HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1")
@@ -80,14 +87,33 @@ def offline_models(output: Path) -> None:
     cv2.setNumThreads(1)
 
 
-def seal(output: Path, *, code: Iterable[Path], inputs: dict[str, str]) -> str:
+def seal(output: Path, *, code: Iterable[Path], inputs: dict[str, str],
+         linked_archive: Path | None = None) -> str:
     """Publish the manifest last; its existence marks a completed package."""
-    files = {path.relative_to(output).as_posix(): digest(path)
-             for path in sorted(output.rglob("*")) if path.is_file()}
-    staging = output / ".manifest.tmp"
     final = output / "manifest.json"
     if final.exists():
         raise FileExistsError(final)
-    write(staging, dict(hardware_operations=0, inputs=inputs, code=hashes(code), outputs=files))
-    staging.rename(final)
-    return digest(final)
+    if linked_archive is not None and (
+            linked_archive.parent.resolve() != output.resolve() or linked_archive.name == final.name):
+        raise ValueError("The linked archive must be a sibling of manifest.json")
+    files = {path.relative_to(output).as_posix(): digest(path) for path in sorted(output.rglob("*"))
+             if path.is_file() and path != linked_archive}
+    manifest = dict(hardware_operations=0, inputs=inputs, code=hashes(code), outputs=files)
+    if linked_archive is not None:
+        archive = read(linked_archive)
+        archive.pop("manifest_sha256", None)
+        # Omitting the backlink from this digest breaks the circular dependency
+        # while sealing every other field in the calibration.
+        manifest["manifest_linked_outputs"] = {
+            linked_archive.name: {"canonical_sha256_without_manifest_sha256": json_sha256(archive)}}
+    with TemporaryDirectory(dir=output, prefix=".seal-") as temporary:
+        staging = Path(temporary)
+        manifest_temp = staging / final.name
+        write(manifest_temp, manifest)
+        manifest_hash = digest(manifest_temp)
+        if linked_archive is not None:
+            archive_temp = staging / linked_archive.name
+            write(archive_temp, dict(archive, manifest_sha256=manifest_hash))
+            archive_temp.replace(linked_archive)
+        manifest_temp.rename(final)
+    return manifest_hash

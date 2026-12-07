@@ -29,5 +29,9 @@
 ## 控制一区多台阶入口
 
 - `tier1_supervision.py` 在同一入口完成去拖影与等效球径换算，并逐窗判定墙线、静止污点、遮挡、覆盖率和长丝证据。仅监督批准窗可更新控制器。计量状态默认 `provisional_blur_physics`。
+- `Tier1Metrology.from_calibration_file()` 校验版本、曝光、截面及流量适用域。待审档案需显式使用 `allow_unaccepted=True` 加载做离线诊断。线上运行需传入同一已验收档案及 `Tier1LivePreflight` 五项证据。
+- `LiveOrchestratorGateway` 注入 Tier 1 计量时从同帧 `generation_measurement` 读取完整柱塞轴长。调用方可提供 `wall_status_provider` 和 `special_case_checker`，也可由快照携带对应证据。门控所需字段缺失时该窗保持未决。结果包含帧身份、捕获到识别与聚合时长。控制运行器继续记录求解及五段停启耗时。
 - `tier1_control.py` 通过 `CampaignController` 提供五臂及 `set_target()`。`tier1_runtime.py::run_tier1_campaign` 按 `ReferenceSchedule` 运行、验证请求及编码和回读、检查油量并记录确认停启。注入实机网关须提供已验证计量、完整监督元数据和五项事务时标。
 - `tools/run_control_tier1_experiment.py --output NEW_JSON` 演练多台阶、遮挡与域外拒接。用 `--capture`、`--phase` 和 `--bundle` 指定一段保存好的录制做离线回放。命令行构造离线网关。完整压力场景通过 `tools/benchmark_control_tier1_sim.py` 在独立新目录封存。[模型与理论假设](../../docs/control_tier1_theory_and_stability_20261206.md)
+- 批次一录制演练同时传入 `--calibration` 和 `--generation-audit`，输出到新的结果目录。该路径以真实归档帧驱动生产网关接口，并通过模拟泵获得所有事务回执。
+- 批次一分析各阶段可用 `--output` 指定同一个独立分析目录。观察区 70/20 档默认使用 `[100, 180)` 秒，按原图确认的冲洗时程可用 `--observation-70-start-s` 调整。封存后，标定档通过 `manifest_sha256` 关联逐帧哈希。清单记录标定正文去掉该反向链接字段后的规范 JSON 哈希。
