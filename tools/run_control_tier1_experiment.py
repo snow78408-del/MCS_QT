@@ -2,9 +2,14 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
+import json
 from pathlib import Path
 import sys
+import threading
 import time
+
+import cv2
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -62,6 +67,88 @@ def _prior(chip_id, metrology, grid):
     return fit_historical_prior(read(COHORT), chip_id, metrology, grid, archived)
 
 
+def parse_reference_schedule(spec: str | None, default_target_um: float) -> ReferenceSchedule:
+    """Parse 't0:d0,t1:d1,...' (seconds:micrometres) into a validated ReferenceSchedule."""
+    if not spec or not spec.strip():
+        return ReferenceSchedule(((0.0, float(default_target_um)),))
+    steps: list[tuple[float, float]] = []
+    for raw_item in spec.split(","):
+        item = raw_item.strip()
+        if not item:
+            continue
+        parts = item.split(":")
+        if len(parts) != 2:
+            raise ValueError(f"Invalid schedule entry {item!r}; expected 'seconds:diameter_um'")
+        steps.append((float(parts[0].strip()), float(parts[1].strip())))
+    return ReferenceSchedule(tuple(steps))
+
+
+class RawFrameArchiver:
+    """Background throttled PNG raw-frame archiver that never blocks control loops."""
+
+    def __init__(self, frame_reader, output_dir: Path, *, interval_s: float = 2.0) -> None:
+        if interval_s <= 0.0:
+            raise ValueError("Raw frame archive interval must be positive")
+        self._frame_reader = frame_reader
+        self._output_dir = Path(output_dir)
+        self._interval_s = float(interval_s)
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._saved = 0
+        self._last_frame_id = -1
+        self._errors: list[str] = []
+        self._manifest_path = self._output_dir / "raw_frames.ndjson"
+
+    def start(self) -> None:
+        self._output_dir.mkdir(parents=True, exist_ok=False)
+        self._thread = threading.Thread(target=self._run, name="tier1-raw-frame-archiver", daemon=True)
+        self._thread.start()
+
+    def _capture_once(self, stream) -> None:
+        frame_id, capture_monotonic, image = self._frame_reader()
+        if image is None or frame_id <= 0 or frame_id == self._last_frame_id:
+            return
+        ok, encoded = cv2.imencode(".png", image)
+        if not ok:
+            self._errors.append(f"png encode failed at frame_id={frame_id}")
+            return
+        raw_bytes = encoded.tobytes()
+        name = f"raw_{self._saved:05d}_f{frame_id:06d}.png"
+        (self._output_dir / name).write_bytes(raw_bytes)
+        record = dict(
+            seq=self._saved,
+            frame_id=int(frame_id),
+            capture_monotonic=float(capture_monotonic),
+            file=name,
+            sha256=hashlib.sha256(raw_bytes).hexdigest(),
+        )
+        stream.write(json.dumps(record, ensure_ascii=False) + "\n")
+        stream.flush()
+        self._last_frame_id = frame_id
+        self._saved += 1
+
+    def _run(self) -> None:
+        with self._manifest_path.open("x", encoding="utf-8") as stream:
+            while not self._stop_event.is_set():
+                try:
+                    self._capture_once(stream)
+                except Exception as exc:
+                    self._errors.append(str(exc))
+                self._stop_event.wait(self._interval_s)
+
+    def stop(self) -> dict:
+        self._stop_event.set()
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=3.0)
+        return dict(
+            directory=str(self._output_dir),
+            manifest=str(self._manifest_path),
+            saved_frames=self._saved,
+            interval_s=self._interval_s,
+            errors=list(self._errors),
+        )
+
+
 def _live_entry(args, parser):
     from backend.vision.camera_profiles import HIKROBOT_TIER1_GENERATION_PARAMETERS
     from backend.vision.rectified_measurement import precheck_wall_centering
@@ -73,13 +160,19 @@ def _live_entry(args, parser):
         parser.error("Live preflight requires " + ", ".join(missing))
     if not args.preflight_only and (not args.confirm_live_hardware or not args.confirmed_band or not args.safe_q1):
         parser.error("Live operation requires --confirm-live-hardware, --confirmed-band and --safe-q1")
+    schedule = parse_reference_schedule(args.schedule, args.target_um)
     table = read(args.wall_geometry)
     walls = table if isinstance(table,list) else table.get("effective_walls",table.get("walls"))
     if isinstance(walls,dict):
         walls = walls.get("effective_walls")
     if not isinstance(walls,list) or len(walls)!=2:
         parser.error("Provide two registered normalized inner walls")
-    candidate = Tier1Metrology.from_calibration_file(args.calibration, allow_unaccepted=args.preflight_only)
+    allow_in_chip = bool(args.allow_in_chip_calibrated_live)
+    candidate = Tier1Metrology.from_calibration_file(
+        args.calibration,
+        allow_unaccepted=args.preflight_only,
+        allow_in_chip_bias_observed=allow_in_chip,
+    )
     optical = read(args.optical_calibration)
     factor = optical.get("pixel_to_micron")
     meta = read(args.wall_metadata)
@@ -95,10 +188,15 @@ def _live_entry(args, parser):
     optical_verified = (type(factor) in (float,int) and candidate.scale_um_per_px is not None
                         and abs(factor / candidate.scale_um_per_px - 1.) <= .005
                         and bool(optical.get("calibration_id")))
+    calibration_authorized = candidate.live_hardware_authorized(allow_in_chip_bias_observed=allow_in_chip)
     checks = dict(reserve_and_flows=hardware_and_reserve,optical_scale=optical_verified,
                   wall_centered=walls_check["status"]=="centered",exposure_matches=candidate.matches_exposure(exposure),
-                  accepted_calibration=candidate.physical_diameter_validated)
+                  accepted_calibration=calibration_authorized)
     result = dict(preflight_only=args.preflight_only, checks=checks, exposure_us=exposure, walls=walls_check,
+                  acceptance_status=candidate.acceptance_status,
+                  physical_diameter_validated=candidate.physical_diameter_validated,
+                  allow_in_chip_calibrated_live=allow_in_chip,
+                  schedule=list(schedule.steps),
                   recommended_camera_parameters=HIKROBOT_TIER1_GENERATION_PARAMETERS,
                   sources={str(path):digest(path) for path in (args.wall_frame,args.wall_metadata,args.wall_geometry,
                                                               args.calibration,args.optical_calibration)},
@@ -124,7 +222,7 @@ def _live_entry(args, parser):
     gates = Tier1LivePreflight(True,True,True,True,True)
     orchestrator = OrchestratorService()
     orchestrator.configure_tier1_metrology(candidate)
-    configuration = SystemConfig(target_diameter=args.target_um,pixel_to_micron=factor,
+    configuration = SystemConfig(target_diameter=schedule.steps[0][1],pixel_to_micron=factor,
                                  video_source_type="industrial_camera",video_source=args.camera,
                                  pump_port=args.pump_port,pump_address=args.pump_address,camera_backend=args.camera_backend,
                                  initial_q1=initial.q1_ul_min,initial_q2=initial.q2_ul_min,control_interval_ms=10000,
@@ -132,6 +230,15 @@ def _live_entry(args, parser):
                                                       chip_depth_um=50.,scale_validated=True),
                                  calibration=optical,camera_parameters=HIKROBOT_TIER1_GENERATION_PARAMETERS)
     orchestrator.configure(configuration)
+    archiver = None
+    archive_summary = None
+    if not args.no_save_raw_frames:
+        frames_dir = args.raw_frames_dir or args.output.with_suffix(".raw_frames")
+        archiver = RawFrameArchiver(
+            orchestrator.vision_service.latest_raw_frame_copy,
+            frames_dir,
+            interval_s=args.raw_frame_interval_s,
+        )
     try:
         orchestrator.prepare_video()
         deadline = time.monotonic()+5.
@@ -143,15 +250,29 @@ def _live_entry(args, parser):
         else:
             raise RuntimeError("Actual camera wall or 80 µs exposure could not be verified")
         orchestrator.initialize_system()
-        orchestrator.start_external_tier1(candidate,gates)
+        if archiver is not None:
+            archiver.start()
+        orchestrator.start_external_tier1(
+            candidate,
+            gates,
+            allow_in_chip_bias_observed=allow_in_chip,
+        )
         gateway = LiveOrchestratorGateway(orchestrator,initial_oil_ul=args.oil_ul,initial_water_ul=args.water_ul,
                                           flow_executor=orchestrator.execute_external_tier1,tier1_metrology=candidate,
                                           tier1_live_preflight=gates)
-        result = run_tier1_campaign(gateway,controller,ReferenceSchedule(((0.,args.target_um),)),
-                                    chip_id=args.chip_id,windows=args.windows,mode="live")
+        result = run_tier1_campaign(gateway,controller,schedule,
+                                    chip_id=args.chip_id,windows=args.windows,mode="live",
+                                    baseline_attempts=args.baseline_attempts,
+                                    allow_in_chip_bias_observed=allow_in_chip)
+        if archiver is not None:
+            archive_summary = archiver.stop()
+            archiver = None
+            result["raw_frame_archive"] = archive_summary
         write(args.output,result)
         return 0 if result["status"]=="completed" else 2
     finally:
+        if archiver is not None:
+            archive_summary = archiver.stop()
         if not orchestrator.get_shutdown_status()["ready"]:
             orchestrator.stop()
         if not orchestrator.get_shutdown_status()["ready"]:
@@ -173,7 +294,9 @@ def main() -> int:
     parser.add_argument("--confirm-live-hardware", action="store_true")
     parser.add_argument("--confirm-raw-review", action="store_true")
     parser.add_argument("--confirm-stop-path", action="store_true")
-    for name in ("optical-calibration","wall-geometry","wall-frame","wall-metadata"):
+    parser.add_argument("--allow-in-chip-calibrated-live", action="store_true",
+                        help="Authorize live runs with an explicitly signed in-chip bias-observed calibration archive")
+    for name in ("optical-calibration","wall-geometry","wall-frame","wall-metadata","raw-frames-dir"):
         parser.add_argument("--"+name,type=Path)
     for name in ("pump-port","camera","camera-backend","chip-id"):
         parser.add_argument("--"+name)
@@ -183,7 +306,12 @@ def main() -> int:
     parser.add_argument("--q1",type=float,default=50.)
     parser.add_argument("--q2",type=float,default=20.)
     parser.add_argument("--target-um",type=float,default=58.)
+    parser.add_argument("--schedule", type=str, default=None,
+                        help="Multi-step reference schedule 't0:d0,t1:d1,...' (seconds:micrometres)")
     parser.add_argument("--windows",type=int,default=12)
+    parser.add_argument("--baseline-attempts",type=int,default=6)
+    parser.add_argument("--raw-frame-interval-s",type=float,default=2.0)
+    parser.add_argument("--no-save-raw-frames",action="store_true")
     parser.add_argument("--confirmed-band",type=float,nargs=2)
     parser.add_argument("--safe-q1",type=float,nargs="+")
     args = parser.parse_args()
@@ -235,7 +363,12 @@ def main() -> int:
         print(f"{result['status']}: {result['completed_windows']}/{result['planned_windows']} windows, "
               f"{result['confirmed_restarts']} restarts, stop_verified={result['stop_verified']}")
         return 0 if result["status"] == "completed" else 2
-    result = run_tier1_campaign(gateway, controller, ReferenceSchedule(((0, 58.0), (120, 90.0), (150, 54.0))),
+    offline_schedule = (
+        parse_reference_schedule(args.schedule, args.target_um)
+        if args.schedule
+        else ReferenceSchedule(((0, 58.0), (120, 90.0), (150, 54.0)))
+    )
+    result = run_tier1_campaign(gateway, controller, offline_schedule,
                                chip_id=chip_id, windows=windows, mode=mode)
     if args.capture:
         result["recorded_frames"] = gateway.frame_audit_log

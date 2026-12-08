@@ -337,11 +337,19 @@ class PriorGuidedRestartMPCController:
         self.last_audit = dict(gate="duplicate_or_stale_window", feedback_allowed=False, hold_feasible=None)
         if key == self._last_key or observation.source_end_s <= self._last_window_end:
             return ControllerAction("hold", reason="duplicate_or_stale_window")
-        if not math.isclose(observation.source_end_s - observation.source_start_s, s.period_s, abs_tol=.25):
+        duration = observation.source_end_s - observation.source_start_s
+        if not (s.period_s - .25 <= duration <= s.period_s + 1.5):
             return ControllerAction("hold", reason="invalid_observation_duration")
         self._last_key, self._last_window_end = key, observation.source_end_s
-        current = observation.flow_readback
-        legal = current is not None and current in self._support and current == encoded_flow(current)
+        raw_flow = observation.flow_readback
+        canonical = encoded_flow(raw_flow) if raw_flow is not None else None
+        legal = (
+            raw_flow is not None
+            and canonical is not None
+            and raw_flow.matches(canonical, tol_ul_min=1e-4)
+            and canonical in self._support
+        )
+        current = canonical if legal else raw_flow
         self.last_audit["hold_feasible"] = legal
         if current is not None and not legal:
             return ControllerAction("safe_stop", reason="unverified_encoded_readback")
@@ -358,7 +366,8 @@ class PriorGuidedRestartMPCController:
         self.last_audit.update(gate=gate.state, feedback_allowed=gate.allow_measurement,
                                filament_windows=gate.filament_windows, restarting=restarting)
         if gate.failed_flow is not None:
-            self._failed.add(gate.failed_flow)
+            failed_canonical = encoded_flow(gate.failed_flow)
+            self._failed.add(failed_canonical if gate.failed_flow.matches(failed_canonical, tol_ul_min=1e-4) else gate.failed_flow)
             self.last_audit["failed_flow"] = gate.failed_flow.as_tuple()
         if gate.state == "safe_stop_required":
             return ControllerAction("safe_stop", reason=gate.state)

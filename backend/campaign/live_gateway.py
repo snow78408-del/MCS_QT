@@ -669,9 +669,19 @@ class LiveOrchestratorGateway:
         self._epoch_started_s = self._clock()
         self._reserve_updated_s = self._epoch_started_s
 
-    def require_tier1_live_preflight(self, metrology: Tier1Metrology) -> None:
-        if (self._tier1_metrology != metrology or metrology.acceptance_status != "accepted"
-                or not metrology.physical_diameter_validated or self._tier1_live_preflight is None):
+    def require_tier1_live_preflight(
+        self,
+        metrology: Tier1Metrology,
+        *,
+        allow_in_chip_bias_observed: bool = False,
+    ) -> None:
+        if (
+            self._tier1_metrology != metrology
+            or not metrology.live_hardware_authorized(
+                allow_in_chip_bias_observed=allow_in_chip_bias_observed
+            )
+            or self._tier1_live_preflight is None
+        ):
             raise ValueError("Live Tier 1 requires the accepted archive and a documented preflight")
         self._tier1_live_preflight.require()
 

@@ -40,7 +40,13 @@ class Tier1Metrology:
             raise ValueError("Valid exposure, slip factor and explicit validation status required")
 
     @classmethod
-    def from_calibration_file(cls, path: str | Path, *, allow_unaccepted: bool = False) -> Tier1Metrology:
+    def from_calibration_file(
+        cls,
+        path: str | Path,
+        *,
+        allow_unaccepted: bool = False,
+        allow_in_chip_bias_observed: bool = False,
+    ) -> Tier1Metrology:
         """Read the versioned nominal-duct calibration without promoting a candidate."""
         with Path(path).open(encoding="utf-8-sig") as stream:
             payload = json.load(stream)
@@ -56,7 +62,7 @@ class Tier1Metrology:
                 raise ValueError("Unsupported Tier 1 calibration version")
             status = payload["acceptance_status"]
             validated = payload["physical_diameter_validated"]
-            if status not in {"pending_architect_review", "accepted"} or type(validated) is not bool:
+            if status not in {"pending_architect_review", "accepted", "accepted_in_chip_bias_observed"} or type(validated) is not bool:
                 raise ValueError("Invalid calibration acceptance declaration")
             if validated is not (status == "accepted"):
                 raise ValueError("Inconsistent calibration acceptance and physical validation")
@@ -87,20 +93,32 @@ class Tier1Metrology:
                 or (width, height) != (50., 50.) or exposure != 80. or q2 != 20.
                 or not 30. <= q1_min < q1_max <= 70.):
             raise ValueError("Tier 1 calibration is outside its supported physical domain")
-        if not validated and not allow_unaccepted:
+        in_chip_approved = status == "accepted_in_chip_bias_observed"
+        if not validated and not allow_unaccepted and not (in_chip_approved and allow_in_chip_bias_observed):
             raise ValueError("Tier 1 calibration is awaiting independent acceptance")
         if "manifest_sha256" in payload:
             pointer = payload["manifest_sha256"]
             if pointer is None:
-                if validated:
+                if validated or in_chip_approved:
                     raise ValueError("Accepted calibration requires a sealed manifest")
             else:
                 manifest = Path(path).with_name("manifest.json")
                 if (not isinstance(pointer, str) or len(pointer) != 64 or not manifest.is_file()
                         or sha256(manifest.read_bytes()).hexdigest() != pointer):
                     raise ValueError("Tier 1 calibration manifest hash mismatch")
+        elif in_chip_approved:
+            raise ValueError("In-chip approved calibration requires a sealed manifest")
         return cls(width, height, film, exposure * 1e-6, slip, validated,
                    scale, (q1_min, q1_max), q2, status, offset, geometry, model)
+
+    def live_hardware_authorized(self, *, allow_in_chip_bias_observed: bool = False) -> bool:
+        if self.acceptance_status == "accepted" and self.physical_diameter_validated is True:
+            return True
+        return bool(
+            allow_in_chip_bias_observed
+            and self.acceptance_status == "accepted_in_chip_bias_observed"
+            and self.physical_diameter_validated is False
+        )
 
     def covers_flow(self, flow: FlowPair) -> bool:
         return (self.q1_range is None
@@ -126,7 +144,15 @@ class Tier1Metrology:
             conditional_plug_metrology(self.width_um, self.height_um, self.volume_correction_factor),
             version="tier1_blur_rounded_duct_plug_v1", exposure_s=self.exposure_s,
             slip_ratio_kappa=self.slip_ratio_kappa, physical_diameter_validated=self.physical_diameter_validated,
-            metrology_scope="calibrated" if self.physical_diameter_validated else "provisional_blur_physics",
+            metrology_scope=(
+                "calibrated"
+                if self.physical_diameter_validated
+                else (
+                    "in_chip_calibrated_bias_observed"
+                    if self.acceptance_status == "accepted_in_chip_bias_observed"
+                    else "provisional_blur_physics"
+                )
+            ),
             wall_status=wall_status, static_artifact=static_artifact, optical_fault=optical_fault,
             source_frames=source_frames,
             scale_um_per_px=self.scale_um_per_px, q1_range=self.q1_range,

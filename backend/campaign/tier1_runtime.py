@@ -32,7 +32,8 @@ class ReferenceSchedule:
 
 def run_tier1_campaign(gateway: BenchGateway, controller: PriorGuidedRestartMPCController,
                        schedule: ReferenceSchedule, *, chip_id: str, windows: int,
-                       mode: str = "simulation", baseline_attempts: int = 3) -> dict:
+                       mode: str = "simulation", baseline_attempts: int = 3,
+                       allow_in_chip_bias_observed: bool = False) -> dict:
     """Check all observations before updates and verify every confirmed actuation.
 
     A future native adapter supplies this interface after physical acceptance. It
@@ -41,13 +42,18 @@ def run_tier1_campaign(gateway: BenchGateway, controller: PriorGuidedRestartMPCC
     """
     if mode not in {"simulation", "recorded", "live"} or windows < 1 or baseline_attempts < 1:
         raise ValueError("Valid mode and positive finite window budgets required")
-    if mode == "live" and not controller.metrology.physical_diameter_validated:
+    if mode == "live" and not controller.metrology.live_hardware_authorized(
+        allow_in_chip_bias_observed=allow_in_chip_bias_observed
+    ):
         raise ValueError("Live gateway requires independently validated metrology")
     if mode == "live":
         preflight = getattr(gateway, "require_tier1_live_preflight", None)
         if preflight is None:
             raise ValueError("Live Tier 1 requires a gateway with documented preflight support")
-        preflight(controller.metrology)
+        if allow_in_chip_bias_observed:
+            preflight(controller.metrology, allow_in_chip_bias_observed=True)
+        else:
+            preflight(controller.metrology)
     s = controller.settings
     baseline = []
     history: list[WindowObservation] = []
@@ -66,11 +72,25 @@ def run_tier1_campaign(gateway: BenchGateway, controller: PriorGuidedRestartMPCC
                 and water >= flow.q2_ul_min * s.period_s / 60.0)
 
     def qualify_clock(window: WindowObservation, previous_end: float) -> None:
-        if (window.source_start_s < previous_end - 1e-6
-                or not math.isclose(window.source_end_s - window.source_start_s, s.period_s, abs_tol=.25)):
+        duration = window.source_end_s - window.source_start_s
+        if window.source_start_s < previous_end - 1e-6:
             raise ValueError("Tier 1 requires causal, nonoverlapping observation windows")
-        if mode == "live" and (window.metrology or {}).get("physical_diameter_validated") is not True:
-            raise ValueError("Live window metrology provenance is missing")
+        if mode == "live":
+            if not (s.period_s - 0.25 <= duration <= s.period_s + 1.5):
+                raise ValueError("Tier 1 requires causal, nonoverlapping observation windows")
+        elif not math.isclose(duration, s.period_s, abs_tol=.25):
+            raise ValueError("Tier 1 requires causal, nonoverlapping observation windows")
+        if mode == "live":
+            meta = window.metrology or {}
+            if controller.metrology.physical_diameter_validated:
+                if meta.get("physical_diameter_validated") is not True:
+                    raise ValueError("Live window metrology provenance is missing")
+            elif not (
+                allow_in_chip_bias_observed
+                and meta.get("acceptance_status") == "accepted_in_chip_bias_observed"
+                and meta.get("physical_diameter_validated") is False
+            ):
+                raise ValueError("Live window metrology provenance is missing")
 
     try:
         initial = gateway.current_flow()
@@ -90,7 +110,8 @@ def run_tier1_campaign(gateway: BenchGateway, controller: PriorGuidedRestartMPCC
             previous_end = window.source_end_s
             decision = anchor_gate.evaluate(window, restarting=False, exploring=False, safe_anchor=None)
             baseline.append(dict(window=window.to_dict(), gate=decision.state))
-            if decision.allow_measurement and window.flow_readback == initial:
+            if (decision.allow_measurement and window.flow_readback is not None
+                    and window.flow_readback.matches(initial, tol_ul_min=1e-4)):
                 anchor = window
                 break
         if anchor is None:
@@ -151,7 +172,8 @@ def run_tier1_campaign(gateway: BenchGateway, controller: PriorGuidedRestartMPCC
                 }
                 failure = transaction_error(tx, action.target_flow, encoded, current, protocol,
                                             max_step=s.max_step_ul_min, max_duration_s=s.transaction_deadline_s)
-                if failure or tx.readback != encoded or gateway.current_flow() != tx.readback:
+                if (failure or not tx.readback.matches(encoded, tol_ul_min=1e-4)
+                        or not gateway.current_flow().matches(tx.readback, tol_ul_min=1e-4)):
                     status = f"pump_transaction_failed:{failure or 'noncanonical_readback'}"
                     break
                 validated_transactions += 1

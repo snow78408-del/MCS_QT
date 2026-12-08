@@ -58,6 +58,11 @@ from .models import (
 from .pid_database import PIDReplayData, PIDSessionRecorder, load_pid_replay
 from .safety import RunToken, SafetyState, SafetySupervisor
 from .state import SystemState
+
+# External Tier-1 runs over 1200 bps TS pump serial; poll sparingly and avoid
+# contending with active flow-update transactions while preserving watchdog safety.
+TIER1_EXTERNAL_PUMP_POLL_INTERVAL_S = 3.0
+TIER1_EXTERNAL_HEARTBEAT_TIMEOUT_S = 15.0
 from .vision_adapter import GenericVisionAdapter, PipelineVisionService, VisionAdapterProtocol
 from ..runtime_paths import ensure_user_subdir
 from ..pid_control.calibration_experiment import (
@@ -133,6 +138,7 @@ class OrchestratorService:
         self._control_step_lock = threading.Lock()
         self._tier1_gateway_owned = False
         self._tier1_pump_poll_at = 0.
+        self._tier1_metrology = None
         self._plant_calibration: PlantCalibrationRecord | None = None
         self._plant_calibration_experiment: dict[str, Any] = {
             "status": "idle",
@@ -1800,11 +1806,19 @@ class OrchestratorService:
                 }
                 declared_strict = bool(saved_roi.get("strict_detection_localization", False))
                 declared_enabled = bool(saved_roi.get("localization_enabled", False))
-                strict = bool(live_source or declared_strict)
-                set_mode(strict=strict,
-                         enabled=bool(strict or declared_enabled),
-                         reason=("prepare_video:video_source_type="
-                                 f"{getattr(cfg, 'video_source_type', '')!r}"))
+                tier1_registered_walls = (
+                    self._tier1_metrology is not None
+                    and len(saved_roi.get("wall_lines") or []) == 2
+                    and not declared_strict
+                )
+                if tier1_registered_walls:
+                    set_mode(strict=False, enabled=False, reason="prepare_video:tier1_registered_walls")
+                else:
+                    strict = bool(live_source or declared_strict)
+                    set_mode(strict=strict,
+                             enabled=bool(strict or declared_enabled),
+                             reason=("prepare_video:video_source_type="
+                                     f"{getattr(cfg, 'video_source_type', '')!r}"))
             set_calibration = getattr(self.vision_service, "set_calibration_metadata", None)
             if callable(set_calibration):
                 set_calibration(dict(getattr(cfg, "calibration", {}) or {}))
@@ -1850,11 +1864,18 @@ class OrchestratorService:
                 except ValueError:
                     return None
 
+        self._tier1_metrology = metrology
         self.vision_service.set_tier1_metrology(metrology, flow_reader=confirmed_flow)
 
-    def start_external_tier1(self, metrology, preflight) -> None:
+    def start_external_tier1(
+        self,
+        metrology,
+        preflight,
+        *,
+        allow_in_chip_bias_observed: bool = False,
+    ) -> None:
         """Start the approved external campaign without starting the PID worker."""
-        if metrology.acceptance_status != "accepted" or metrology.physical_diameter_validated is not True:
+        if not metrology.live_hardware_authorized(allow_in_chip_bias_observed=allow_in_chip_bias_observed):
             raise ValueError("Tier 1 hardware requires independently accepted physical metrology")
         preflight.require()
         with self._lock:
@@ -1878,7 +1899,8 @@ class OrchestratorService:
             self._pump_state.running = True
             if not self._sync_pump_flow_readback("tier1 start"):
                 raise RuntimeError("Tier 1 initial running readback unavailable")
-            self._safety.arm(token, heartbeat_timeout_s=5.)
+            self._safety.arm(token, heartbeat_timeout_s=TIER1_EXTERNAL_HEARTBEAT_TIMEOUT_S)
+            self._tier1_pump_poll_at = time.monotonic()
             self._tier1_gateway_owned = True
             self._set_state(SystemState.RUNNING, message="external Tier 1 running")
         except Exception:
@@ -3193,12 +3215,18 @@ class OrchestratorService:
     def get_snapshot(self) -> SystemSnapshot:
         if self._tier1_gateway_owned:
             now = time.monotonic()
-            if now - self._tier1_pump_poll_at >= 1.:
-                self._tier1_pump_poll_at = now
-                running, reason = self.pump_service.are_required_channels_running([1,2])
-                if not running:
-                    self._safety.trip(reason or "Tier 1 pump no longer confirmed running")
-            self._safety.heartbeat(self._run_token, timeout_s=5.)
+            if now - self._tier1_pump_poll_at >= TIER1_EXTERNAL_PUMP_POLL_INTERVAL_S:
+                if self._control_step_lock.acquire(blocking=False):
+                    try:
+                        self._tier1_pump_poll_at = now
+                        running, reason = self.pump_service.are_required_channels_running([1,2])
+                        if not running:
+                            self._safety.trip(reason or "Tier 1 pump no longer confirmed running")
+                            with self._lock:
+                                self._pump_state.running = False
+                    finally:
+                        self._control_step_lock.release()
+            self._safety.heartbeat(self._run_token, timeout_s=TIER1_EXTERNAL_HEARTBEAT_TIMEOUT_S)
             with self._lock:
                 self._recognition = self.vision_service.get_snapshot()
         with self._lock:

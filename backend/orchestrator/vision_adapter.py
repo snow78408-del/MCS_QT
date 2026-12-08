@@ -1641,6 +1641,15 @@ class PipelineVisionService:
         exposure = self._valid_exposure(packet.exposure_time_us) or self._applied_exposure_us
         return dict(wall_status=checked["status"], wall_centering=checked, exposure_us=exposure)
 
+    def latest_raw_frame_copy(self) -> tuple[int, float, np.ndarray | None]:
+        """Return a thread-safe copy of the latest captured camera frame without device I/O."""
+        packet = self._last_camera_packet
+        if packet is None or packet.image is None:
+            return 0, 0.0, None
+        frame_id = int(getattr(packet, "frame_id", 0) or 0)
+        stamp = float(getattr(packet, "host_monotonic_timestamp", 0.0) or 0.0)
+        return frame_id, stamp, packet.image.copy()
+
     def prepare_video(self, video_source_type: str, video_source: str, pixel_to_micron: float) -> None:
         self.stop()
         if (str(video_source_type or 'camera'),str(video_source)) != (self._video_source_type,self._video_source):
@@ -1713,6 +1722,7 @@ class PipelineVisionService:
                 packet = self._camera_service.get_latest_frame()
             if not packet.valid or packet.image is None:
                 raise RuntimeError(packet.error or "实时相机未产生有效帧")
+            self._last_camera_packet = packet
             self._log(
                 "[VISION][CAMERA][FRAME][OK] "
                 f"backend={packet.source_backend} frame_id={packet.frame_id} "
