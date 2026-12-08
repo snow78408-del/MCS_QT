@@ -1,0 +1,233 @@
+"""Camera-only Tier 1 wall qualification helper (zero pump operations)."""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import sys
+import time
+
+import cv2
+import numpy as np
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from backend.vision.camera_profiles import HIKROBOT_TIER1_GENERATION_PARAMETERS
+from tools.chip2_pancake_generation import qualify_walls
+from tools.offline_sprint_io import grayscale, read, write
+
+
+def _draw_wall_overlay(gray: np.ndarray, walls: list[dict[str, float]]) -> np.ndarray:
+    canvas = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
+    h, w = gray.shape[:2]
+    pts = []
+    for line in walls:
+        p1 = (int(round(line["x1"] * w)), int(round(line["y1"] * h)))
+        p2 = (int(round(line["x2"] * w)), int(round(line["y2"] * h)))
+        cv2.line(canvas, p1, p2, (0, 230, 255), 1, cv2.LINE_AA)
+        pts.append((p1, p2))
+    if len(pts) == 2:
+        cv2.line(canvas, pts[0][0], pts[1][0], (0, 230, 255), 1, cv2.LINE_AA)
+        cv2.line(canvas, pts[0][1], pts[1][1], (0, 230, 255), 1, cv2.LINE_AA)
+    return canvas
+
+
+def qualify_and_write_live_walls(
+    images: list[np.ndarray],
+    *,
+    output_dir: Path,
+    prefix: str,
+    optical_calibration: Path,
+    camera_meta: dict,
+    nominal_width_um: float = 50.0,
+    width_tol_um: float = 3.0,
+) -> dict:
+    """Qualify unbiased inner walls from captured frames and write preflight artifacts."""
+    if len(images) < 6:
+        raise ValueError("At least 6 frames are required for independent odd/even wall qualification")
+    optical = read(optical_calibration)
+    factor = float(optical["pixel_to_micron"])
+    grays = [cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) if img.ndim == 3 else img for img in images]
+
+    verdict = qualify_walls(grays, factor, narrow_support=False)
+    mode = "full_span"
+    if verdict.get("status") != "centered":
+        fallback = qualify_walls(grays, factor, narrow_support=True)
+        if fallback.get("status") == "centered":
+            verdict = fallback
+            mode = "narrow_support_extended"
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    frame_path = output_dir / f"{prefix}_wall_frame.png"
+    meta_path = output_dir / f"{prefix}_wall_meta.json"
+    walls_path = output_dir / f"{prefix}_walls.json"
+    overlay_path = output_dir / f"{prefix}_walls_overlay.png"
+    for path in (frame_path, meta_path, walls_path, overlay_path):
+        if path.exists():
+            raise FileExistsError(f"Refusing to overwrite existing preflight artifact: {path}")
+
+    representative = grays[-1]
+    ok, png_buf = cv2.imencode(".png", representative)
+    if not ok:
+        raise RuntimeError("Failed to encode representative wall frame")
+    raw_bytes = png_buf.tobytes()
+    frame_path.write_bytes(raw_bytes)
+
+    effective_walls = verdict.get("effective_walls") or []
+    overlay = _draw_wall_overlay(representative, effective_walls) if len(effective_walls) == 2 else cv2.cvtColor(representative, cv2.COLOR_GRAY2BGR)
+    ok_ov, ov_buf = cv2.imencode(".png", overlay)
+    if ok_ov:
+        overlay_path.write_bytes(ov_buf.tobytes())
+
+    span_um = verdict.get("span_um")
+    width_ok = (
+        span_um is not None
+        and np.isfinite(span_um)
+        and abs(float(span_um) - nominal_width_um) <= width_tol_um
+    )
+    qualified = verdict.get("status") == "centered" and width_ok
+
+    walls_payload = dict(
+        status=verdict.get("status"),
+        qualification_mode=mode,
+        effective_walls=effective_walls,
+        span_px=verdict.get("span_px"),
+        span_um=span_um,
+        dy_px=verdict.get("dy_px"),
+        width_check_passed=bool(width_ok),
+        nominal_width_um=nominal_width_um,
+        width_tol_um=width_tol_um,
+        frames_used=len(grays),
+        representative_frame=str(frame_path),
+        representative_frame_sha256=hashlib.sha256(raw_bytes).hexdigest(),
+        overlay=str(overlay_path),
+    )
+    write(walls_path, walls_payload)
+
+    meta_payload = dict(
+        camera=dict(camera_meta),
+        optical_calibration=str(optical_calibration),
+        scale_um_per_px=factor,
+        frame_count=len(grays),
+        representative_frame=str(frame_path),
+        walls_file=str(walls_path),
+    )
+    write(meta_path, meta_payload)
+
+    return dict(
+        qualified=bool(qualified),
+        status=verdict.get("status"),
+        qualification_mode=mode,
+        span_px=verdict.get("span_px"),
+        span_um=span_um,
+        dy_px=verdict.get("dy_px"),
+        width_check_passed=bool(width_ok),
+        walls_file=str(walls_path),
+        wall_frame=str(frame_path),
+        wall_metadata=str(meta_path),
+        overlay=str(overlay_path),
+    )
+
+
+def _capture_camera_frames(camera_id: str, frames: int, exposure_us: float, gain: float, fps: float) -> tuple[list[np.ndarray], dict]:
+    from backend.device_lock import DeviceLock, camera_lock_key
+    from backend.vision.cameras.adapters.hikrobot_camera import HikrobotCameraAdapter
+
+    matches = [item for item in HikrobotCameraAdapter.discover_devices()
+               if item.unique_id == camera_id and item.available]
+    if len(matches) != 1:
+        raise RuntimeError(f"Camera unavailable or ambiguous: {camera_id!r}")
+    adapter = HikrobotCameraAdapter()
+    captured: list[np.ndarray] = []
+    with DeviceLock(camera_lock_key(camera_id)):
+        try:
+            adapter.open(matches[0])
+            adapter.set_feature("exposure", float(exposure_us))
+            adapter.set_feature("gain", float(gain))
+            adapter.set_feature("frame_rate", float(fps))
+            readback_exp = float(adapter.get_feature("exposure"))
+            readback_gain = float(adapter.get_feature("gain"))
+            readback_fps = float(adapter.get_feature("frame_rate"))
+            if abs(readback_exp - exposure_us) > max(0.4, exposure_us * 0.005):
+                raise RuntimeError(f"Exposure readback {readback_exp} us does not match requested {exposure_us} us")
+            adapter.start_stream()
+            deadline = time.monotonic() + 8.0
+            last_id = -1
+            while len(captured) < frames and time.monotonic() < deadline:
+                pkt = adapter.get_latest_frame()
+                if pkt.valid and pkt.image is not None and int(pkt.frame_id or 0) != last_id:
+                    last_id = int(pkt.frame_id or 0)
+                    captured.append(pkt.image.copy())
+                else:
+                    time.sleep(0.015)
+            if len(captured) < frames:
+                raise RuntimeError(f"Only captured {len(captured)}/{frames} camera frames within timeout")
+            h, w = captured[-1].shape[:2]
+            meta = dict(
+                camera_id=camera_id,
+                backend="hikrobot",
+                exposure_us=readback_exp,
+                gain=readback_gain,
+                frame_rate=readback_fps,
+                width=int(w),
+                height=int(h),
+                pixel_format="Mono8",
+            )
+            return captured, meta
+        finally:
+            try:
+                adapter.stop_stream()
+            except Exception:
+                pass
+            try:
+                adapter.close()
+            except Exception:
+                pass
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--output-dir", required=True, type=Path)
+    parser.add_argument("--prefix", required=True)
+    parser.add_argument("--optical-calibration", required=True, type=Path)
+    parser.add_argument("--camera", default="HIKROBOT:DIRECT:0")
+    parser.add_argument("--frames", type=int, default=16)
+    parser.add_argument("--exposure-us", type=float, default=float(HIKROBOT_TIER1_GENERATION_PARAMETERS["exposure"]))
+    parser.add_argument("--gain", type=float, default=float(HIKROBOT_TIER1_GENERATION_PARAMETERS["gain"]))
+    parser.add_argument("--fps", type=float, default=float(HIKROBOT_TIER1_GENERATION_PARAMETERS["frame_rate"]))
+    parser.add_argument("--from-frames-dir", type=Path, help="Offline PNG directory for zero-hardware testing")
+    args = parser.parse_args()
+    if args.frames < 6 or args.frames > 60:
+        parser.error("--frames must be between 6 and 60")
+    if args.from_frames_dir is not None:
+        paths = sorted(args.from_frames_dir.glob("*.png"))[: args.frames]
+        images = [grayscale(p) for p in paths]
+        h, w = images[-1].shape[:2]
+        meta = dict(
+            camera_id="offline_frames",
+            backend="offline",
+            exposure_us=args.exposure_us,
+            gain=args.gain,
+            frame_rate=args.fps,
+            width=int(w),
+            height=int(h),
+            pixel_format="Mono8",
+        )
+    else:
+        images, meta = _capture_camera_frames(args.camera, args.frames, args.exposure_us, args.gain, args.fps)
+    summary = qualify_and_write_live_walls(
+        images,
+        output_dir=args.output_dir,
+        prefix=args.prefix,
+        optical_calibration=args.optical_calibration,
+        camera_meta=meta,
+    )
+    print(json.dumps(summary, indent=2, ensure_ascii=False))
+    return 0 if summary["qualified"] else 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

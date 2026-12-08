@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
@@ -27,7 +28,8 @@ from backend.vision.camera_profiles import HIKROBOT_CS_DEFAULT_PARAMETERS, HIKRO
 from backend.vision.recognition_preprocess import endpoint_reference_weight
 from backend.vision.special_case_gate import generation_gate_evidence
 from tools.analyze_chip2_pancake_metrology import OUTPUT as CHIP2, capture
-from tools.offline_sprint_io import DEFAULT_REGISTRY, read
+from tools.capture_tier1_live_walls import qualify_and_write_live_walls
+from tools.offline_sprint_io import DEFAULT_REGISTRY, grayscale, read
 from tools.run_control_tier1_experiment import RawFrameArchiver, parse_reference_schedule
 from tools.tier1_real_adapter_drill import run_drill
 
@@ -363,4 +365,29 @@ def test_parse_reference_schedule_and_raw_frame_archiver(tmp_path):
     for row in lines:
         raw_bytes = (out_dir / row["file"]).read_bytes()
         assert hashlib.sha256(raw_bytes).hexdigest() == row["sha256"]
+
+
+@pytest.mark.skipif(not capture("50_80", "generation").is_dir(), reason="Local Chip 2 sample frames unavailable")
+def test_capture_tier1_live_walls_offline_produces_preflight_artifacts(tmp_path):
+    frame_dir = capture("50_80", "generation") / "frames"
+    paths = sorted(frame_dir.glob("*.png"))[:12]
+    images = [grayscale(p) for p in paths]
+    opt = tmp_path / "optical.json"
+    opt.write_text(json.dumps({"calibration_id": "micrometer", "pixel_to_micron": 1.624667}), encoding="utf-8")
+    summary = qualify_and_write_live_walls(
+        images,
+        output_dir=tmp_path / "preflight",
+        prefix="chipA",
+        optical_calibration=opt,
+        camera_meta={"camera_id": "offline", "exposure_us": 80.0, "gain": 0.0, "frame_rate": 100.0},
+    )
+    assert summary["qualified"] is True
+    assert summary["status"] == "centered"
+    assert 48.0 <= summary["span_um"] <= 52.0
+    for key in ("walls_file", "wall_frame", "wall_metadata", "overlay"):
+        target = Path(summary[key])
+        assert target.is_file()
+        assert hashlib.sha256(target.read_bytes()).hexdigest()
+    assert read(Path(summary["walls_file"]))["status"] == "centered"
+
 

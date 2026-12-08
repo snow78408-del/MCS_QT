@@ -1,166 +1,203 @@
-# 2026-12-09 真机闭环试车与批次二实验操作计划
+# 2026-12-09 批次二真机闭环实验 · Codex 现场执行指令书
 
 > **日期**：2026-12-09  
-> **目标**：先用 **1 片普通 `50 µm` 芯片**做 30 分钟摸底试车（彻底摸清真机闭环真实能力底线与恢复时标），确认过关后再按优先级推进冲刺一区论文的 **EXP-1 ~ EXP-4** 真机闭环数据采集。  
-> **核心原则**：**先小步试车、不赌运气、不白废芯片；全程锁死生成区、不动载物台；所有原始帧自动留档。**
+> **执行分工**：**用户**仅负责物理操作（装片、补油、对焦锁台、20 s 放/撤黑纸、安全急停）；**Codex CLI** 负责全部相机抓壁线、静态预检、真机命令调度、每管结果自动核验、汇总统计与封印。  
+> **节奏**：不做单独冗余试车，直接从 **Chip A** 正式开跑批次二（**EXP-1 → EXP-2 → EXP-3 → EXP-4**，共 5 片普通无观察区 `50×50 µm` 芯片）；Chip A 第 1 管跑完后由 Codex 自动做一次首片健康门禁检查，过关即无缝继续往下推进。
 
 ---
 
-## 一、固定硬件与标定基线（全天保持一致，中途不改）
+## 0. 强制路径与执行红线（Codex 必须逐条遵守）
 
-| 项目 | 固定设定 / 路径 |
+| 固定项 | 精确路径 / 参数 |
 | --- | --- |
-| 相机参数 | 海康 `HIKROBOT:DIRECT:0`，`720×540 Mono8`，曝光 **`80 µs`**，增益 **`0.0`**，帧率 **`100 FPS`** |
-| 标准微米尺标定 | `E:\MCS_QT_Data\calibrations\hikrobot_stage_micrometer_20261204_213025\optical_calibration.json`（`1.624667 ± 0.002859 µm/px`，代码已锁死最高优先级，不会被通道宽覆盖） |
-| 批次二真机标定档 | `E:\MCS_QT_Data\calibrations\tier1_batch2_in_chip_20261209\calibrated_metrology_batch2_in_chip.json`（片 2 `G1 M2`：`κ=0.9325, c_film=0.8479`，`acceptance_status="accepted_in_chip_bias_observed"`，诚实保持 `physical_diameter_validated=false`，由在线偏置观测器补偿片间静态偏置） |
-| TS 注射泵 | 串口 `COM3`（地址 `1`），1 mL 油针装满 **`1000 µL`**（硬停机安全余量 `150 µL`，单管安全可用 **`850 µL`**，足够连续跑 `14–16 分钟`） |
-| 流量安全域 | 固定水相 **`Q2 = 20 µL/min`**，油相安全域 **`Q1 ∈ [30, 60] µL/min`**（2 µL/min 编码网格，避开 70 档射流区） |
-| Python 入口 | `E:\MCS_QT\.venv\Scripts\python.exe`（严禁裸用系统 Python） |
-| 当日数据目录 | `E:\MCS_QT_Data\experiments\tier1_live_20261209\`（每次运行用独立时间戳文件名，严禁覆盖） |
+| Python 解释器 | `E:\MCS_QT\.venv\Scripts\python.exe`（严禁裸用 `python`；PowerShell 5.1 禁止 `&&`/`||`） |
+| 当日实验根目录 | `E:\MCS_QT_Data\experiments\tier1_live_20261209`（不存在则先创建；每次运行独立文件名，严禁覆盖已有文件） |
+| 批次二标定档（已封印） | `E:\MCS_QT_Data\calibrations\tier1_batch2_in_chip_20261209\calibrated_metrology_batch2_in_chip.json`（`acceptance_status="accepted_in_chip_bias_observed"`, `physical_diameter_validated=false`，严禁擅自篡改） |
+| 标准微米尺标定档 | `E:\MCS_QT_Data\calibrations\hikrobot_stage_micrometer_20261204_213025\optical_calibration.json`（`1.624667 ± 0.002859 µm/px`） |
+| 固定相机与泵参数 | 相机 `HIKROBOT:DIRECT:0`（`hikrobot`，`80 µs / 100 FPS / gain 0 / 720×540 Mono8`）；泵 `COM3`（地址 `1`）；水相固定 `Q2 = 20 µL/min`；安全油相网格 `30 32 34 36 38 40 42 44 46 48 50 52 54 56 58 60` |
+| 受保护文件 | `E:\MCS_QT_Data\recognition\default.json`（全天前后 SHA-256 必须等于 `64a368a77dc610f001d08ad6b6dced7dc062bc0cd6e8bcbbda6f56963bed94fc`） |
+
+**现场安全硬红线**：
+1. **启泵前必须得到用户口头/文字确认**（确认芯片装好、油/水装满、焦距锁死、MVS 客户端预览已关闭、无明显气泡）。
+2. **禁止跳过壁线捕获与 `--preflight-only`**：每片新芯片必须先完成公共三连步且 `ready_for_hardware == true`。
+3. **每次运行结束必须立刻检查 `stop.verified == true`**；若任何一次运行出现 `stop.verified != true`，立即停止所有后续操作并提醒用户手动关闭注射泵电源。
+4. **单管油量红线**：每管满油按 `1000 µL` 登记，任何运行若剩余油量接近 `150 µL` 系统会自动停机；两管之间必须让用户补满油再开下一管，并传入实际剩余油量 `--oil-ul`。
+5. **全程保留原始帧**：所有正式运行**不得加 `--no-save-raw-frames`**，自动保留每 2 s 一张的原始 PNG 帧供事后审核。
 
 ---
 
-## 二、每片芯片上机前必做 3 分钟预检（五步缺一不开泵）
+## 1. 每片新芯片通用预备三连步（Chip A / B / C / D / E 每次换片必做）
 
-1. **装片排泡**：确认油相 `1000 µL`、水相充足，目视生成区无大段空气柱、无纤维杂质、流向 `right_to_left`、成像清晰无明显虚焦。
-2. **锁定视野**：将生成区直道居中对焦后**锁死载物台与焦距，整片实验期间绝不再动**。
-3. **取壁线 + 静帧**：在软件界面或采集脚本保存当前视野 1 帧原始灰度图 `wall_frame.png`、对应元数据 `wall_metadata.json`（含 `"exposure_us": 80.0`）和两条生成区内壁 `wall_geometry.json`。
-4. **零调泵静态预检（`--preflight-only`）**：运行下方预检命令，确认输出 JSON 中 **`ready_for_hardware: true`**（5 项检查全 `True`：油量与流率、微米尺、壁线居中、80 µs 曝光、标定授权）：
+将 `<CHIP>` 替换为 `chipA` / `chipB` / `chipC` / `chipD` / `chipE`：
 
+1. **【人工操作】**：装好新芯片、排净气泡、油针灌满 `1000 µL`、水相充足，在生成区直道居中清晰对焦后**锁死载物台和焦距**，关闭任何占用海康相机的软件（如 MVS），通知 Codex「`<CHIP>` 已就绪」。
+2. **【Codex 执行 · 自动抓 16 帧并提取无偏居中内壁（零泵操作）】**：
+```powershell
+$DIR = "E:\MCS_QT_Data\experiments\tier1_live_20261209"
+$OPT = "E:\MCS_QT_Data\calibrations\hikrobot_stage_micrometer_20261204_213025\optical_calibration.json"
+$CAL = "E:\MCS_QT_Data\calibrations\tier1_batch2_in_chip_20261209\calibrated_metrology_batch2_in_chip.json"
+E:\MCS_QT\.venv\Scripts\python.exe tools\capture_tier1_live_walls.py `
+  --output-dir $DIR --prefix <CHIP> --optical-calibration $OPT `
+  --camera HIKROBOT:DIRECT:0 --frames 16
+```
+   - **Codex 自动核验**：必须退出码 `0`、`qualified == true`、`status == "centered"`、`47.0 <= span_um <= 53.0`。打开或回报 `<CHIP>_walls_overlay.png` 给用户 1 秒确认黄框贴合上下内壁；若不通过，让用户微调焦距或照明后换新前缀 `<CHIP>_try2` 重跑。
+3. **【Codex 执行 · 零调泵静态全项预检】**：
 ```powershell
 E:\MCS_QT\.venv\Scripts\python.exe tools\run_control_tier1_experiment.py `
   --mode live --preflight-only --allow-in-chip-calibrated-live `
-  --output E:\MCS_QT_Data\experiments\tier1_live_20261209\chip0_preflight.json `
-  --calibration E:\MCS_QT_Data\calibrations\tier1_batch2_in_chip_20261209\calibrated_metrology_batch2_in_chip.json `
-  --optical-calibration E:\MCS_QT_Data\calibrations\hikrobot_stage_micrometer_20261204_213025\optical_calibration.json `
-  --wall-geometry E:\MCS_QT_Data\experiments\tier1_live_20261209\chip0_walls.json `
-  --wall-frame E:\MCS_QT_Data\experiments\tier1_live_20261209\chip0_wall_frame.png `
-  --wall-metadata E:\MCS_QT_Data\experiments\tier1_live_20261209\chip0_wall_meta.json `
+  --output "$DIR\<CHIP>_preflight.json" `
+  --calibration $CAL --optical-calibration $OPT `
+  --wall-geometry "$DIR\<CHIP>_walls.json" `
+  --wall-frame "$DIR\<CHIP>_wall_frame.png" `
+  --wall-metadata "$DIR\<CHIP>_wall_meta.json" `
   --pump-port COM3 --camera HIKROBOT:DIRECT:0 --camera-backend hikrobot `
-  --chip-id chip0_shakedown --oil-ul 1000 --water-ul 1000 --q1 50 --q2 20
+  --chip-id <CHIP> --oil-ul 1000 --water-ul 1000 --q1 50 --q2 20
 ```
-
-5. **确认急停通道**：手边备好电源/泵急停键和一块不透光黑纸片（供 20 s 遮挡实验用）。
+   - **Codex 自动核验**：读取 `<CHIP>_preflight.json`，必须确认 `ready_for_hardware == true` 且 `checks` 全部 5 项为 `true` 后，才可进入该芯片的正式启泵实验。
 
 ---
 
-## 三、上半场（核心摸底）：1 片普通芯片 · 30 分钟真机试车（Chip 0）
+## 2. 逐片正式实验执行序列（Chip A → Chip E）
 
-> **目的**：先只花 **1 片普通无观察区 `50 µm` 芯片**，用真实硬件彻底验出系统的真实调节能力与真实恢复时间，绝不盲目消耗后面 4 片。
+> 为书写简洁，下方命令共用变量（在同一个 PowerShell 会话中先设定）：
+> ```powershell
+> $PY   = "E:\MCS_QT\.venv\Scripts\python.exe"
+> $DIR  = "E:\MCS_QT_Data\experiments\tier1_live_20261209"
+> $OPT  = "E:\MCS_QT_Data\calibrations\hikrobot_stage_micrometer_20261204_213025\optical_calibration.json"
+> $CAL  = "E:\MCS_QT_Data\calibrations\tier1_batch2_in_chip_20261209\calibrated_metrology_batch2_in_chip.json"
+> $GRID = @(30,32,34,36,38,40,42,44,46,48,50,52,54,56,58,60)
+> ```
 
-### 步骤 A · 纯开环摸底（5 分钟，约耗油 220 µL）
-1. 以 `--arm open_loop`（不调泵）在 **`50/20 µL/min`** 跑 **`120 s`（12 窗）**，记下稳态中位数 $D_{50}$ 与 10 s 窗内抖动幅度；
-2. 停泵，再手动改起点 **`40/20 µL/min`** 跑 **`120 s`（12 窗）**，记下稳态中位数 $D_{40}$ 以及**从启泵到直径真正拉平经过了多少秒**（真实恢复时间 $T_{\text{settle}}$）。
-3. **检查 3 个关键读数**：
-   - 实时采集是否流畅、每个 10 s 窗 `valid_frames / expected_frames ≥ 0.9`？
-   - $D_{50}$ 到 $D_{40}$ 的清晰变化量是否 ≥ `2.5–3.5 µm`（例如 `59.5 → 62.8 µm`）？
-   - 稳态 10 s 窗之间的随机抖动是否在 `±0.6 µm` 以内？
+---
 
-### 步骤 B · 单台阶闭环试车 + 20 s 遮挡测试（8 分钟，换满油或同管余油充足时连跑）
-- 设定 1 个落在 $(D_{50}, D_{40})$ 内部的目标 $D^*$（例如实测 $D_{50}=59.5\,\mu\text{m}$、$D_{40}=63.0\,\mu\text{m}$，则设 **`--target-um 62.0`**，`--confirmed-band 57.5 66.0`），运行：
+### Chip A：EXP-1 定值拉齐 #1 + 首片健康门禁 + EXP-2 三台阶追踪 #1
 
+#### 阶段 A0：执行 Chip A 公共三连步（生成 `chipA_walls.json` 等）。
+
+#### 阶段 A1 · 开环对照基线（约 80 s，~70 µL 油）
+- **【Codex 执行】**（征得用户确认后运行）：
 ```powershell
-E:\MCS_QT\.venv\Scripts\python.exe tools\run_control_tier1_experiment.py `
+& $PY tools\run_control_tier1_experiment.py `
+  --mode live --arm open_loop --allow-in-chip-calibrated-live `
+  --confirm-live-hardware --confirm-raw-review --confirm-stop-path `
+  --output "$DIR\chipA_exp1_openloop.json" `
+  --calibration $CAL --optical-calibration $OPT `
+  --wall-geometry "$DIR\chipA_walls.json" --wall-frame "$DIR\chipA_wall_frame.png" --wall-metadata "$DIR\chipA_wall_meta.json" `
+  --pump-port COM3 --camera HIKROBOT:DIRECT:0 --camera-backend hikrobot `
+  --chip-id chipA_exp1_openloop --oil-ul 1000 --water-ul 1000 --q1 50 --q2 20 `
+  --target-um 61.0 --windows 8 --baseline-attempts 6 `
+  --confirmed-band 56.0 68.0 --safe-q1 $GRID
+```
+- **【Codex 立刻解析并向用户汇报】**：
+  - `status`、`stop.verified`、每窗平均有效覆盖率、稳态末 6 窗中位数 $D_{A,50}$ 及窗间极差、`oil_remaining_ul`。
+  - **锁定三片（Chip A/B/C）共同目标 $D^*$**：默认取 **`61.0 µm`**（若 $D_{A,50}$ 与 `61.0` 相差在 `1.5–3.5 µm` 内且落在 `[57.5, 65.5]` 安全带内即直接锁定 `61.0`；若本批芯片整体偏大/偏小，由 Codex 建议一个距 $D_{A,50}$ 约 `+2.0 µm` 的安全内部值，经用户确认后锁定为全天 EXP-1 共同目标 `$D_STAR`）。
+  - 确定三台阶序列 `$MULTI_STEPS`（以 `$D_STAR` 为中心：`($D_STAR+2.0)` → `($D_STAR-2.0)` → `($D_STAR+0.5)`，默认 `"0:63.0,210:59.0,420:61.5"`）和双台阶对照序列 `$DUAL_STEPS`（默认 `"0:63.0,240:59.0"`）。
+
+#### 阶段 A2 · `proposed` 定值拉齐（同管连跑，约 4 min，~200 µL 油）
+- **【Codex 执行】**（使用阶段 A1 报告的 `oil_remaining_ul` 向下取整作为 `--oil-ul`，例如 `900`）：
+```powershell
+& $PY tools\run_control_tier1_experiment.py `
   --mode live --arm proposed --allow-in-chip-calibrated-live `
   --confirm-live-hardware --confirm-raw-review --confirm-stop-path `
-  --output E:\MCS_QT_Data\experiments\tier1_live_20261209\chip0_shakedown_live.json `
-  --calibration E:\MCS_QT_Data\calibrations\tier1_batch2_in_chip_20261209\calibrated_metrology_batch2_in_chip.json `
-  --optical-calibration E:\MCS_QT_Data\calibrations\hikrobot_stage_micrometer_20261204_213025\optical_calibration.json `
-  --wall-geometry E:\MCS_QT_Data\experiments\tier1_live_20261209\chip0_walls.json `
-  --wall-frame E:\MCS_QT_Data\experiments\tier1_live_20261209\chip0_wall_frame.png `
-  --wall-metadata E:\MCS_QT_Data\experiments\tier1_live_20261209\chip0_wall_meta.json `
+  --output "$DIR\chipA_exp1_proposed.json" `
+  --calibration $CAL --optical-calibration $OPT `
+  --wall-geometry "$DIR\chipA_walls.json" --wall-frame "$DIR\chipA_wall_frame.png" --wall-metadata "$DIR\chipA_wall_meta.json" `
   --pump-port COM3 --camera HIKROBOT:DIRECT:0 --camera-backend hikrobot `
-  --chip-id chip0_shakedown --oil-ul 1000 --water-ul 1000 --q1 50 --q2 20 `
-  --target-um 62.0 --windows 30 --baseline-attempts 6 `
-  --confirmed-band 57.5 66.0 `
-  --safe-q1 30 32 34 36 38 40 42 44 46 48 50 52 54 56 58 60
+  --chip-id chipA_exp1_proposed --oil-ul 900 --water-ul 950 --q1 50 --q2 20 `
+  --target-um $D_STAR --windows 24 --baseline-attempts 6 `
+  --confirmed-band 56.0 68.0 --safe-q1 $GRID
 ```
+- **【首片健康门禁（Codex 跑完 A2 后自动核查，必须向用户汇报再决定继续）】**：
+  - 🟢 **直接继续**：`status == "completed"`、`stop.verified == true`、末 6 窗稳态 MAE `≤ 1.2 µm`、确认停启 `≤ 4` 次、有效窗覆盖率正常。
+  - 🟡/🔴 **立刻暂停并汇报给用户/架构师**：出现明显来回乒乓震荡（停启 `≥ 5` 次）、每窗大量拒收、串口事务超时失败、或长丝触发停机 → 此时绝不盲目开 A3 和后续芯片，先导出本管日志曲线排查原因。
 
-- **现场操作节奏**：
-  - `0–200 s`：不动任何东西，观察控制器是否经 **1–2 次停启** 把直径拉进 `62.0 ± 1.0 µm` 并稳住；
-  - `200–220 s`（稳住后）：用黑纸片遮光整 **`20 s`**，220 s 移开，观察是否 **`0` 次调泵** 并在 2 窗内自动恢复；
-  - 跑满 30 窗自动安全停机，自动生成 `chip0_shakedown_live.json` 与原始帧目录 `chip0_shakedown_live.raw_frames/`。
-
-### 试车 Go / Tune / Stop 判定门禁（做完立刻把 JSON 发给我一起看）
-- **🟢 绿灯（直接进入下半场正式实验）**：`status == "completed"`、每窗覆盖 ≥ 90%、1–3 次停启拉进目标 `±1.0 µm`、20 s 遮挡 `0` 误调泵且自愈、自动停机核验 `verified: true`。
-- **🟡 黄灯（原地微调参数再跑 1 次，不废新芯片）**：出现以下任意情况，立刻把 `chip0_shakedown_live.json` 发我，5 分钟调好参数再开正式片：
-  - 切档后真实恢复慢于 `20 s`（如需要 `30–40 s`）导致控制器过早补调 → 调大 `response_wait_s`；
-  - 芯片固有窗抖动在 `±0.8–1.2 µm` 导致擦边触发多余微调 → 将容差带合理放宽到 `±1.2 µm` 或 `±1.5 µm`；
-  - 串口单次调泵耗时 > `8 s` → 核对 `transaction_deadline_s`。
-- **🔴 红灯（暂停正式实验，先排障）**：管路有脉动/进气、频繁掉帧/壁线不居中、或串口报错停机 → 直接发日志和 `raw_frames/` 里的原图给我逐帧排查。
-
----
-
-## 四、下半场（试车绿灯后）：批次二正式实验（按论文价值从高到低排程）
-
-> 按优先级推进；**时间够就多跑，哪怕当天先拿下优先级 1 + 2，已经握住论文最核心的两张主图**，优先级 3 可顺延次日。
-
-### 优先级 1 · EXP-1 + EXP-3：跨 3 片定值拉齐 + 原位抗扰（Chip A、Chip B、Chip C，3 片普通片）
-- **统一目标 $D^*$**：根据试车 Chip 0 与 Chip A 的实测范围，锁定一个对 3 片都处于安全中部的共同目标（推荐 **`61.0 µm`**，具体按 Chip A 实测中值微调后三片锁死不变）。
-- **每片单管连跑流程（每片 ~10 分钟 / ~450 µL 油）**：
-  1. **开环对照段**：先跑 `--arm open_loop`（`50/20`，`--windows 8`，约 80 s），录下该芯片的真实开环自然偏移；
-  2. **闭环拉齐段**：同一片立刻换 `--arm proposed`（起点 `50/20`，目标 **`D*`**，`--windows 24`，约 4 分钟），拉齐至 `D* ± 1.0 µm` 并连续稳住 ≥ 6 窗（60 s）；
-  3. **仅在 Chip C 末段顺手完成 EXP-3 原位抗扰**（把 Chip C 闭环段改为 `--windows 34` + `--schedule "0:61.0,260:90.0"`）：
-     - `0–160 s`：正常闭环稳住 `61.0 µm`；
-     - `160–180 s`：黑纸片遮光 **`20 s`**，180 s 撤开，观察至 `260 s` 自愈；
-     - `260–340 s`：程序自动切换域外目标 **`90.0 µm`**，观察系统安全拒接、`0` 次调泵。
-
-### 优先级 2 · EXP-2：单芯片多台阶动态追踪（复用 Chip A、Chip B，0 额外芯片，换满油 1000 µL）
-- 跑 3 台阶（按本片实测安全内部设定 `3–4 µm` 舒适跨度，例如 `--schedule "0:63.0,210:59.0,420:61.5"`，`--windows 63`，全程约 `10.5 min` / `~480 µL`）：
+#### 阶段 A3 · EXP-2 三台阶动态追踪 #1（约 10.5 min，~480 µL 油）
+- **【人工操作】**：将油针补满至 `1000 µL`（不动芯片视野与焦距），通知 Codex 补油完成。
+- **【Codex 执行】**：
 ```powershell
-E:\MCS_QT\.venv\Scripts\python.exe tools\run_control_tier1_experiment.py `
+& $PY tools\run_control_tier1_experiment.py `
   --mode live --arm proposed --allow-in-chip-calibrated-live `
   --confirm-live-hardware --confirm-raw-review --confirm-stop-path `
-  --output E:\MCS_QT_Data\experiments\tier1_live_20261209\chipA_multistep_proposed.json `
-  --calibration E:\MCS_QT_Data\calibrations\tier1_batch2_in_chip_20261209\calibrated_metrology_batch2_in_chip.json `
-  --optical-calibration E:\MCS_QT_Data\calibrations\hikrobot_stage_micrometer_20261204_213025\optical_calibration.json `
-  --wall-geometry E:\MCS_QT_Data\experiments\tier1_live_20261209\chipA_walls.json `
-  --wall-frame E:\MCS_QT_Data\experiments\tier1_live_20261209\chipA_wall_frame.png `
-  --wall-metadata E:\MCS_QT_Data\experiments\tier1_live_20261209\chipA_wall_meta.json `
+  --output "$DIR\chipA_exp2_multistep.json" `
+  --calibration $CAL --optical-calibration $OPT `
+  --wall-geometry "$DIR\chipA_walls.json" --wall-frame "$DIR\chipA_wall_frame.png" --wall-metadata "$DIR\chipA_wall_meta.json" `
   --pump-port COM3 --camera HIKROBOT:DIRECT:0 --camera-backend hikrobot `
-  --chip-id chipA_multistep --oil-ul 1000 --water-ul 1000 --q1 50 --q2 20 `
-  --schedule "0:63.0,210:59.0,420:61.5" --windows 63 --baseline-attempts 6 `
-  --confirmed-band 57.5 66.0 `
-  --safe-q1 30 32 34 36 38 40 42 44 46 48 50 52 54 56 58 60
+  --chip-id chipA_exp2_multistep --oil-ul 1000 --water-ul 1000 --q1 50 --q2 20 `
+  --schedule $MULTI_STEPS --windows 63 --baseline-attempts 6 `
+  --confirmed-band 56.0 68.0 --safe-q1 $GRID
 ```
 
-### 优先级 3 · EXP-4：同芯片真机基线硬对照（Chip D、Chip E，2 片普通片，AB / BA 配对）
-- **Chip D（传统离散 PI vs Proposed）**：
-  - 第 1 管：`--arm discrete_pi`，`--schedule "0:63.0,240:59.0"`，`--windows 48`（~8 min）；
-  - 停泵补满油至 `1000 µL`；
-  - 第 2 管（同片同视野）：`--arm proposed`，完全相同 `--schedule "0:63.0,240:59.0"`，`--windows 48`（~8 min）。
-- **Chip E（反序 BA：Proposed vs 无停启残差 Standard MPC）**：
-  - 第 1 管：`--arm proposed`，`--schedule "0:63.0,240:59.0"`，`--windows 48`；
-  - 停泵补满油至 `1000 µL`；
-  - 第 2 管：`--arm standard_mpc`，完全相同 `--schedule "0:63.0,240:59.0"`，`--windows 48`。
+---
 
-### 可选加分项 · EXP-0（仅当天时间充裕、且有洁净观察区芯片时补拍）
-- 1 片带 `430×50 µm` 观察区洁净片，固定 **`50/20 µL/min`、`80 µs`**，**全程绝不停泵、绝不断流**：稳流 60 s 后先录生成区 `60 s` → 泵不停、轻移载物台对焦观察区录 `60 s` → 移回生成区再录 `30 s`。用于把跨片静态盲测本身进一步压进 `< 2 µm`。
+### Chip B：EXP-1 定值拉齐 #2 + EXP-2 三台阶追踪 #2
+
+1. **阶段 B0**：执行 Chip B 公共三连步（生成 `chipB_walls.json` 等）。
+2. **阶段 B1（开环 8 窗）**：同 A1，输出 `chipB_exp1_openloop.json`，`--chip-id chipB_exp1_openloop`。
+3. **阶段 B2（`proposed` 定值拉齐 24 窗，同管）**：同 A2，使用**与 Chip A 完全相同的 `$D_STAR`**，输出 `chipB_exp1_proposed.json`，`--oil-ul` 填 B1 实际剩余油量下取整。
+4. **阶段 B3（EXP-2 三台阶 63 窗）**：【人工】补满油 `1000 µL` → 【Codex】同 A3，使用 `$MULTI_STEPS`，输出 `chipB_exp2_multistep.json`。
 
 ---
 
-## 五、现场突发状况快速处置表
+### Chip C：EXP-1 定值拉齐 #3 + EXP-3 原位 20 s 遮挡与域外目标拒接
 
-| 现象 | 立刻处置 |
-| --- | --- |
-| 原图出现厚黑边空气柱 / 气泡 | 立即停止本次采集，冲洗排气确认干净再重开新时间戳文件（**原文件保留并登记为气泡排除**） |
-| 某档突然变成连续长丝 / 射流 | **不要手动乱调**，观察门控是否在连续 2 窗确认后自动回锚或安全停机；若持续长丝则检查针管余液与芯片堵管 |
-| `--preflight-only` 报 `wall_centered: false` | 重新精调焦距与照明亮度，重取当前视野 `wall_geometry.json` 再测，绝不手改数字硬跑 |
-| 窗口 `valid_frames` 频繁掉到 `< 9/10` | 检查是否误开了其他占用 CPU/相机的软件（如 MVS 客户端），关闭 MVS 预览独占后再跑 |
-| 油相剩余逼近 `150 µL` | 系统会自动 `oil_or_water_reserve_stop` 安全停机；补满 1000 µL 再开下一管 |
+1. **阶段 C0**：执行 Chip C 公共三连步（生成 `chipC_walls.json` 等）。
+2. **阶段 C1（开环 8 窗）**：同 A1，输出 `chipC_exp1_openloop.json`，`--chip-id chipC_exp1_openloop`。
+3. **阶段 C2（`proposed` 定值拉齐 + 原位 20 s 遮挡 + 域外 `90 µm` 拒接，同管 34 窗 / ~5.7 min）**：
+   - **【Codex 执行】**（提前提醒用户手拿黑纸片准备，开跑后看时间提示）：
+```powershell
+& $PY tools\run_control_tier1_experiment.py `
+  --mode live --arm proposed --allow-in-chip-calibrated-live `
+  --confirm-live-hardware --confirm-raw-review --confirm-stop-path `
+  --output "$DIR\chipC_exp1_exp3_disturbance.json" `
+  --calibration $CAL --optical-calibration $OPT `
+  --wall-geometry "$DIR\chipC_walls.json" --wall-frame "$DIR\chipC_wall_frame.png" --wall-metadata "$DIR\chipC_wall_meta.json" `
+  --pump-port COM3 --camera HIKROBOT:DIRECT:0 --camera-backend hikrobot `
+  --chip-id chipC_exp1_exp3 --oil-ul 900 --water-ul 950 --q1 50 --q2 20 `
+  --schedule "0:$D_STAR,260:90.0" --windows 34 --baseline-attempts 6 `
+  --confirmed-band 56.0 68.0 --safe-q1 $GRID
+```
+   - **【人工物理配合时间点】**：
+     - `0–160 s`：不动，等待系统拉齐到 `$D_STAR` 并稳住；
+     - **`160 s`**：将不透光黑纸片直接盖住光源/物镜上方，**保持整 20 s**；
+     - **`180 s`**：移开黑纸片，不动任何按钮，观察至 `260 s` 自动恢复；
+     - **`260–340 s`**：程序自动下发域外目标 `90.0 µm`，观察系统拒接且 `0` 调泵，直至自动停机。
+   - **【Codex 自动核验】**：检查遮挡期间 `optical_fault == true` 且调泵 `0` 次、撤除后自动恢复 `accepted`、260 s 后 `target_status == "rejected"` 且调泵 `0` 次。
 
 ---
 
-## 六、现场记录速记表（每跑完一管填一行）
+### Chip D：EXP-4 真机硬对照 #1（AB 顺序：`discrete_pi` → `proposed`）
 
-| 序号 | 芯片编号 | 实验项 & 臂 | 起始/目标设定 | 实测开环均值 (µm) | 确认停启次数 | 剩余油量 (µL) | 状态 / 异常备注 | 输出 JSON 文件名 |
-| :---: | --- | --- | --- | :---: | :---: | :---: | --- | --- |
-| 1 | Chip 0 | 开环摸底 `50→40` | `50/20`, `40/20` | | 0 | | 记恢复秒数 $T_{\text{settle}}$ | |
-| 2 | Chip 0 | 闭环试车 + 20s遮挡 | `proposed` | | | | 绿/黄/红灯判定 | |
-| 3 | Chip A | EXP-1 开环 + 拉齐 | `open_loop` → `proposed` | | | | | |
-| 4 | Chip A | EXP-2 三台阶 | `proposed` | — | | | | |
-| 5 | Chip B | EXP-1 开环 + 拉齐 | `open_loop` → `proposed` | | | | | |
-| 6 | Chip B | EXP-2 三台阶 | `proposed` | — | | | | |
-| 7 | Chip C | EXP-1 + EXP-3 抗扰 | `open_loop` → `proposed` | | | | 记遮挡起止秒数 | |
-| 8 | Chip D | EXP-4 AB 对照 | `discrete_pi` → `proposed` | | | | | |
-| 9 | Chip E | EXP-4 BA 对照 | `proposed` → `standard_mpc` | | | | | |
+1. **阶段 D0**：执行 Chip D 公共三连步（生成 `chipD_walls.json` 等）。
+2. **阶段 D1（传统离散 PI 臂，48 窗 / ~8 min / ~380 µL）**：
+```powershell
+& $PY tools\run_control_tier1_experiment.py `
+  --mode live --arm discrete_pi --allow-in-chip-calibrated-live `
+  --confirm-live-hardware --confirm-raw-review --confirm-stop-path `
+  --output "$DIR\chipD_exp4_discrete_pi.json" `
+  --calibration $CAL --optical-calibration $OPT `
+  --wall-geometry "$DIR\chipD_walls.json" --wall-frame "$DIR\chipD_wall_frame.png" --wall-metadata "$DIR\chipD_wall_meta.json" `
+  --pump-port COM3 --camera HIKROBOT:DIRECT:0 --camera-backend hikrobot `
+  --chip-id chipD_exp4_pi --oil-ul 1000 --water-ul 1000 --q1 50 --q2 20 `
+  --schedule $DUAL_STEPS --windows 48 --baseline-attempts 6 `
+  --confirmed-band 56.0 68.0 --safe-q1 $GRID
+```
+3. **【人工操作】**：不动视野与焦距，油针补满 `1000 µL`，通知 Codex 继续。
+4. **阶段 D2（`proposed` 臂，同片同目标 48 窗）**：把 `--arm discrete_pi` 改为 `--arm proposed`，输出 `chipD_exp4_proposed.json`，`--chip-id chipD_exp4_proposed`，其余参数 100% 一致。
+
+---
+
+### Chip E：EXP-4 真机硬对照 #2（BA 反序：`proposed` → `standard_mpc`）
+
+1. **阶段 E0**：执行 Chip E 公共三连步（生成 `chipE_walls.json` 等）。
+2. **阶段 E1（先跑 `proposed` 臂，48 窗）**：同 D2，输出 `chipE_exp4_proposed.json`，`--chip-id chipE_exp4_proposed`，`--schedule $DUAL_STEPS`。
+3. **【人工操作】**：不动视野与焦距，油针补满 `1000 µL`，通知 Codex 继续。
+4. **阶段 E2（消融版无停启残差 `standard_mpc` 臂，同片同目标 48 窗）**：将 `--arm` 改为 `--arm standard_mpc`，输出 `chipE_exp4_standard_mpc.json`，`--chip-id chipE_exp4_standard_mpc`，其余参数 100% 一致。
+
+---
+
+## 3. 全天收尾自动汇总与封印（Codex 执行）
+
+全部运行（或当日已完成片数）结束后，Codex 必须执行只读汇总脚本，向 `$DIR\daily_summary.json`、`$DIR\daily_summary.md` 与 `$DIR\manifest.json` 输出：
+1. 每一管运行的完整对照表：`chip_id`、`arm`、`status`、开环/闭环稳态 MAE（µm）、调节时间（s）、最大超调（µm）、确认停启次数、累计耗油（µL）、最低剩余油量（µL）、遮挡期调泵数、域外期调泵数、P95 采集到识别延迟（ms）、`stop.verified`、落盘原始 PNG 帧数；
+2. 核验 `E:\MCS_QT_Data\recognition\default.json` SHA-256 仍等于 `64a368a77dc610f001d08ad6b6dced7dc062bc0cd6e8bcbbda6f56963bed94fc`；
+3. 封印当日全部 JSON 与原图清单哈希到 `$DIR\manifest.json`，不修改源码、不推送大数据文件到 Git。
