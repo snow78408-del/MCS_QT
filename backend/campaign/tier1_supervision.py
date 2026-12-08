@@ -27,11 +27,15 @@ class Tier1Metrology:
     q1_range: tuple[float, float] | None = None
     fixed_q2_ul_min: float | None = None
     acceptance_status: str | None = None
+    endpoint_offset_um: float = 0.0
+    observation_geometry: str = "confined_pancake_50um"
+    model_name: str | None = None
 
     def __post_init__(self) -> None:
         conditional_plug_metrology(self.width_um, self.height_um, self.volume_correction_factor)
         if not (math.isfinite(self.exposure_s) and self.exposure_s >= 0
                 and math.isfinite(self.slip_ratio_kappa) and self.slip_ratio_kappa > 0
+                and math.isfinite(self.endpoint_offset_um)
                 and type(self.physical_diameter_validated) is bool):
             raise ValueError("Valid exposure, slip factor and explicit validation status required")
 
@@ -47,7 +51,8 @@ class Tier1Metrology:
             return float(value)
 
         try:
-            if payload["schema_version"] != 1 or type(payload["schema_version"]) is not int:
+            version = payload["schema_version"]
+            if type(version) is not int or version not in (1, 2):
                 raise ValueError("Unsupported Tier 1 calibration version")
             status = payload["acceptance_status"]
             validated = payload["physical_diameter_validated"]
@@ -65,11 +70,20 @@ class Tier1Metrology:
             model = parameters["name"]
             film = number(parameters["c_film"])
             slip = number(parameters["kappa"])
+            offset = parameters.get("endpoint_offset_um", 0.)
+            geometry = payload.get("observation_geometry", "confined_pancake_50um")
+            if (version == 2 and (payload["observation_geometry"] != "confined_pancake_50um"
+                                 or "manifest_sha256" not in payload)):
+                raise ValueError("Version 2 requires pancake geometry and a manifest pointer")
         except (AttributeError, KeyError, TypeError) as exc:
             raise ValueError("Incomplete Tier 1 calibration") from exc
-        if (model not in ("M1_mean_velocity", "M2_joint_blur_film")
+        anchored = model == "M4_exposure_anchored_offset"
+        if (model not in ("M1_mean_velocity", "M2_joint_blur_film", "M4_exposure_anchored_offset")
+                or type(offset) not in (int, float) or not math.isfinite(offset)
+                or (anchored and (version != 2 or not -10. <= offset <= 40.))
+                or (not anchored and offset != 0.)
                 or (model == "M1_mean_velocity" and slip != 1.0)
-                or not (.80 <= slip <= 1.50 and .50 <= film <= 1.05)
+                or not ((.25 if anchored else .80) <= slip <= 1.50 and .50 <= film <= 1.05)
                 or (width, height) != (50., 50.) or exposure != 80. or q2 != 20.
                 or not 30. <= q1_min < q1_max <= 70.):
             raise ValueError("Tier 1 calibration is outside its supported physical domain")
@@ -86,7 +100,7 @@ class Tier1Metrology:
                         or sha256(manifest.read_bytes()).hexdigest() != pointer):
                     raise ValueError("Tier 1 calibration manifest hash mismatch")
         return cls(width, height, film, exposure * 1e-6, slip, validated,
-                   scale, (q1_min, q1_max), q2, status)
+                   scale, (q1_min, q1_max), q2, status, offset, geometry, model)
 
     def covers_flow(self, flow: FlowPair) -> bool:
         return (self.q1_range is None
@@ -98,6 +112,7 @@ class Tier1Metrology:
             raise ValueError("Current readback is outside the metrology calibration domain")
         length = motion_blur_compensated_plug_length_um(
             apparent_um, flow.total, self.width_um, self.height_um, self.exposure_s, self.slip_ratio_kappa,
+            self.endpoint_offset_um,
         )
         return equivalent_sphere_diameter_px(length, self.height_um, self.width_um, self.volume_correction_factor)
 
@@ -112,6 +127,8 @@ class Tier1Metrology:
             source_frames=source_frames,
             scale_um_per_px=self.scale_um_per_px, q1_range=self.q1_range,
             fixed_q2_ul_min=self.fixed_q2_ul_min, acceptance_status=self.acceptance_status,
+            endpoint_offset_um=self.endpoint_offset_um, observation_geometry=self.observation_geometry,
+            model_name=self.model_name,
         )
 
 

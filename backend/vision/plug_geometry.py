@@ -25,6 +25,7 @@ is the most common misreading of these records.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 
 import numpy as np
 
@@ -36,6 +37,59 @@ An independent fit of the 2026-09-18 observation window prefers ``0.48*w``; the
 difference is 4% of length and 1.4% of volume, so the detector's value is kept
 until a bench measurement justifies changing it.
 """
+
+
+def _pancake_dimensions(value: float, height: float) -> None:
+    if not all(math.isfinite(item) and item > 0 for item in (value, height)):
+        raise ValueError("Pancake dimensions and volume must be finite and positive")
+
+
+def confined_pancake_volume_um3(projected_diameter_um: float, channel_height_um: float = 50.0) -> float:
+    """Round-rim confined drop volume, with a spherical branch below the gap."""
+    d, h = projected_diameter_um, channel_height_um
+    _pancake_dimensions(d, h)
+    if d <= h:
+        return math.pi * d ** 3 / 6.
+    radius = (d - h) / 2.
+    return math.pi * h * radius ** 2 + math.pi ** 2 * h ** 2 * radius / 4. + math.pi * h ** 3 / 6.
+
+
+def confined_pancake_equivalent_sphere_diameter_um(
+    projected_diameter_um: float, channel_height_um: float = 50.0,
+) -> float:
+    return math.cbrt(6. * confined_pancake_volume_um3(projected_diameter_um, channel_height_um) / math.pi)
+
+
+def confined_pancake_projected_diameter_um(volume_um3: float, channel_height_um: float = 50.0) -> float:
+    """Invert the confined-drop volume with the cancellation-free positive root."""
+    volume, h = volume_um3, channel_height_um
+    _pancake_dimensions(volume, h)
+    excess = volume - math.pi * h ** 3 / 6.
+    if excess <= 0.:
+        return math.cbrt(6. * volume / math.pi)
+    a, b = math.pi * h, math.pi ** 2 * h ** 2 / 4.
+    return h + 4. * excess / (b + math.sqrt(b ** 2 + 4. * a * excess))
+
+
+def confined_oblate_volume_um3(projected_diameter_um: float, channel_height_um: float = 50.0) -> float:
+    """Volume of an oblate spheroid, with spherical drops below the gap."""
+    d, h = projected_diameter_um, channel_height_um
+    _pancake_dimensions(d, h)
+    return math.pi * d ** 2 * min(d, h) / 6.
+
+
+def confined_oblate_equivalent_sphere_diameter_um(
+    projected_diameter_um: float, channel_height_um: float = 50.0,
+) -> float:
+    return math.cbrt(6. * confined_oblate_volume_um3(projected_diameter_um, channel_height_um) / math.pi)
+
+
+def confined_oblate_projected_diameter_um(volume_um3: float, channel_height_um: float = 50.0) -> float:
+    """Recover the in-plane diameter on the free or confined branch."""
+    volume, h = volume_um3, channel_height_um
+    _pancake_dimensions(volume, h)
+    diameter_cubed = 6. * volume / math.pi
+    return math.cbrt(diameter_cubed) if diameter_cubed <= h ** 3 else math.sqrt(diameter_cubed / h)
 
 RECTIFIED_FLOW_AXIS = "x"
 """扶正图里流向所在的轴。由扶正变换的目标四边形定死，不是按图像长边推断的。"""
@@ -188,11 +242,14 @@ def motion_blur_compensated_plug_length_um(
     channel_height_um: float,
     exposure_time_s: float = 0.,
     velocity_factor: float = 1.0,
+    endpoint_offset_um: float = 0.0,
 ) -> float:
     """Subtract exposure travel and enforce the existing plug end-cap limit."""
     motion_um = motion_blur_length_um(total_flow_ul_min, channel_width_um, channel_height_um,
                                       exposure_time_s, velocity_factor)
-    length = apparent_length_um - motion_um
+    if not math.isfinite(endpoint_offset_um):
+        raise ValueError("Finite endpoint offset required")
+    length = apparent_length_um - endpoint_offset_um - motion_um
     if not np.isfinite(length) or length <= channel_width_um / 3.:
         raise ValueError("Compensated plug length must exceed one third of the channel width")
     return float(length)
