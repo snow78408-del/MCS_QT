@@ -5,6 +5,7 @@ import argparse
 from collections import defaultdict
 import csv
 from dataclasses import asdict, replace
+from functools import partial
 import itertools
 import math
 from pathlib import Path
@@ -30,16 +31,18 @@ from backend.campaign.tier1_theory import ISSInputs, verify_bias_sequence, verif
 from backend.pid_control.restart_response import RestartResidualModel
 from tools.audit_wall_centering_hotfix import PREVIOUS, check
 from tools.control_tier1_sim_plant import IndependentPlant, PlantShape
+from tools.tier1_historical_prior import fit_historical_prior, optical_nodes as source_optical_nodes
 from tools.offline_sprint_io import ANALYSIS, DEFAULT_REGISTRY, SCALE_FILE, evenly_spaced, hashes, manifest_rows, read, seal, write
 
-OUTPUT = ANALYSIS / "control_tier1_sim_benchmark_v2_20261206"
+OUTPUT = ANALYSIS / "tier1_cleanup_and_live_bridge_20261208" / "control_tier1_sim_benchmark_v3_fixed"
+DEFAULT_CALIBRATION = OUTPUT.parent / "blind_1204_unbiased" / "calibrated_metrology_pancake_v3.json"
+CHIP2_MODELS = ANALYSIS / "chip2_pancake_exposure_metrology_20261208" / "metrology_models.json"
 COHORT = ANALYSIS / "library_size_curve_v4_20261205" / "expanded_cohort_20261205.json"
 WALL = ANALYSIS / "wall_centering_hotfix_v2_20261205" / "summary.json"
-BLUR = ANALYSIS / "motion_blur_metrology_20261205" / "candidate_pitch_reproduced" / "summary.json"
 DEFAULT_HASH = "64a368a77dc610f001d08ad6b6dced7dc062bc0cd6e8bcbbda6f56963bed94fc"
 GRID = tuple(encoded_flow(FlowPair(q, 20.0)) for q in range(30, 71, 2))
 ARCHIVE_GRID = GRID[::5]
-METROLOGY = Tier1Metrology(volume_correction_factor=.80, slip_ratio_kappa=1.10, exposure_s=80e-6)
+METROLOGY = Tier1Metrology()
 NOMINAL_RESTART = RestartResidualModel(2.0, 13.0, rebound_amplitude_um=-1.2, rebound_tau_s=60.0)
 SETTINGS = Tier1Settings()
 BOUNDS = ISSInputs(1.4, 2.5, 5.5, 3.0, .003, 50.0, SETTINGS.tolerance_um)
@@ -59,21 +62,14 @@ def optical_diameter(ratio: float, flow: FlowPair) -> float:
     return METROLOGY.diameter_um(METROLOGY.width_um * ratio, flow)
 
 
-def optical_nodes(chip: dict) -> list[tuple[FlowPair, float]]:
-    nodes = []
-    for row in chip["attempts"]:
-        registered = FlowPair(*row["flow"])
-        if row["state"] != "usable" or registered not in ARCHIVE_GRID:
-            continue
-        actual = FlowPair(*row.get("recorded_flow", row["flow"]))
-        nodes.append((registered, optical_diameter(float(row["node"]["mean_ratio"]), actual)))
-    return sorted(nodes, key=lambda node: node[0].q1_ul_min)
+def optical_nodes(chip: dict, metrology=METROLOGY) -> list[tuple[FlowPair, float]]:
+    return source_optical_nodes(chip, metrology, ARCHIVE_GRID)
 
 
-def plant_shapes(cohort: dict) -> tuple[list[PlantShape], list[dict]]:
+def plant_shapes(cohort: dict, metrology=METROLOGY) -> tuple[list[PlantShape], list[dict]]:
     shapes, rejected = [], []
     for chip in cohort["chips"]:
-        nodes = optical_nodes(chip)
+        nodes = optical_nodes(chip, metrology)
         if len(nodes) < 3:
             rejected.append(dict(chip=chip["chip"], status="insufficient_archived_shape_nodes",
                                  usable_nodes=len(nodes), archived_attempts=[row["state"] for row in chip["attempts"]]))
@@ -90,31 +86,8 @@ def plant_shapes(cohort: dict) -> tuple[list[PlantShape], list[dict]]:
     return shapes, rejected
 
 
-def historical_prior(cohort: dict, held_out: str) -> HistoricalPrior:
-    donors = [c for c in cohort["chips"] if c["donor_eligible"] and c["chip"] != held_out]
-    slopes, interpolators = [], []
-    for donor in donors:
-        nodes = optical_nodes(donor)
-        if len(nodes) < 2:
-            continue
-        flows, diameters = zip(*nodes, strict=True)
-        q = [f.q1_ul_min for f in flows]
-        slopes.append(float(np.polyfit([math.log(f.ratio) for f in flows], diameters, 1)[0]))
-        interpolators.append(np.asarray(PchipInterpolator(q, diameters, extrapolate=False)([f.q1_ul_min for f in GRID])))
-    if not slopes:
-        raise ValueError("At least one independent corrected donor profile is required")
-    scores, means = [], []
-    for flow in ARCHIVE_GRID:
-        choices = [r["state"] == "usable" for c in donors for r in c["attempts"]
-                   if tuple(r["flow"]) == flow.as_tuple()
-                   and r["state"] not in {"excluded_air", "condition_changed", "interrupted"}]
-        scores.append((1 + sum(choices)) / (2 + len(choices)))
-    quality = np.interp([f.q1_ul_min for f in GRID], [f.q1_ul_min for f in ARCHIVE_GRID], scores)
-    for i in range(len(GRID)):
-        available = [float(a[i]) for a in interpolators if np.isfinite(a[i])]
-        means.append(float(np.mean(available)) if available else None)
-    return HistoricalPrior(float(np.median(slopes)), max(1e-6, float(np.std(slopes))), tuple(map(float, quality)),
-                           tuple(means), tuple(c["chip"] for c in donors), "diameter_um_per_log_flow_ratio")
+def historical_prior(cohort: dict, held_out: str, metrology=METROLOGY) -> HistoricalPrior:
+    return fit_historical_prior(cohort, held_out, metrology, GRID, ARCHIVE_GRID)
 
 
 def permission(shape: PlantShape) -> tuple[FlowPair, TargetAuthority]:
@@ -154,14 +127,14 @@ def chip_median_reference(shape: PlantShape, authority: TargetAuthority) -> floa
 def run_case(shape: PlantShape, prior: HistoricalPrior, seed: int, arm: str, schedule: ReferenceSchedule,
              *, windows: int = 40, event: str = "none", settings: Tier1Settings = SETTINGS,
              amplitude_scale: float = 1.0, time_scale: float = 1.0, noise_scale: float = 1.0,
-             ungated: bool = False) -> dict:
+             ungated: bool = False, metrology=METROLOGY) -> dict:
     initial, authority = permission(shape)
     if shape.chip in prior.donor_ids:
         raise ValueError("A held-out chip appears in its own historical prior")
-    plant = IndependentPlant(shape, initial, METROLOGY, seed=seed, event=event, amplitude_scale=amplitude_scale,
+    plant = IndependentPlant(shape, initial, metrology, seed=seed, event=event, amplitude_scale=amplitude_scale,
                              time_scale=time_scale, noise_scale=noise_scale)
     controller = PriorGuidedRestartMPCController(grid_flows=GRID, authority=authority, prior=prior,
-                                                 restart_model=NOMINAL_RESTART, metrology=METROLOGY,
+                                                 restart_model=NOMINAL_RESTART, metrology=metrology,
                                                  settings=settings, arm=arm, ungated_occlusion_comparator=ungated)
     case = run_tier1_campaign(plant, controller, schedule, chip_id=shape.chip, windows=windows)
     case.update(seed=seed, event=event, donor_ids=prior.donor_ids, plant_source=shape.source,
@@ -230,18 +203,19 @@ def verify_plant_iss(case: dict, settings: Tier1Settings, truth_gain: float) -> 
                                       equilibrium_gain=truth_gain), equilibrium_audit_gain=truth_gain)
 
 
-def scenario_c(cohort: dict) -> tuple[dict, dict]:
+def scenario_c(cohort: dict, metrology=METROLOGY) -> tuple[dict, dict]:
     main = PRESSURE[0]
-    prior = historical_prior(cohort, main.chip)
+    prior = historical_prior(cohort, main.chip, metrology)
+    execute = partial(run_case, metrology=metrology)
     schedule = ReferenceSchedule(((0, 58.0),))
     cases = {
-        "occlusion_gated": run_case(main, prior, SEEDS[0], "proposed", schedule, windows=25, event="occlusion"),
-        "occlusion_unchecked": run_case(main, prior, SEEDS[0], "standard_mpc", schedule, windows=25,
+        "occlusion_gated": execute(main, prior, SEEDS[0], "proposed", schedule, windows=25, event="occlusion"),
+        "occlusion_unchecked": execute(main, prior, SEEDS[0], "standard_mpc", schedule, windows=25,
                                         event="occlusion", ungated=True),
-        "domain": run_case(main, prior, SEEDS[0], "proposed", ReferenceSchedule(((0, 58.0), (120, 130.0), (165, 58.0))),
+        "domain": execute(main, prior, SEEDS[0], "proposed", ReferenceSchedule(((0, 58.0), (120, 130.0), (165, 58.0))),
                            windows=25),
-        "transient": run_case(main, prior, SEEDS[0], "proposed", schedule, windows=25, event="transient_filament"),
-        "persistent": run_case(main, prior, SEEDS[0], "proposed", schedule, windows=30, event="persistent_filament"),
+        "transient": execute(main, prior, SEEDS[0], "proposed", schedule, windows=25, event="transient_filament"),
+        "persistent": execute(main, prior, SEEDS[0], "proposed", schedule, windows=30, event="persistent_filament"),
     }
     saved = read(WALL)
     manifest = read(WALL.with_name("manifest.json"))
@@ -258,12 +232,12 @@ def scenario_c(cohort: dict) -> tuple[dict, dict]:
     initial, authority = permission(main)
     for fault in saved["faults"]:
         controller = PriorGuidedRestartMPCController(grid_flows=GRID, authority=authority, prior=prior,
-                                                     restart_model=NOMINAL_RESTART, metrology=METROLOGY)
+                                                     restart_model=NOMINAL_RESTART, metrology=metrology)
         controller.reset(dict(protocol=dict(target_diameter_um=58.0), baseline_flow=initial.to_dict(), baseline_um=61.0))
         for idx, evidence in enumerate(fault["windows"]):
             sample = WindowObservation(0, idx, idx * 10.0, (idx + 1) * 10.0, 20, 20, 70.0, 70.0,
                                        flow_readback=initial,
-                                       metrology=METROLOGY.evidence(wall_status=evidence["status"]))
+                                       metrology=metrology.evidence(wall_status=evidence["status"]))
             action = controller.propose(sample, (), ())
             wall_results.append(dict(source=fault["stage"], window=idx, original=evidence,
                                      gate=controller.last_audit["gate"], allowed=controller.last_audit["feedback_allowed"],
@@ -333,11 +307,12 @@ def scalar_stress() -> dict:
     return verify_bias_sequence(samples, SETTINGS, bounds, initial_time_s=0.0, initial_bias_um=1.4)
 
 
-def run_benchmark(cohort: dict, *, smoke: bool = False) -> tuple[dict, dict, dict]:
-    archived, missing = plant_shapes(cohort)
+def run_benchmark(cohort: dict, *, smoke: bool = False, metrology=METROLOGY) -> tuple[dict, dict, dict]:
+    archived, missing = plant_shapes(cohort, metrology)
+    execute = partial(run_case, metrology=metrology)
     seeds = SEEDS[:1] if smoke else SEEDS
     plants = (archived[:1] if smoke else archived) + list(PRESSURE)
-    priors = {shape.chip: historical_prior(cohort, shape.chip) for shape in plants}
+    priors = {shape.chip: historical_prior(cohort, shape.chip, metrology) for shape in plants}
     authorities = {shape.chip: permission(shape)[1] for shape in plants}
     coverage = {shape.chip: dict(band_um=authorities[shape.chip].confirmed_band_um,
                                  supported_bands_um=sorted({band for _, band in authorities[shape.chip].safe_support}),
@@ -346,29 +321,29 @@ def run_benchmark(cohort: dict, *, smoke: bool = False) -> tuple[dict, dict, dic
                                  median_target_um=chip_median_reference(shape, authorities[shape.chip]),
                                  donor_slope_um=priors[shape.chip].log_length_slope,
                                  donor_slope_sd_um=priors[shape.chip].slope_sd) for shape in plants}
-    groups = {arm: [run_case(shape, priors[shape.chip], seed, arm, ReferenceSchedule(((0, 58.0),)),
+    groups = {arm: [execute(shape, priors[shape.chip], seed, arm, ReferenceSchedule(((0, 58.0),)),
                              windows=12 if smoke else 42) for shape in plants for seed in seeds] for arm in ARMS}
-    median = {arm: [run_case(shape, priors[shape.chip], seed, arm,
+    median = {arm: [execute(shape, priors[shape.chip], seed, arm,
                              ReferenceSchedule(((0, coverage[shape.chip]["median_target_um"]),)),
                              windows=12 if smoke else 42) for shape in plants for seed in seeds] for arm in ARMS}
     in_domain = {arm: [case for case in cases if coverage[case["chip"]]["common_target_supported"]]
                  for arm, cases in groups.items()}
     rejected = [dict(row, seed=seed) for row in missing for seed in seeds]
     b_schedule = ReferenceSchedule(((0, 62.0), (190, 54.0), (380, 58.0)))
-    b = {arm: run_case(PRESSURE[0], priors[PRESSURE[0].chip], SEEDS[0], arm, b_schedule,
+    b = {arm: execute(PRESSURE[0], priors[PRESSURE[0].chip], SEEDS[0], arm, b_schedule,
                        windows=12 if smoke else 56) for arm in ARMS}
-    b_off_coarse = {arm: run_case(PRESSURE[0], priors[PRESSURE[0].chip], SEEDS[0], arm,
+    b_off_coarse = {arm: execute(PRESSURE[0], priors[PRESSURE[0].chip], SEEDS[0], arm,
                                   ReferenceSchedule(((0, 61.0), (190, 55.0), (380, 59.0))),
                                   windows=12 if smoke else 56) for arm in ARMS}
-    c, wall_inputs = scenario_c(cohort)
+    c, wall_inputs = scenario_c(cohort, metrology)
     levels = (0.0,) if smoke else (-.30, -.15, 0.0, .15, .30)
     d_shape = PRESSURE[1]
     d_prior = priors[d_shape.chip]
     d_schedule = ReferenceSchedule(((0, 58.0), (125, 54.0), (250, 59.0)))
-    recovery = [run_case(d_shape, d_prior, SEEDS[1], "proposed", d_schedule,
+    recovery = [execute(d_shape, d_prior, SEEDS[1], "proposed", d_schedule,
                          windows=14 if smoke else 37, amplitude_scale=1 + a, time_scale=1 + t, noise_scale=n)
                 for a, t, n in itertools.product(levels, levels, (1.0,) if smoke else (1.0, 2.0, 3.0))]
-    weights = [run_case(d_shape, d_prior, SEEDS[1], "proposed", d_schedule,
+    weights = [execute(d_shape, d_prior, SEEDS[1], "proposed", d_schedule,
                         windows=14 if smoke else 37, settings=replace(SETTINGS, transaction_weight=tx, oil_weight=oil))
                for tx, oil in itertools.product((.10,) if smoke else (.10, .55, 2.0, 8.0, 24.0, 64.0, 160.0),
                                                 (0.0,) if smoke else (0.0, .06, .35, 1.4, 5.0, 16.0))]
@@ -387,7 +362,7 @@ def run_benchmark(cohort: dict, *, smoke: bool = False) -> tuple[dict, dict, dic
                 for arm, case in cases.items()}
     summary = dict(
         simulation_only=True, physical_diameter_validated=False, hardware_operations=0,
-        metrology=METROLOGY.evidence(wall_status="simulated_or_real_archive"),
+        metrology=metrology.evidence(wall_status="simulated_or_real_archive"),
         encoded_grid=[f.as_tuple() for f in GRID],
         A=per_arm, A_in_domain={arm: summarize_arm(data, []) for arm, data in in_domain.items()},
         A_median={arm: summarize_arm(data, []) for arm, data in median.items()},
@@ -498,8 +473,12 @@ def write_csv(output: Path, detail: dict) -> None:
 
 
 def report_text(summary: dict) -> str:
-    lines = ["# 控制一区离线仿真基准 v2", "",
-             "全程零硬件。球径、油量和实机事件时刻均为模拟量。历史轴向 L/W 按实际回读流量扣除 80 µs 拖影，并以条件体积系数 0.80 转换。",
+    metrology = summary["metrology"]
+    model = metrology["model_name"] or "未指定模型"
+    lines = ["# 控制一区离线仿真基准 v3_fixed", "",
+             "全程零硬件。球径、油量和实机事件时刻均为模拟量。历史轴向 L/W 按实际回读流量扣除拖影。",
+             f"计量使用 {model}，条件体积系数 c_film = {metrology['volume_correction_factor']:.6f}，"
+             f"滑移系数 κ = {metrology['slip_ratio_kappa']:.6f}。模拟传感器采用相同的 κ。",
              "每折整片排除测试芯片。缺少三个本档节点的芯片保留在场景 A 的主分母。合格对照共享锚点预算、编码档和随机种子。",
              "", "## A · 同一 58 µm 参考的五臂比较", "",
              "| 臂 | 主动保持 / 域内 | 主动保持 / 全案 | 逐片中位主动保持 | 域内 MAE µm | 域内停启 / 案 | 域内耗油 µL / 案 |",
@@ -540,29 +519,48 @@ def report_text(summary: dict) -> str:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--figure-audit-scripts", type=Path, help="Optional local figure QA tool directory")
+    parser.add_argument("--calibration", type=Path, default=DEFAULT_CALIBRATION)
+    parser.add_argument("--output", type=Path, default=OUTPUT)
     args = parser.parse_args()
-    if OUTPUT.exists():
-        raise FileExistsError(OUTPUT)
+    output = args.output
+    if output.exists():
+        raise FileExistsError(output)
     inputs = hashes([COHORT, COHORT.with_name("manifest.json"), WALL, WALL.with_name("manifest.json"),
-                     BLUR, BLUR.with_name("manifest.json"), SCALE_FILE, PREVIOUS, DEFAULT_REGISTRY])
+                     args.calibration, args.calibration.with_name("manifest.json"), CHIP2_MODELS,
+                     SCALE_FILE, PREVIOUS, DEFAULT_REGISTRY])
     if inputs[str(DEFAULT_REGISTRY)] != DEFAULT_HASH:
         raise ValueError("Protected default recognition registry has changed")
-    summary, detail, wall_inputs = run_benchmark(read(COHORT))
+    archive = Tier1Metrology.from_calibration_file(args.calibration, allow_unaccepted=True)
+    # Preserve the v2 paired 30–70 grid for simulation. Only the live path
+    # uses the published applicability range to admit commands.
+    simulation = replace(archive, q1_range=None, fixed_q2_ul_min=None)
+    cohort = read(COHORT)
+    summary, detail, wall_inputs = run_benchmark(cohort, metrology=simulation)
+    summary.update(calibration_source=str(args.calibration), live_q1_range=archive.q1_range,
+                   simulation_extrapolation="Paired pressure-test grid beyond the nominal live applicability range")
+    comparison = read(CHIP2_MODELS)["geometries"]["G1"]["models"]["M1_mean_velocity"]["parameters"]
+    single = replace(simulation, model_name="M1_mean_velocity", slip_ratio_kappa=1.,
+                     volume_correction_factor=comparison["c_film"], endpoint_offset_um=0.)
+    reference_summary, reference_detail, _ = run_benchmark(cohort, metrology=single)
     from tools.control_tier1_sim_figures import figures
 
     # Stage in a new sibling, verify containment, and publish the sealed folder once.
-    parent = OUTPUT.parent.resolve(strict=True)
+    parent = output.parent.resolve(strict=True)
     with TemporaryDirectory(prefix=".control_tier1_sealing_", dir=parent) as temp:
         stage = Path(temp).resolve(strict=True)
-        if stage.parent != parent or OUTPUT.resolve().parent != parent or OUTPUT.exists():
+        if stage.parent != parent or output.resolve().parent != parent or output.exists():
             raise ValueError("Unexpected Tier 1 output location or duplicate run")
         summary["default_recognition_sha256"] = inputs[str(DEFAULT_REGISTRY)]
         write(stage / "summary.json", summary)
         write(stage / "cases.json", detail)
+        write(stage / "g1_m1_summary.json", reference_summary)
+        write(stage / "g1_m1_cases.json", reference_detail)
         write_csv(stage, detail)
         figures(stage, summary, detail, audit_scripts=args.figure_audit_scripts)
         with (stage / "report.md").open("x", encoding="utf-8") as report:
             report.write(report_text(summary))
+        with (stage / "g1_m1_report.md").open("x", encoding="utf-8") as report:
+            report.write(report_text(reference_summary))
         if hashes([DEFAULT_REGISTRY])[str(DEFAULT_REGISTRY)] != DEFAULT_HASH:
             raise ValueError("Protected registry changed during the benchmark")
         code = [Path(__file__), ROOT / "tools/audit_wall_centering_hotfix.py", ROOT / "tools/offline_sprint_io.py",
@@ -573,8 +571,8 @@ def main() -> int:
                     ("chapter3_controllers.py", "chapter3_runtime.py", "decoupled_controller.py", "live_gateway.py",
                      "models.py", "protocols.py", "tier1_control.py", "tier1_runtime.py", "tier1_supervision.py", "tier1_theory.py"))
         hash_value = seal(stage, code=code, inputs={**wall_inputs, **inputs})
-        stage.rename(OUTPUT)
-    print(f"{OUTPUT}  {hash_value}", flush=True)
+        stage.rename(output)
+    print(f"{output}  {hash_value}", flush=True)
     return 0
 
 

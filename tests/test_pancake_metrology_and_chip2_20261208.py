@@ -147,6 +147,8 @@ def test_gateway_suppresses_jet_size_and_supervises_mock_anchor_and_stop(tmp_pat
                     valid=True, frame=dict(frame_id=frame, capture_monotonic=now, hardware_frame_id=frame),
                     plug_lengths_px=[77.], complete_plug_flags=[True], wall_status="centered", exposure_us=80.,
                     special_case_gate=dict(regime_label="unbroken_filament", optical_fault=False,
+                                           phase_sufficient=False, upstream_ribbons=checked["unclosed_ribbons"],
+                                           source_sha256="a" * 64,
                                            static_artifact=False, category_counts=checked["category_counts"]))),
                 safety={"stop_verified": pump.stopped}, error=None, message="",
             )

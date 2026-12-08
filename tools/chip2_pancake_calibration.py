@@ -10,7 +10,6 @@ from scipy.signal import find_peaks
 
 from backend.vision.plug_geometry import effective_area_px2
 from tools.analyze_chip2_pancake_metrology import DEPTHS
-from tools.batch1_metrology_calibration import _blind_case
 from tools.chip2_pancake_observation import GEOMETRIES
 from tools.offline_sprint_io import ANALYSIS, read, write
 
@@ -44,16 +43,16 @@ def _short_arm(generation, arm):
 
 
 def cases_from_audits(generation, observation, factor):
+    from tools.tier1_blind_1204_unbiased import load_unbiased_case
+
     cases = {}
     for key in CHIP2:
         generated, observed = generation["chip2"][key], observation["chip2"][key]["steady"]
         cases[key] = dict(flow=generated["readback"], width_um=generated["walls"]["span_um"],
                           exposure_us=float(key.split("_")[1]), opt=generated["arms"], truth=observed,
                           geometry_status=generated["walls"]["status"], group="chip2")
-    old = _blind_case(factor)
-    cases["1204"] = dict(flow=old["flow"], width_um=old["width"], exposure_us=80., opt=old["arms"],
-                        truth=observation["historical"]["1204"], group="clean_blind_1204",
-                        geometry_status=old["geometry_status"], note=old["note"])
+    corrected = ANALYSIS / "tier1_cleanup_and_live_bridge_20261208" / "blind_1204_unbiased" / "remeasurement.json"
+    cases["1204"] = load_unbiased_case(corrected)
     legacy = read(ANALYSIS / "batch1_paired_metrology_20261207" / "generation_audit.json")["results"]
     for key in ("30", "40", "50", "60", "70"):
         previous = legacy[key]

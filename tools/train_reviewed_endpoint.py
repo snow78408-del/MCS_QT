@@ -14,14 +14,15 @@ from sklearn.ensemble import ExtraTreesRegressor
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from backend.vision.reference_endpoints import endpoint_context_features, ReferenceEndpointModel
-from backend.vision.recognition_preprocess import training_case, reference_weight
+from backend.vision.recognition_preprocess import endpoint_reference_weight, training_case
 
 
-def train(manifest: Path, parent_bundle: Path, output: Path) -> dict:
+def train(manifest: Path, parent_bundle: Path, output: Path, *, approximate_weight: float = 0.) -> dict:
     output.mkdir(parents=True, exist_ok=False)
     rows = json.loads(manifest.read_text(encoding="utf-8"))
     if len({r["source_sha256"] for r in rows}) != len(rows) or not rows:
         raise ValueError("distinct source-bound reviewed images required")
+    rows = [row for row in rows if endpoint_reference_weight(row, approximate_weight) > 0.]
     parent = json.loads(parent_bundle.read_text(encoding="utf-8"))
     directions = {r.get("flow_direction", parent.get("flow_direction")) for r in rows}
     if len(directions) != 1 or not directions.issubset({"left_to_right", "right_to_left"}):
@@ -71,7 +72,7 @@ def train(manifest: Path, parent_bundle: Path, output: Path) -> dict:
                 altered = cv2.GaussianBlur(view, (0, 0), blur) if blur else view
                 xs.append(endpoint_context_features(altered)[keep])
                 ys.append(target[keep])
-                weights.append(np.full(int(keep.sum()), reference_weight(case)))
+                weights.append(np.full(int(keep.sum()), endpoint_reference_weight(case, approximate_weight)))
     if not xs:
         raise ValueError("no reviewed training columns")
     # Bound artifact size and inference work as well as the tree depth.
@@ -115,7 +116,7 @@ def train(manifest: Path, parent_bundle: Path, output: Path) -> dict:
         training_manifest_sha256=hashlib.sha256(manifest.read_bytes()).hexdigest(),
         training_method="reviewed complete outer endpoints; genuine sensor crops and blur augmentation",
         uncertain_endpoint_columns_withheld=True,
-        approximate_reference_weight=.25,
+        approximate_reference_weight=approximate_weight,
         annotation_kind=sorted({r.get("annotation_source", "unspecified") for r in rows}),
         input_preprocessing=rows[0].get("input_preprocessing", {}),
         physical_accuracy_validated=False,

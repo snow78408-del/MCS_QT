@@ -341,6 +341,13 @@ class VisionPipeline:
                 raise ValueError('Recognition session changed before cycle results were committed')
             if recognition_result is None and model_context is not None:
                 recognition_result = binding['model'].review(gray, model_context)
+            if self.config.detector.measurement_mode == 'generation_plug' and recognition_result is not None:
+                from .special_case_gate import generation_gate_evidence
+
+                direction = getattr(binding['model'], 'metadata', {}).get('flow_direction', 'right_to_left')
+                detection_geometry['special_case_gate'] = generation_gate_evidence(
+                    gray, source_sha256=detection_geometry['source_frame_sha256'], prepared=model_context,
+                    accepted_intervals=recognition_result['intervals'], flow_direction=direction)
         if channel_region.status in {"collecting", "rejected"}:
             # The channel-region check is a true prerequisite: startup samples
             # must not produce full-frame detections or PID-valid measurements
@@ -464,6 +471,7 @@ class VisionPipeline:
             "source_frame_sha256": geometry.get('source_frame_sha256'),
             "source_shape": geometry.get('source_shape'),
             "capture_monotonic": geometry.get('capture_monotonic'),
+            "special_case_gate": geometry.get('special_case_gate'),
             "recognition_walls": geometry.get('recognition_walls',[]),
             "detector_reported": reported,
             "detection_skipped_reason": None if detected else "channel_region_not_established",

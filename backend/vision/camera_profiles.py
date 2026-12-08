@@ -13,6 +13,7 @@ HIKROBOT_CS_DEFAULT_PARAMETERS: dict[str, float | int] = {
     "width": 720,
     "height": 540,
 }
+HIKROBOT_TIER1_GENERATION_PARAMETERS = dict(HIKROBOT_CS_DEFAULT_PARAMETERS, exposure=80.0)
 
 
 def resolve_camera_defaults(device: dict[str, Any] | None) -> tuple[str, dict[str, float | int]]:

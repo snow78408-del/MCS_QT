@@ -636,7 +636,7 @@ class VideoPage(Page):
         region_hint=QLabel("使用多帧估计稳定管道区域；检定失败时自动回退整帧，不会阻止预览。"); region_hint.setObjectName("formHint"); region_hint.setWordWrap(True); region_form.addRow("",region_hint)
 
         calibration_box=QGroupBox("3 · 已知框选高度标定"); calibration_form=QFormLayout(calibration_box); calibration_form.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
-        self.channel_cal_on=QCheckBox("使用用户输入的实际高度标定 μm/px"); self.channel_cal_on.setChecked(bool(roi.get("channel_calibration_enabled",True))); calibration_form.addRow("",self.channel_cal_on)
+        self.channel_cal_on=QCheckBox("使用通道宽度自检光学比例"); self.channel_cal_on.setChecked(bool(roi.get("channel_calibration_enabled",False))); calibration_form.addRow("",self.channel_cal_on)
         saved_channel_width=roi.get("generation_channel_width_um",roi.get("channel_width_um",50.0))
         saved_channel_height=roi.get("generation_channel_height_um",saved_channel_width)
         self.channel_width=self.number_field(calibration_form,"生成区可见内宽 W",saved_channel_width,0.01,100000,decimals=2,suffix="μm")
@@ -2254,8 +2254,10 @@ class MonitorPage(Page):
         _state, yes, number = MonitorPage._display_helpers(snap)
         if rec is None:
             return "等待识别数据…"
-        calibration_map={"disabled":"未启用","collecting":"标定中","calibrated":"已完成","user_config":"采用用户设置","failed":"失败"}
+        calibration_map={"disabled":"未启用","collecting":"标定中","calibrated":"已完成","user_config":"采用用户设置","failed":"失败","diagnostic_only":"仅宽度自检"}
         calibration_status=calibration_map.get(str(getattr(rec,'channel_calibration_status','disabled')),str(getattr(rec,'channel_calibration_status','--')))
+        diameter_label = ("去拖影等效球径" if getattr(rec,'diameter_metrology_mode',None) == 'deblurred_tier1_sphere'
+                          else "表观静态等效径" if getattr(rec,'generation_measurement',None) else "平均直径")
         return "\n".join([
             f"控制周期：{getattr(rec,'control_period_id',0)}",
             f"当前帧编号：{getattr(rec,'frame_id',0)}",
@@ -2267,7 +2269,7 @@ class MonitorPage(Page):
             f"尺寸跟踪累计通过数：{getattr(rec,'total_droplet_count',0)}",
             f"连续计数窗口通过数：{getattr(rec,'frequency_passage_count',0) if getattr(rec,'frequency_valid',False) else '无有效数据'}",
             f"尺寸质量：{getattr(rec,'measurement_quality_reason','无有效数据')}",
-            f"平均直径：{number(getattr(rec,'avg_diameter',None))} μm",
+            f"{diameter_label}：{number(getattr(rec,'avg_diameter',None))} μm",
             f"液滴速度：{number(getattr(rec,'average_droplet_speed_um_s',None))} μm/s",
             f"速度样本数：{getattr(rec,'speed_sample_count',0)}",
             f"累计液滴级单珠率：{number(getattr(rec,'single_cell_rate',None))}%",

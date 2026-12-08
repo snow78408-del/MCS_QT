@@ -73,6 +73,14 @@ def reference_weight(case: dict) -> float:
     return .25 if 'assistant' in str(case.get('annotation_source', '')).lower() else 1.
 
 
+def endpoint_reference_weight(case: dict, approximate_weight: float = 0.) -> float:
+    """Keep approximate class labels out of endpoint regression by default."""
+    if not 0. <= approximate_weight <= 1.:
+        raise ValueError("Approximate reference weight must be in [0, 1]")
+    source = f"{case.get('annotation_source', '')} {case.get('reference_kind', '')}".lower()
+    return approximate_weight if any(word in source for word in ("assistant", "approximate")) else 1.
+
+
 def _scaled_result(result: dict, scale: float) -> dict:
     result = copy.deepcopy(result)
     def pairs(rows):

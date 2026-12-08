@@ -65,11 +65,13 @@ class RecordedFrameOrchestrator:
                   else "complete_droplet" if intervals and phase.get("sufficient") else "undetermined")
         measurements = dict(valid=bool(intervals), plug_lengths_px=[(b - a) * self.axial_scale for a, b in intervals],
                             complete_plug_flags=[True] * len(intervals), wall_status=f.geometry_status,
+                            length_coordinates="source_pixels",
                             exposure_us=self.exposure_us,
                             frame=dict(frame_id=f.seq_index + 1, capture_monotonic=now,
                                        hardware_frame_id=f.hardware_frame_id),
                             special_case_gate=dict(regime_label=regime, optical_fault=inject, static_artifact=False,
-                                                   source_sha256=f.source_sha256, raw_phase_sufficient=bool(phase.get("sufficient")),
+                                                   source_sha256=f.source_sha256, phase_sufficient=bool(phase.get("sufficient")),
+                                                   upstream_ribbons=guard["unclosed_ribbons"],
                                                    category_counts=guard["category_counts"]))
         latency = perf_counter() - started
         self.frames.append(dict(path=str(f.path), sha256=f.source_sha256, recorded_time_s=f.timestamp_s,

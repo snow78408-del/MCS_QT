@@ -183,8 +183,12 @@ class MockOrchestrator:
                                   valid=True, frame=dict(frame_id=f if self.bound else f - 1,
                                                          capture_monotonic=t, hardware_frame_id=f + 11),
                                   plug_lengths_px=[65., 300.], complete_plug_flags=[True, False],
+                                  exposure_us=80.,
+                                  length_coordinates="source_pixels",
                                   wall_status="geometry_offset_unresolved" if fault == "wall" else "centered",
                                   special_case_gate=dict(regime_label=regime, static_artifact=False,
+                                                         phase_sufficient=True, upstream_ribbons=[], category_counts={},
+                                                         source_sha256="a" * 64,
                                                          optical_fault=fault == "occluded")))
         return SimpleNamespace(pump_state=status, recognition=rec, error=None, message="",
                                safety={"stop_verified": self.pump.stopped})

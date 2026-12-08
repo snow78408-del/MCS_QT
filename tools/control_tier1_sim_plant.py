@@ -29,9 +29,13 @@ class IndependentPlant:
 
     def __init__(self, shape: PlantShape, initial: FlowPair, metrology: Tier1Metrology, *,
                  seed: int, event: str = "none", amplitude_scale: float = 1.0,
-                 time_scale: float = 1.0, noise_scale: float = 1.0) -> None:
+                 time_scale: float = 1.0, noise_scale: float = 1.0,
+                 plant_kappa: float | None = None) -> None:
         self.shape, self._flow, self._anchor = shape, initial, initial
         self.metrology = metrology
+        self.plant_kappa = metrology.slip_ratio_kappa if plant_kappa is None else plant_kappa
+        if not math.isfinite(self.plant_kappa) or self.plant_kappa <= 0.0:
+            raise ValueError("Simulated sensor kappa must be finite and positive")
         self._event = event
         self._scale_a, self._scale_t, self._noise_scale = amplitude_scale, time_scale, noise_scale
         self._curve = PchipInterpolator(shape.q1, shape.diameter_um, extrapolate=False)
@@ -137,7 +141,7 @@ class IndependentPlant:
         m = self.metrology
         # Simulate independent end-point travel and optical noise at the frozen 80 us exposure.
         noise = np.clip(self._rng_sensor.normal(size=len(samples)), -2.75, 2.75) * (.64 * self._noise_scale)
-        motion = motion_blur_length_um(self._flow.total, m.width_um, m.height_um, 80e-6, 1.10)
+        motion = motion_blur_length_um(self._flow.total, m.width_um, m.height_um, 80e-6, self.plant_kappa)
         if filament or occlusion:
             measured = None if filament else 44.0  # a false low measurement exposed only to the diagnostic arm
             average = measured

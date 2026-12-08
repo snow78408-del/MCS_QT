@@ -87,7 +87,8 @@ def test_physical_measurement_uses_same_candidates_without_inventing_scale() -> 
         frame_evidence=FrameEvidence(1, 2, 10.0, 1), duct_depth_um=None,
     )
 
-    assert result.plug_lengths_px == (89.0, 101.0, 98.0, 87.0)
+    assert result.axial_source_px_per_view_px == pytest.approx(569 / 568)
+    assert result.plug_lengths_px == pytest.approx(tuple(x * 569 / 568 for x in (89.,101.,98.,87.)))
     assert result.complete_plug_flags == (True,) * 4
     assert result.detection_trace["interval_source"] == "bounded_raw_shoulders"
     assert result.axes.transverse_index_span == 25.0

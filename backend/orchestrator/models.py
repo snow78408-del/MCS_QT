@@ -155,10 +155,15 @@ class RecognitionSnapshot:
     measurement_quality_valid: bool = False
     measurement_quality_reason: str = "waiting for calibrated size measurements"
     generation_measurement: dict[str, Any] | None = None
+    diameter_metrology_mode: str = "apparent_static_uncorrected"
+    apparent_plug_lengths_um: list[float] = field(default_factory=list)
+    apparent_static_equivalent_diameters_um: list[float] = field(default_factory=list)
+    deblurred_equivalent_diameters_um: list[float] = field(default_factory=list)
     pixel_to_micron: float = 0.0
     scale_source: str = "configured"
     channel_width_um: float | None = None
     channel_width_px: float | None = None
+    measured_channel_width_um: float | None = None
     channel_calibration_status: str = "disabled"
     channel_calibration_confidence: float = 0.0
     channel_calibration_reason: str = ""

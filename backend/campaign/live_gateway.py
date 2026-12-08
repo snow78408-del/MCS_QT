@@ -411,7 +411,14 @@ def tier1_frame_diameters(measurement: dict, metrology: Tier1Metrology, flow: Fl
     flags = measurement.get("complete_plug_flags", ())
     lengths = measurement.get("plug_lengths_um", ())
     if metrology.scale_um_per_px is not None and measurement.get("plug_lengths_px"):
-        lengths = [length * metrology.scale_um_per_px for length in measurement["plug_lengths_px"]]
+        evidence = measurement.get("scale") or {}
+        scale = metrology.scale_um_per_px
+        if evidence.get("source") == "calibration_file":
+            measured = evidence.get("um_per_px")
+            if type(measured) not in (float, int) or not math.isclose(measured, scale, rel_tol=.005):
+                return []
+            scale = measured
+        lengths = [length * scale for length in measurement["plug_lengths_px"]]
     elif metrology.scale_um_per_px is not None:
         scale = (measurement.get("scale") or {}).get("um_per_px")
         if type(scale) not in (float, int) or not math.isclose(scale, metrology.scale_um_per_px, rel_tol=.005):
@@ -753,14 +760,11 @@ class LiveOrchestratorGateway:
         metrology = self._tier1_metrology
         lengths = []
         if (wall == "centered" and guard.get("regime_label") == "complete_droplet"
+                and guard.get("phase_sufficient") is True and measurement.get("length_coordinates") == "source_pixels"
                 and guard.get("static_artifact") is False and guard.get("optical_fault") is False
                 and bound and measurement.get("valid") is True and rec.measurement_quality_valid
-                and metrology.covers_flow(flow)):
-            reported_exposure = measurement.get("exposure_us")
-            if reported_exposure is None or (
-                    type(reported_exposure) in (int, float)
-                    and math.isclose(reported_exposure * 1e-6, metrology.exposure_s, rel_tol=.005)):
-                lengths = tier1_frame_diameters(measurement, metrology, flow)
+                and metrology.covers_flow(flow) and metrology.matches_exposure(measurement.get("exposure_us"))):
+            lengths = tier1_frame_diameters(measurement, metrology, flow)
         return wall, guard, lengths, identity
 
     def observe_window(self) -> WindowObservation:
@@ -807,8 +811,14 @@ class LiveOrchestratorGateway:
                         optical_fault |= guard.get("optical_fault") is True or guard.get("regime_label") == "occluded"
                         filament_frames += int(guard.get("regime_label") == "unbroken_filament"
                                                or guard.get("unbroken_filament") is True)
+                        measurement = getattr(rec, "generation_measurement", None) or {}
                         evidence_missing |= (type(guard.get("static_artifact")) is not bool
-                                             or type(guard.get("optical_fault")) is not bool)
+                                             or type(guard.get("optical_fault")) is not bool
+                                             or type(guard.get("phase_sufficient")) is not bool
+                                             or not isinstance(guard.get("category_counts"), dict)
+                                             or not isinstance(guard.get("upstream_ribbons"), (list, tuple))
+                                             or not guard.get("source_sha256")
+                                             or not tier1.matches_exposure(measurement.get("exposure_us")))
                         source_id = f"{rec.session_id}/{rec.run_generation}/{rec.frame_id}"
                         frame_sources.append(str(guard.get("source_sha256") or source_id))
                         source_keys.append(dict(session_id=rec.session_id, run_generation=rec.run_generation,

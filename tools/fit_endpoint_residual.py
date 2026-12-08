@@ -13,7 +13,7 @@ from sklearn.linear_model import Ridge
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from backend.vision.reference_endpoints import ReferenceEndpointModel, endpoint_context_features
-from backend.vision.recognition_preprocess import training_case, reference_weight
+from backend.vision.recognition_preprocess import endpoint_reference_weight, training_case
 
 
 def sha(path: Path) -> str:
@@ -41,18 +41,18 @@ def samples(view: np.ndarray, references: list, side: int):
     return np.asarray(xs), np.asarray(ys)
 
 
-def fit_local_mlp(cases: list[dict], *, approximate_weight: float = 0.25) -> tuple[dict, dict]:
+def fit_local_mlp(cases: list[dict], *, approximate_weight: float = 0.) -> tuple[dict, dict]:
     """Select epochs using original-image folds before fitting all references."""
     import torch
 
-    if not 0 < approximate_weight <= 1:
-        raise ValueError("Approximate reference weight must be in (0, 1]")
+    endpoint_reference_weight({}, approximate_weight)
     torch.set_num_threads(2)
     withheld = [case['source_sha256'] for case in cases if case.get('endpoint_uncertainty_px', 0.) > 0]
-    cases = [case for case in cases if not case.get('endpoint_uncertainty_px', 0.)]
+    cases = [case for case in cases if not case.get('endpoint_uncertainty_px', 0.)
+             and endpoint_reference_weight(case, approximate_weight) > 0.]
     chunks, targets, weights, groups = [], [], [], []
     for index, case in enumerate(cases):
-        quality_weight = approximate_weight if "assistant" in case.get("annotation_source", "").lower() else 1.0
+        quality_weight = endpoint_reference_weight(case, approximate_weight)
         for side in (0, 1):
             features, labels = samples(case["view"], case["references"], side)
             if not len(labels):
@@ -155,7 +155,8 @@ def fit(manifest: Path, bundle_path: Path, output: Path, *, architecture: str = 
         case = training_case(row)
         cases.append((case, case['view']))
     withheld = [row['source_sha256'] for row, _ in cases if row.get('endpoint_uncertainty_px', 0.) > 0]
-    cases = [(row, view) for row, view in cases if not row.get('endpoint_uncertainty_px', 0.)]
+    cases = [(row, view) for row, view in cases if not row.get('endpoint_uncertainty_px', 0.)
+             and endpoint_reference_weight(row) > 0.]
     if len(cases) < 5:
         raise ValueError('Five distinct source images with point endpoint supervision required')
     coefficients, intercepts, diagnostics = [], [], []
@@ -168,7 +169,7 @@ def fit(manifest: Path, bundle_path: Path, output: Path, *, architecture: str = 
             chunks.append(x)
             targets.append(y)
             groups.extend([index % 5] * len(y))
-            weights.extend([reference_weight(row) / len(y)] * len(y))
+            weights.extend([endpoint_reference_weight(row) / len(y)] * len(y))
         x, y, groups, weights = np.vstack(chunks), np.concatenate(targets), np.asarray(groups), np.asarray(weights)
         errors = []
         for alpha in (0.001, 0.01, 0.1, 1.0, 10.0):
@@ -201,7 +202,7 @@ def fit(manifest: Path, bundle_path: Path, output: Path, *, architecture: str = 
         feature_kind="raw", strength=0.375, training_manifest_sha256=sha(manifest), maximum_shift_channel_widths=0.3
     )
     metadata["training_image_sha256"] = sorted(
-        set(metadata.get("training_image_sha256", [])) | {r["source_sha256"] for r in rows}
+        set(metadata.get("training_image_sha256", [])) | {row["source_sha256"] for row, _ in cases}
     )
     arrays.update(local_coef=np.asarray(coefficients).T, local_intercept=np.asarray(intercepts))
     if architecture == "context_mlp_v1":

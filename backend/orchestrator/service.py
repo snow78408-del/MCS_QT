@@ -131,6 +131,8 @@ class OrchestratorService:
         self._response_guard_generation: int | None = None
         self._command_sequence = 0
         self._control_step_lock = threading.Lock()
+        self._tier1_gateway_owned = False
+        self._tier1_pump_poll_at = 0.
         self._plant_calibration: PlantCalibrationRecord | None = None
         self._plant_calibration_experiment: dict[str, Any] = {
             "status": "idle",
@@ -1833,6 +1835,83 @@ class OrchestratorService:
             raise RuntimeError("当前视觉服务不支持运行时应用液滴识别调参参数")
         return dict(apply_tuning(detector_config, channel_region_config) or {})
 
+    def configure_tier1_metrology(self, metrology) -> None:
+        """Share the verified in-memory pump readback with the visual measurement."""
+        from ..campaign.models import FlowPair
+
+        def confirmed_flow():
+            with self._lock:
+                pump = self._pump_state
+                if not (pump.connected and pump.comm_established and pump.running
+                        and pump.q1_actual is not None and pump.q2_actual is not None):
+                    return None
+                try:
+                    return FlowPair(pump.q1_actual, pump.q2_actual)
+                except ValueError:
+                    return None
+
+        self.vision_service.set_tier1_metrology(metrology, flow_reader=confirmed_flow)
+
+    def start_external_tier1(self, metrology, preflight) -> None:
+        """Start the approved external campaign without starting the PID worker."""
+        if metrology.acceptance_status != "accepted" or metrology.physical_diameter_validated is not True:
+            raise ValueError("Tier 1 hardware requires independently accepted physical metrology")
+        preflight.require()
+        with self._lock:
+            if (self._state != SystemState.INITIALIZED or not self._is_realtime_mode()
+                    or self._tier1_gateway_owned or (self._loop_thread is not None and self._loop_thread.is_alive())):
+                raise RuntimeError("Tier 1 requires an initialized, exclusively owned live orchestrator")
+        receipt = self.run_preflight_check()
+        if not receipt["ok"]:
+            raise RuntimeError("; ".join(receipt["issues"]))
+        measurement = self.vision_service.tier1_camera_preflight()
+        if measurement.get("wall_status") != "centered" or not metrology.matches_exposure(measurement.get("exposure_us")):
+            raise ValueError("Live wall centering and actual exposure are required before infusion")
+        token = self._safety.begin_session()
+        self._run_token = token
+        try:
+            self.vision_adapter.set_run_context(token.session_id, token.generation)
+            self.vision_adapter.start()
+            result = self.pump_service.start_infusion_and_verify([1,2])
+            if not result.ok:
+                raise RuntimeError(result.error or result.reason or "Tier 1 infusion not verified")
+            self._pump_state.running = True
+            if not self._sync_pump_flow_readback("tier1 start"):
+                raise RuntimeError("Tier 1 initial running readback unavailable")
+            self._safety.arm(token, heartbeat_timeout_s=5.)
+            self._tier1_gateway_owned = True
+            self._set_state(SystemState.RUNNING, message="external Tier 1 running")
+        except Exception:
+            self._safety.trip("external Tier 1 startup failed")
+            self.stop()
+            raise
+
+    def execute_external_tier1(self, q1, q2, *, kind):
+        if not self._tier1_gateway_owned or kind not in {"nominal_step", "feedback_correction", "baseline_reset"}:
+            raise RuntimeError("No active external Tier 1 transaction authority")
+        with self._control_step_lock:
+            with self._lock:
+                self._command_sequence += 1
+                command_id = self._command_sequence
+                generation = self._lifecycle_generation
+            result = self._execute_flow_with_lifecycle_guard(q1, q2, generation, command_id)
+            if result is None or not result.ok:
+                return dict(ok=False, error="Tier 1 transaction cancelled" if result is None else result.reason)
+            q1_actual = self._flow_from_channel_params(result.verified_q1)
+            q2_actual = self._flow_from_channel_params(result.verified_q2)
+            self._require_valid_phase_flows(q1_actual, q2_actual)
+            with self._lock:
+                self._pump_state.q1, self._pump_state.q2 = q1, q2
+                self._pump_state.q1_actual, self._pump_state.q2_actual = q1_actual, q2_actual
+                self._pump_state.running = result.still_running
+                self._refresh_pump_channels(communication_ok=True, error="")
+            return dict(ok=result.still_running, readback=(q1_actual,q2_actual),
+                        stop_started_s=result.stop_call_started_monotonic,
+                        stop_verified_s=result.stop_verified_monotonic,
+                        params_verified_s=result.parameters_verified_monotonic,
+                        start_called_s=result.restart_call_started_monotonic,
+                        run_verified_s=result.restart_verified_monotonic)
+
     def configure_generation_measurement(
         self,
         *,
@@ -2997,6 +3076,7 @@ class OrchestratorService:
         )
 
     def stop(self) -> None:
+        self._tier1_gateway_owned = False
         with self._lock:
             self._lifecycle_generation += 1
             self._state = SystemState.STOPPING
@@ -3111,6 +3191,16 @@ class OrchestratorService:
             return dict(current, stop_verified=True)
 
     def get_snapshot(self) -> SystemSnapshot:
+        if self._tier1_gateway_owned:
+            now = time.monotonic()
+            if now - self._tier1_pump_poll_at >= 1.:
+                self._tier1_pump_poll_at = now
+                running, reason = self.pump_service.are_required_channels_running([1,2])
+                if not running:
+                    self._safety.trip(reason or "Tier 1 pump no longer confirmed running")
+            self._safety.heartbeat(self._run_token, timeout_s=5.)
+            with self._lock:
+                self._recognition = self.vision_service.get_snapshot()
         with self._lock:
             rec = self._recognition
             frame = None

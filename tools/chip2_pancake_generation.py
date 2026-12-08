@@ -27,22 +27,16 @@ def gain(image, target=123.):
 def qualify_walls(images, factor, *, narrow_support=False):
     scene = np.median(images[::2], axis=0).astype(np.uint8)
     if narrow_support:
-        bounds = (200, 400)
-        upper, lower, _ = parallel_inner_walls(scene, span_hint=30.75, x_bounds=bounds, span_fraction=.035)
-        # Restrict the independent verifier to the inner signed edge next to
-        # the stronger external dark band, then extend the fitted lines.
-        walls = _walls((upper + [0., 2.], lower + [0., 2.]), scene.shape)
-        check = precheck_wall_centering(images[1::2], walls, radius=3, max_auto_shift_px=3.,
-                                        expected_span_px_range=(29.5, 31.5))
-        if check["status"] == "centered":
-            extended = []
-            for line in check["effective_walls"]:
-                slope = (line["y2"]-line["y1"])/(line["x2"]-line["x1"])
-                x1, x2 = np.asarray((95, 629)) / scene.shape[1]
-                extended.append(dict(x1=x1, y1=line["y1"] + slope * (x1 - line["x1"]),
-                                     x2=x2, y2=line["y1"] + slope * (x2 - line["x1"])))
-            return dict(check, effective_walls=extended, independently_checked_support_px=bounds,
-                        span_um=float(check["span_px"] * factor), trials=[])
+        from tools.tier1_blind_1204_unbiased import independent_walls
+
+        check = independent_walls(images, bounds=((200,400),(155,425),(150,560)))
+        extended = []
+        for line in check["effective_walls"]:
+            slope = (line["y2"]-line["y1"])/(line["x2"]-line["x1"])
+            x1, x2 = np.asarray((95, 629)) / scene.shape[1]
+            extended.append(dict(x1=x1, y1=line["y1"] + slope * (x1 - line["x1"]),
+                                 x2=x2, y2=line["y1"] + slope * (x2 - line["x1"])))
+        return dict(check, effective_walls=extended, span_um=float(check["span_px"] * factor))
     trials = []
     for bounds in ((95, 629), (115, 625), (150, 630), (110, 565), (140, 600)):
         upper, lower, _ = parallel_inner_walls(scene, span_hint=30.75, x_bounds=bounds, span_fraction=.035)

@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import base64
 from collections import deque
+import hashlib
+import math
 import queue
 from statistics import median
 import threading
@@ -187,6 +189,7 @@ class PipelineVisionService:
         self._selected_backend = ""
         self._pixel_to_micron = 1.0
         self._configured_pixel_to_micron = 1.0
+        self._configured_scale_explicit = False
         self._expected_diameter_um = 0.0
         self._session_id = ""
         self._run_generation = 0
@@ -194,6 +197,8 @@ class PipelineVisionService:
         self._channel_calibration_enabled = False
         self._channel_width_um = 50.0
         self._generation_measurement_enabled = False
+        self._tier1_metrology = None
+        self._tier1_flow_reader = None
         self._scale_validated = False
         self._scale_declared = False
         self._scale_scope: dict[str, Any] | None = None
@@ -259,6 +264,9 @@ class PipelineVisionService:
         self._last_preview_publish_time = 0.0
         self._last_processing_submit_time = 0.0
         self._camera_parameters: dict[str, float | int | str] = {}
+        self._applied_exposure_us: float | None = None
+        self._generation_wall_frames = deque(maxlen=21)
+        self._generation_wall_key = None
         self._local_frame_interval_s = 0.0
         self._next_local_frame_time = 0.0
         self._capture_times: deque[float] = deque(maxlen=240)
@@ -385,7 +393,7 @@ class PipelineVisionService:
             uniformity_status="当前无液滴",
             uniformity_reason=reason,
             pixel_to_micron=float(self._pixel_to_micron),
-            scale_source=("generation_channel_width" if self._channel_calibration_status == "calibrated" else "configured"),
+            scale_source=self._snapshot_scale_source(),
             measurement_region="generation",
             channel_width_um=(self._channel_width_um if self._channel_calibration_enabled else None),
             channel_width_px=self._channel_width_px,
@@ -436,6 +444,7 @@ class PipelineVisionService:
             with self._pipeline_lock:
                 self._pipeline.invalidate_reviewed_recognition('camera exposure, gain or acquisition parameters changed')
         self._camera_parameters = normalized
+        self._applied_exposure_us = None
 
     def prepare_reviewed_recognition(self, profile_path: str) -> dict:
         """Load immutable source bindings/weights before acquiring any device."""
@@ -532,11 +541,33 @@ class PipelineVisionService:
 
     def set_calibration_metadata(self, metadata: dict[str, Any] | None) -> None:
         self._calibration_metadata = dict(metadata or {})
+        scale = self._file_scale() or self._configured_pixel_to_micron
+        self._pixel_to_micron = scale
+        if self._pipeline is not None:
+            self._pipeline.detector.configure_expected_diameter(self._expected_diameter_um, scale)
+
+    def set_tier1_metrology(self, metrology, *, flow_reader=None) -> None:
+        """Bind confirmed flow readback without performing pump I/O from vision."""
+        self._tier1_metrology = metrology
+        self._tier1_flow_reader = flow_reader
+
+    def _file_scale(self):
+        return self._valid_exposure(self._calibration_metadata.get("pixel_to_micron"))
+
+    def _snapshot_scale_source(self):
+        if self._file_scale() is not None:
+            return "calibration_file"
+        return "generation_channel_width" if self._channel_calibration_status == "calibrated" else "configured_unverified"
+
+    def _set_configured_scale(self, pixel_to_micron):
+        explicit = self._valid_exposure(float(pixel_to_micron))
+        self._configured_scale_explicit = explicit is not None
+        self._configured_pixel_to_micron = explicit or 1.0
+        self._pixel_to_micron = self._file_scale() or self._configured_pixel_to_micron
 
     def configure_detection_scale(self, target_diameter_um: float, pixel_to_micron: float) -> None:
         self._expected_diameter_um = max(0.0, float(target_diameter_um))
-        self._pixel_to_micron = float(pixel_to_micron) if float(pixel_to_micron) > 0.0 else 1.0
-        self._configured_pixel_to_micron = self._pixel_to_micron
+        self._set_configured_scale(pixel_to_micron)
         pipeline = self._ensure_pipeline()
         # The control target is deliberately stored only for display/control.
         # It must not influence the image-domain Hough detector or tracking.
@@ -894,9 +925,12 @@ class PipelineVisionService:
         calibrated = self._channel_calibration_status == "calibrated"
         return {
             "um_per_px": float(self._pixel_to_micron),
-            "source": "channel_width_reference" if calibrated else "configured_optical",
+            "source": ("calibration_file" if self._file_scale() is not None else
+                       "channel_width_reference" if calibrated else "configured_optical"),
             "validated": bool(self._scale_validated),
-            "reference_um": float(self._channel_width_um) if calibrated else None,
+            "reference_um": float(self._channel_width_um) if calibrated and self._file_scale() is None else None,
+            "calibration_id": str(self._calibration_metadata.get("calibration_id") or ""),
+            "uncertainty_um_per_px": self._valid_exposure(self._calibration_metadata.get("uncertainty_um_per_px")),
             "detail": (
                 f"status={self._channel_calibration_status} "
                 f"configured={self._configured_pixel_to_micron:.6f} "
@@ -975,6 +1009,7 @@ class PipelineVisionService:
         duct_depth_source: str | None = None,
         reviewed_measurement: dict | None = None,
         localization_evidence: dict | None = None,
+        exposure_us: float | None = None,
     ) -> dict[str, Any] | None:
         """在原始帧上做生成区物理测量，并带上标尺、几何、帧身份与拒绝理由。
 
@@ -990,7 +1025,6 @@ class PipelineVisionService:
             FrameEvidence,
             ScaleEvidence,
             measure_generation_plugs,
-            verify_reused_walls,
         )
 
         selected_walls = [dict(line) for line in (wall_lines or self._counting_wall_lines or [])]
@@ -1004,6 +1038,8 @@ class PipelineVisionService:
 
         localization = None
         localization_payload = None
+        missing_wall = dict(wall_status="wall_evidence_unresolved", wall_centering={"status":"wall_evidence_unresolved"},
+                            exposure_us=self._valid_exposure(exposure_us), special_case_gate=None)
         if self._localization_enabled:
             # 同一帧只能观测一次：重复喂入同一张图会把“管内在变”抹成零变化，
             # 运动证据随即消失。调用方先观测过就复用它。
@@ -1026,6 +1062,7 @@ class PipelineVisionService:
                 reason = ("localization_not_ready" if localization_payload is None
                           else f"localization_{localization_payload['status']}")
                 return {
+                    **missing_wall,
                     "valid": False, "reason": reason,
                     "localization": localization_payload,
                     "source": "vision_adapter.measure_generation_zone",
@@ -1036,16 +1073,20 @@ class PipelineVisionService:
 
         if len(selected_walls) != 2:
             return {"valid": False, "reason": "wall_geometry_missing",
+                    **missing_wall,
                     "source": "vision_adapter.measure_generation_zone",
                     "localization": localization_payload}
 
         depth_um = self._chip_depth_um if duct_depth_um is None else float(duct_depth_um)
         depth_source = self._chip_depth_source if duct_depth_source is None else str(duct_depth_source)
 
+        centered = self._check_generation_walls(frame, selected_walls, resolved_frame_id, capture_monotonic
+                                                ) if verify_walls_on_this_frame else {"status": "not_checked"}
         consistency = wall_consistency
-        if (localization is None and consistency is None
-                and str(wall_source) == "reused" and verify_walls_on_this_frame):
-            consistency = verify_reused_walls(frame, selected_walls, frame_id=resolved_frame_id)
+        if localization is None and consistency is None and wall_source == "reused" and verify_walls_on_this_frame:
+            passed = centered["status"] == "centered"
+            consistency = dict(centered, consistent=passed, verified_frame_id=resolved_frame_id,
+                               status="verified" if passed else "unverifiable")
 
         if reviewed_measurement is None and self._recognition_backend == 'yolo_reviewed':
             with self._pipeline_lock:
@@ -1065,6 +1106,8 @@ class PipelineVisionService:
                 validated=scale_payload["validated"],
                 reference_um=scale_payload["reference_um"],
                 detail=scale_payload["detail"],
+                calibration_id=scale_payload["calibration_id"],
+                uncertainty_um_per_px=scale_payload["uncertainty_um_per_px"],
             ),
             frame_evidence=FrameEvidence(
                 frame_id=resolved_frame_id,
@@ -1086,6 +1129,29 @@ class PipelineVisionService:
             reviewed_measurement=reviewed_measurement,
         )
         payload = result.to_dict()
+        guard = (reviewed_measurement or {}).get("special_case_gate")
+        source_hash = hashlib.sha256(frame.tobytes()).hexdigest()
+        if not guard or guard.get("source_sha256") != source_hash:
+            from ..vision.rectified_roi import rectify_channel_frame
+            from ..vision.special_case_gate import generation_gate_evidence
+
+            strip = result.rectified_preview
+            if strip is None:
+                strip = rectify_channel_frame(frame, selected_walls)
+            if strip is not None:
+                gray = cv2.cvtColor(strip, cv2.COLOR_BGR2GRAY) if strip.ndim == 3 else strip
+                guard = generation_gate_evidence(gray, source_sha256=source_hash,
+                                                 accepted_intervals=result.complete_plug_flags)
+        payload["special_case_gate"] = guard
+        payload["wall_status"] = centered["status"]
+        payload["wall_centering"] = centered
+        payload["exposure_us"] = self._valid_exposure(exposure_us)
+        self._publish_deblurred_diameters(payload)
+        width_px = centered.get("span_px") if centered["status"] == "centered" else None
+        if width_px is not None:
+            width_um = float(width_px) * self._pixel_to_micron
+            payload["measured_channel_width_um"] = width_um
+            payload["channel_width_diagnostic"] = self._channel_width_diagnostic(width_um)
         payload["source"] = "vision_adapter.measure_generation_zone"
         payload["wall_verification"] = consistency
         payload["scale_scope_change"] = self._scale_scope_change
@@ -1093,12 +1159,65 @@ class PipelineVisionService:
             payload["localization"] = localization_payload
         return payload
 
+    @staticmethod
+    def _valid_exposure(value):
+        return float(value) if type(value) in (float, int) and math.isfinite(value) and value > 0. else None
+
+    def _publish_deblurred_diameters(self, payload):
+        metrology = self._tier1_metrology
+        guard = payload.get("special_case_gate") or {}
+        if (metrology is None or self._tier1_flow_reader is None or not payload["valid"]
+                or payload["wall_status"] != "centered" or guard.get("regime_label") != "complete_droplet"
+                or guard.get("optical_fault") is not False or guard.get("static_artifact") is not False
+                or not metrology.matches_exposure(payload["exposure_us"])):
+            return
+        flow = self._tier1_flow_reader()
+        if flow is None or not metrology.covers_flow(flow):
+            return
+        from ..campaign.live_gateway import tier1_frame_diameters
+
+        diameters = tier1_frame_diameters(payload, metrology, flow)
+        if diameters:
+            payload.update(diameter_metrology_mode="deblurred_tier1_sphere",
+                           deblurred_equivalent_diameters_um=diameters, deblurred_flow_readback=flow.to_dict(),
+                           physical_diameter_validated=metrology.physical_diameter_validated)
+
+    def _check_generation_walls(self, frame, walls, frame_id, captured):
+        from ..vision.rectified_measurement import precheck_wall_centering
+
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) if frame.ndim == 3 else frame
+        key = (gray.shape, self._session_id, self._run_generation,
+               tuple(tuple(wall[k] for k in ("x1", "y1", "x2", "y2")) for wall in walls))
+        with self._lock:
+            history = self._generation_wall_frames
+            if self._generation_wall_key != key or (history and captured < history[-1][1]):
+                history.clear()
+                self._generation_wall_key = key
+            # A short, same-view median suppresses droplets while retaining wall edges.
+            if not history or (frame_id != history[-1][0] and captured - history[-1][1] >= .075):
+                gain = min(3., 123. / max(1., float(gray.mean())))
+                normalized = np.clip(gray.astype(np.float32) * gain, 0, 255)
+                history.append((frame_id, captured, normalized.astype(np.uint8)))
+            frames = [image for _, stamp, image in history if captured - stamp <= 3.]
+        frames = frames or [gray]
+        check = precheck_wall_centering(frames, walls)
+        if (check["status"] == "wall_evidence_unresolved"
+                or check.get("wall_evidence_mode") == "coarse_parallel_edges_warn_only"):
+            for radius in (4, 3):
+                narrow = precheck_wall_centering(frames, walls, radius=radius, max_auto_shift_px=3.)
+                if narrow["status"] == "centered":
+                    return dict(narrow, search_radius_px=radius)
+            alternate = precheck_wall_centering([255 - raw for raw in frames], walls)
+            if alternate["status"] == "centered":
+                return dict(alternate, contrast_polarity="reversed")
+        return check
+
     def _reset_channel_calibration(self) -> None:
         self._channel_width_px = None
         self._channel_calibration_confidence = 0.0
         self._channel_calibration_attempts = 0
         self._channel_width_samples.clear()
-        self._pixel_to_micron = self._configured_pixel_to_micron
+        self._pixel_to_micron = self._file_scale() or self._configured_pixel_to_micron
         if self._channel_calibration_enabled:
             self._channel_calibration_status = "collecting"
             self._channel_calibration_reason = f"正在用用户输入的 {self._channel_width_um:.1f} μm 框选高度计算比例"
@@ -1107,7 +1226,7 @@ class PipelineVisionService:
             self._channel_calibration_reason = "未启用管道标定"
 
     def _try_channel_calibration(self, frame) -> None:
-        if not self._channel_calibration_enabled or self._channel_calibration_status in {"calibrated", "user_config"}:
+        if not self._channel_calibration_enabled or self._channel_calibration_status in {"calibrated", "user_config", "diagnostic_only"}:
             return
         from ..vision.channel_calibration import estimate_channel_width_px
 
@@ -1120,6 +1239,8 @@ class PipelineVisionService:
             selected_width = wall_separation_px(frame_w, frame_h, wall_lines)
             self._channel_calibration_attempts += 1
             if selected_width is not None and selected_width > 1.0:
+                if self._record_optical_width_diagnostic(selected_width):
+                    return
                 scale = self._channel_width_um / selected_width
                 self._pixel_to_micron = float(scale)
                 pipeline.detector.configure_expected_diameter(
@@ -1155,6 +1276,8 @@ class PipelineVisionService:
             deviations = [abs(value - center) for value in widths]
             robust_cv = 100.0 * 1.4826 * float(median(deviations)) / max(center, 1.0)
             if robust_cv <= 3.0:
+                if self._record_optical_width_diagnostic(center):
+                    return
                 scale = self._channel_width_um / center
                 if 0.05 <= scale <= 100.0:
                     self._pixel_to_micron = float(scale)
@@ -1325,6 +1448,22 @@ class PipelineVisionService:
     def test_camera(self, camera_config: dict[str, Any] | None = None) -> dict[str, Any]:
         return self._camera_service.test_camera(camera_config=camera_config or self._camera_parameters)
 
+    def _channel_width_diagnostic(self, width_um):
+        deviation = width_um - self._channel_width_um
+        return dict(width_um=width_um, nominal_um=self._channel_width_um, deviation_um=deviation,
+                    tolerance_um=3., within_tolerance=abs(deviation) <= 3.)
+
+    def _record_optical_width_diagnostic(self, width_px):
+        if self._file_scale() is None and not self._configured_scale_explicit:
+            return False
+        self._channel_width_px = float(width_px)
+        self._channel_calibration_status = "diagnostic_only"
+        check = self._channel_width_diagnostic(self._channel_width_px * self._pixel_to_micron)
+        self._channel_calibration_reason = f"光学比例已锁定，内壁实测宽 {check['width_um']:.2f} µm"
+        if not check["within_tolerance"]:
+            self._log(f"[VISION][CHANNEL_WIDTH][WARN] {check}")
+        return True
+
     def analyze_channel_calibration_preview(
         self,
         preview_png_base64: str,
@@ -1466,7 +1605,7 @@ class PipelineVisionService:
             "x_end_ratio": x1 / float(width),
             "y_end_ratio": y1 / float(height),
             "user_defined": used_user_roi,
-            "channel_calibration_enabled": bool(values.get("channel_calibration_enabled", True)),
+            "channel_calibration_enabled": bool(values.get("channel_calibration_enabled", False)),
             "channel_width_um": reference_um,
             "wall_lines": selected_wall_lines,
         }
@@ -1492,6 +1631,16 @@ class PipelineVisionService:
     def get_camera_status(self) -> dict[str, Any]:
         return self._camera_service.get_camera_status()
 
+    def tier1_camera_preflight(self) -> dict:
+        """Use an already sampled camera packet, with no device call."""
+        packet = self._last_camera_packet
+        walls = self._counting_wall_lines
+        if packet is None or packet.image is None or len(walls) != 2:
+            return dict(wall_status="wall_evidence_unresolved", exposure_us=None)
+        checked = self._check_generation_walls(packet.image, walls, packet.frame_id, packet.host_monotonic_timestamp)
+        exposure = self._valid_exposure(packet.exposure_time_us) or self._applied_exposure_us
+        return dict(wall_status=checked["status"], wall_centering=checked, exposure_us=exposure)
+
     def prepare_video(self, video_source_type: str, video_source: str, pixel_to_micron: float) -> None:
         self.stop()
         if (str(video_source_type or 'camera'),str(video_source)) != (self._video_source_type,self._video_source):
@@ -1499,8 +1648,7 @@ class PipelineVisionService:
         with self._lock:
             self._video_source_type = str(video_source_type or "camera")
             self._video_source = str(video_source or "0")
-            self._pixel_to_micron = float(pixel_to_micron) if float(pixel_to_micron) > 0 else 1.0
-            self._configured_pixel_to_micron = self._pixel_to_micron
+            self._set_configured_scale(pixel_to_micron)
             # 相机标识进入标尺的适用范围：换设备后旧标尺不再作数。
             self._camera_unique_id = str(video_source or "")
             # 换视频源等于换采集条件：旧的定位证据与标尺范围一起作废。
@@ -1552,8 +1700,10 @@ class PipelineVisionService:
                 f"serial={selected.get('serial_number')} unique_id={selected.get('unique_id')}"
             )
             self._camera_service.open_camera()
+            self._applied_exposure_us = None
             if self._camera_parameters:
                 applied = self._camera_service.configure_camera(self._camera_parameters)
+                self._applied_exposure_us = self._valid_exposure(((applied or {}).get("readback") or {}).get("exposure"))
                 self._log(f"[VISION][CAMERA][PARAMETERS] {applied}")
             self._camera_service.start_camera_stream()
             deadline = time.monotonic() + 3.0
@@ -1784,6 +1934,7 @@ class PipelineVisionService:
             volume_correction=recognition.get('volume_correction', 1.),
             interval_source=recognition.get('interval_source'),
             within_frame_size_consensus=reported.get('within_frame_size_consensus'),
+            special_case_gate=geometry.get('special_case_gate'),
         )
 
     def _process_visual_frame(self, frame, frame_id: int, measurement_time: float, *, candidates_only: bool = False):
@@ -1808,6 +1959,17 @@ class PipelineVisionService:
                 result['localization_evidence'] = geometry
                 result['candidate_processing_ms'] = (time.perf_counter() - started) * 1000
             return result
+
+    def process_recorded_frame(self, frame, *, frame_id: int, hardware_frame_id: int,
+                               capture_monotonic: float, exposure_us: float | None) -> RecognitionSnapshot:
+        """Feed recorded acquisition metadata through the production snapshot path."""
+        with self._lock:
+            self._frame_metadata[frame_id] = dict(capture_monotonic=capture_monotonic,
+                                                   hardware_frame_id=hardware_frame_id,
+                                                   exposure_us=self._valid_exposure(exposure_us))
+            while len(self._frame_metadata) > 512:
+                self._frame_metadata.pop(next(iter(self._frame_metadata)))
+        return self._snapshot_from_frame(frame, frame_id=frame_id, timestamp=capture_monotonic)
 
     def _snapshot_from_frame(
         self,
@@ -1973,6 +2135,7 @@ class PipelineVisionService:
                 capture_monotonic=float(capture_monotonic),
                 time_source="host_clock_proxy",
                 reviewed_measurement=reviewed_payload,
+                exposure_us=frame_meta.get("exposure_us"),
                 localization_evidence=(prepared_frame.get('localization_evidence') if prepared_frame else None),
             )
         # 启用新路径时，尺寸列与质量门槛由它决定：拒绝就写出空尺寸并标记为不可用，
@@ -2000,7 +2163,8 @@ class PipelineVisionService:
                             in measurement.get("equivalent_diameters_um", [])]
                 complete_flags = measurement.get('complete_plug_flags', [])
                 raw_frame_diameters = list(measured)
-                measured = [value for value, accepted in zip(measured, complete_flags) if accepted]
+                measured = (measurement.get("deblurred_equivalent_diameters_um")
+                            or [value for value, accepted in zip(measured, complete_flags) if accepted])
                 frame_diameters = measured
                 frame_avg_diameter = float(np.mean(measured)) if measured else None
                 frame_diameter_std = (float(np.std(measured)) if len(measured) > 1 else None)
@@ -2078,12 +2242,14 @@ class PipelineVisionService:
             measurement_quality_valid=quality_valid,
             measurement_quality_reason=quality_reason,
             generation_measurement=generation_measurement,
+            diameter_metrology_mode=(generation_measurement or {}).get("diameter_metrology_mode", "apparent_static_uncorrected"),
+            apparent_plug_lengths_um=(generation_measurement or {}).get("apparent_plug_lengths_um", []),
+            apparent_static_equivalent_diameters_um=(generation_measurement or {}).get("apparent_static_equivalent_diameters_um", []),
+            deblurred_equivalent_diameters_um=(generation_measurement or {}).get("deblurred_equivalent_diameters_um", []),
             pixel_to_micron=scale,
-            scale_source=(
-                "generation_channel_width"
-                if self._channel_calibration_status == "calibrated"
-                else ("calibration_file" if self._calibration_metadata else "configured_unverified")
-            ),
+            scale_source=self._snapshot_scale_source(),
+            measured_channel_width_um=(generation_measurement or {}).get("measured_channel_width_um")
+            or (None if self._channel_width_px is None else self._channel_width_px * scale),
             channel_width_um=(self._channel_width_um if self._channel_calibration_enabled else None),
             channel_width_px=self._channel_width_px,
             channel_calibration_status=self._channel_calibration_status,
@@ -2377,6 +2543,8 @@ class PipelineVisionService:
                         "capture_monotonic": capture_monotonic,
                         "hardware_frame_id": int(getattr(packet, "hardware_frame_id", 0) or 0),
                         "hardware_timestamp": float(getattr(packet, "hardware_timestamp_ticks", 0) or 0),
+                        "exposure_us": (self._valid_exposure(getattr(packet, "exposure_time_us", None))
+                                        or self._applied_exposure_us) if packet is not None else None,
                         "session_id": self._session_id,
                         "run_generation": self._run_generation,
                     }

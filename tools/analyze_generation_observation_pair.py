@@ -22,10 +22,11 @@ from tools.offline_sprint_vision import load_arms, overlay_intervals, route_sess
 
 OUTPUT = ANALYSIS / "observation_pair_50p51_20261205"
 # Bound to this acquisition. The visible dark seams run through these endpoints.
+# Historical comparison only. New blind analyses use tier1_blind_1204_unbiased.
 GEN_WALL_ENDPOINTS = (((30, 195), (598, 214)), ((30, 225), (598, 243)))
 FIXED_ARTIFACT_PX = (411, 213)
 FIXED_ARTIFACT_X_RANGE = (398, 428)
-GEN_STARTUP = {
+GEN_STARTUP = {  # Historical approximate endcaps, excluded from automatic remeasurement.
     1487: [(72., 144.), (174., 252.), (270., 352.)],
     2501: [(36., 106.), (142., 219.), (235., 318.), (447., 527.)],
 }

@@ -13,6 +13,7 @@ from backend.campaign.tier1_supervision import FaultTolerantSupervisoryGate, Tie
 from backend.campaign.tier1_theory import ISSInputs, iss_envelope
 from backend.vision.plug_geometry import motion_blur_length_um, plug_length_px_from_equivalent_diameter
 from tools.benchmark_control_tier1_sim import COHORT, SETTINGS, read, run_benchmark, scalar_stress
+from tools.control_tier1_sim_plant import IndependentPlant, PlantShape
 
 METROLOGY = Tier1Metrology(volume_correction_factor=.60, slip_ratio_kappa=1.10)
 GRID = tuple(encoded_flow(FlowPair(q, 20.)) for q in (30, 40, 50, 60))
@@ -49,6 +50,25 @@ def test_provisional_blur_adapter_uses_all_conversion_terms() -> None:
     assert metadata["physical_diameter_validated"] is False
     with pytest.raises(ValueError):
         METROLOGY.diameter_um(10., q)
+
+
+@pytest.mark.parametrize("plant_kappa", [None, 1.10])
+def test_independent_sensor_matches_metrology_unless_mismatch_is_requested(monkeypatch, plant_kappa) -> None:
+    metrology = Tier1Metrology(volume_correction_factor=.848, slip_ratio_kappa=.932)
+    flow = GRID[1]
+    shape = PlantShape("sensor-test", tuple(q.q1_ul_min for q in GRID), (65., 61., 57., 53.), "test")
+    monkeypatch.setattr(IndependentPlant, "drift_at", staticmethod(lambda _: 0.0))
+    plant = IndependentPlant(shape, flow, metrology, seed=1108, noise_scale=0., plant_kappa=plant_kappa)
+    observation = plant.observe_window()
+    applied = metrology.slip_ratio_kappa if plant_kappa is None else plant_kappa
+    physical_length = plug_length_px_from_equivalent_diameter(61., 50., 50., .848)
+    apparent = physical_length + motion_blur_length_um(flow.total, 50., 50., 80e-6, applied)
+    assert plant.last_truth_um == pytest.approx(61., abs=1e-9)
+    assert observation.median_um == pytest.approx(metrology.diameter_um(apparent, flow), abs=1e-9)
+    if plant_kappa is None:
+        assert observation.median_um == pytest.approx(61., abs=1e-9)
+    else:
+        assert observation.median_um > 61.
 
 
 @pytest.mark.parametrize("changes, reason", [
@@ -191,9 +211,10 @@ def test_frozen_three_step_simulation_holds_without_same_target_reversals() -> N
     if not COHORT.is_file():
         pytest.skip("sealed offline archive is not installed")
     shape = PRESSURE[0]
-    prior = historical_prior(read(COHORT), shape.chip)
+    frozen_v2 = Tier1Metrology(volume_correction_factor=.80, slip_ratio_kappa=1.10)
+    prior = historical_prior(read(COHORT), shape.chip, frozen_v2)
     reference = ReferenceSchedule(((0, 62.0), (190, 54.0), (380, 58.0)))
-    case = run_case(shape, prior, SEEDS[0], "proposed", reference, windows=56)
+    case = run_case(shape, prior, SEEDS[0], "proposed", reference, windows=56, metrology=frozen_v2)
     assert [step["held"] for step in case["metrics"]["stages"]] == [True, True, True]
     assert [step["restarts"] for step in case["metrics"]["stages"]] == [0, 1, 1]
     assert case["oil_remaining_ul"] >= 150.0

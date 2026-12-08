@@ -24,6 +24,7 @@ FROZEN_SPEC = ROOT / "docs/codex_task_batch1_metrology_and_live_readiness_202612
 
 
 def _blind_case(scale):
+    """Historical hand-wall result used only as the before-remeasurement comparison."""
     obs_path = PAIR / "relief_verified" / "summary.json"
     gen_path = PAIR / "generation_route1_comparison" / "summary.json"
     obs, gen = read(obs_path), read(gen_path)
@@ -220,11 +221,18 @@ def calibrate(output, scale, scale_u):
     from tools.analyze_batch1_paired_metrology import CAPTURES
     from tools.batch1_metrology_figures import render_figures
     from tools.batch1_metrology_report import write_calibration_archive
+    from tools.tier1_blind_1204_unbiased import load_unbiased_case
 
     generation, obs, cases, model_hashes = _evidence_pool(output)
     # Fit on the predeclared split and locked production chain. The blind cases
     # are read at prediction time and never enter parameter estimation.
-    cases["1204"] = _blind_case(scale)
+    blind_path = ANALYSIS / "tier1_cleanup_and_live_bridge_20261208" / "blind_1204_unbiased" / "remeasurement.json"
+    independent = load_unbiased_case(blind_path)
+    cases["1204"] = dict(flow=independent["flow"], width=independent["width_um"],
+                         d1=independent["truth"]["projected_um"],
+                         observation_frame_medians=independent["truth"]["frame_medians_um"],
+                         arms=independent["opt"], group="independent_1204",
+                         geometry_status=independent["geometry_status"])
     primary = evaluate(cases, TRAIN, HOLDOUT, uncertainty_draws=350, scale_u_rel=scale_u / scale)
     clean = ("30", "40", "50")
     s1 = evaluate(cases, clean, ("60", "70", "1204"))
@@ -234,6 +242,7 @@ def calibrate(output, scale, scale_u):
     obs_kde_sensitivity = evaluate({**cases, "60": {**cases["60"], "d1": obs["60"]["steady"]["kde_mode_um"]}},
                                    TRAIN, HOLDOUT)
     inputs = source_hashes(CAPTURES.values(), model_hashes)
+    inputs.update(hashes([blind_path, blind_path.with_name("manifest.json")]))
     report_data = dict(scale_um_per_px=scale, scale_uncertainty_um_per_px=scale_u,
                        input_inventory_sha256=json_sha256(inputs),
                        groups={k: v["group"] for k, v in cases.items()}, cases=cases,

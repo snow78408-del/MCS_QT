@@ -215,7 +215,7 @@ class YoloReviewedRecognition:
             )[0]
             boxes = output.boxes.xyxy.detach().cpu().numpy()
             confidence = output.boxes.conf.detach().cpu().numpy()
-            maps = self._correction_maps(gray, normalized)
+            maps = {} if self.parameters["variant"] == "raw" else self._correction_maps(gray, normalized)
         kept = []
         for box, score in sorted(zip(boxes, confidence), key=lambda v: -float(v[1])):
             pair = [yolo_transform.inverse_x(float(box[index])) for index in (0, 2)]
@@ -285,7 +285,7 @@ class YoloReviewedRecognition:
             ignored_ranges=[list(p) for p in ignored_ranges],
             session=self._session,
             model_calls=dict(
-                yolo=1, cnn=1, endpoint_mlp=int(self.mlp is not None), endpoint_ridge=int(self.ridge is not None)
+                yolo=1, cnn=1, endpoint_mlp=int("local_mlp" in maps), endpoint_ridge=int("local_ridge" in maps)
             ),
         )
 
@@ -391,7 +391,7 @@ class YoloReviewedRecognition:
         config = self.parameters
         if validate_object_policy(self.classifier, config):
             result = finish_object_review(gray, prepared, candidates, indices, review, config,
-                                          list(self._correction_names()))
+                                          self._correction_names(prepared))
             result['optical_error_model'] = copy.deepcopy(self.metadata.get('optical_error_model'))
             return result
         primary = [
@@ -481,7 +481,7 @@ class YoloReviewedRecognition:
             excluded=excluded,
             model_calls=calls,
             models_executed=["yolo26n", "native_context_cnn"]
-            + list(self._correction_names())
+            + self._correction_names(prepared)
             + (["dinov2_phase_extent_head"] if indices else []),
             interval_source="reviewed_yolo_primary",
             measurement_source="async_yolo_cnn_endpoint_dino",
@@ -492,12 +492,9 @@ class YoloReviewedRecognition:
             control_authorized=False,
         )
 
-    def _correction_names(self):
-        return [
-            name
-            for name, active in (("endpoint_mlp", self.mlp is not None), ("endpoint_ridge", self.ridge is not None))
-            if active
-        ]
+    @staticmethod
+    def _correction_names(prepared):
+        return [name for name in ("endpoint_mlp", "endpoint_ridge") if prepared["model_calls"].get(name)]
 
     def predict(self, gray, *, ignored_ranges=()):
         return self.review(gray, self.prepare(gray, ignored_ranges=ignored_ranges))

@@ -18,7 +18,8 @@ from tools.offline_sprint_io import (
 )
 from tools.offline_sprint_vision import archived_stages
 
-OUTPUT = ANALYSIS / "air_bubble_guard_eval_20261205"
+OUTPUT = ANALYSIS / "tier1_cleanup_and_live_bridge_20261208" / "air_bubble_auto_endcaps"
+LEGACY_OUTPUT = ANALYSIS / "air_bubble_guard_eval_20261205"
 STRESS = ANALYSIS / "regime_catalog_and_stress_20261205/stress_frames.json"
 HISTORIC = ANALYSIS / "droplet_all_history_joint_20261127"
 ANCHORS = ANALYSIS / "chapter2_raw_review_20261202/frozen_labels.json"
@@ -106,7 +107,7 @@ def paired_air_candidates(left: list, right: list) -> list[dict]:
     return sorted(cases, key=lambda item: item["interval"][0])
 
 
-def sample_pool() -> tuple[list[dict], dict[str, str]]:
+def sample_pool(*, legacy_hand_references=False, diagnostic=None) -> tuple[list[dict], dict[str, str]]:
     rows = []
     sources = hashes([STRESS, STRESS.with_name("manifest.json"), ANCHORS, BOOTSTRAP, HISTORIC / "known.json",
                       HISTORIC / "genuine_new_source/frozen_labels.json", DEFAULT_REGISTRY])
@@ -133,15 +134,46 @@ def sample_pool() -> tuple[list[dict], dict[str, str]]:
         view = rectify_channel_frame(grayscale(path), case["measurement_walls"])
         detections = paired_air_candidates(row["old"]["intervals"], row["route1"]["intervals"])
         append("A", path, view, detections, "air", [], "operator-confirmed air stage; submitted candidate union", 30)
-    for chip, references in NEW_REFERENCES.items():
+    if not legacy_hand_references:
+        from backend.vision.default_recognition import load_yolo_bundle
+        from tools.chip2_pancake_generation import native_caps
+        from tools.offline_sprint_io import evenly_spaced
+        from tools.tier1_blind_1204_unbiased import independent_walls
+
+        model, components = load_yolo_bundle(Path(read(DEFAULT_REGISTRY)["bundle"]))
+        sources.update(components)
+    for chip in (CHIP_A, CHIP_B):
         for stage in archived_stages(chip, include_air=False):
-            for (q1, index), intervals in references.items():
-                if q1 != stage.q1_label:
+            q1 = stage.q1_label
+            if q1 not in (30,40,50,60,70):
+                continue
+            if not legacy_hand_references:
+                fit_paths = [stage.frame_path(row) for row in evenly_spaced(list(stage.selected), 24)]
+                fit_paths = [p for p in fit_paths if p not in {stage.frame_path(stage.selected[i]) for i in (3,14)}]
+                try:
+                    detected = independent_walls([grayscale(path) for path in fit_paths])
+                except ValueError as exc:
+                    if diagnostic is not None:
+                        diagnostic.append(dict(chip=str(chip), flow=q1, reason=str(exc)))
                     continue
+                sources.update(hashes(fit_paths))
+            for index in (3,14):
                 path = stage.frame_path(stage.selected[index])
-                native = stage.rectify(grayscale(path))
+                raw = grayscale(path)
+                if legacy_hand_references:
+                    native = stage.rectify(raw)
+                    intervals = NEW_REFERENCES[chip][q1,index]
+                    basis = "legacy hand-read approximate endcaps"
+                else:
+                    native = rectify_channel_frame(raw, detected["effective_walls"])
+                    caps = [cap for interval in model.predict(native)["intervals"]
+                            if (cap := native_caps(native, interval)) is not None]
+                    intervals = [[edge["cuts"]["0.5"] for edge in cap["caps"]] for cap in caps]
+                    basis = "automatic centered walls and native 50% gradient endcaps"
+                    if not intervals and diagnostic is not None:
+                        diagnostic.append(dict(chip=str(chip), flow=q1, frame=str(path), reason="no resolved endcap pair"))
                 append("A" if chip == CHIP_A else "B", path, native, [dict(interval=iv) for iv in intervals],
-                       "droplet", [], "analyst raw-strip phase review, approximate endcaps", q1)
+                       "droplet", [], basis, q1)
                 sources[str(stage.geometry_path)] = digest(stage.geometry_path)
 
     groups = create_cohorts(HISTORIC, ANCHORS, BOOTSTRAP)
@@ -294,23 +326,32 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--panel-audit-scripts", type=Path)
     parser.add_argument("--figure-revision", action="store_true")
+    parser.add_argument("--legacy-hand-references", action="store_true")
+    parser.add_argument("--output", type=Path, default=OUTPUT)
     args = parser.parse_args()
     if args.figure_revision:
-        if not (OUTPUT / "manifest.json").is_file():
+        if not (LEGACY_OUTPUT / "manifest.json").is_file():
             raise FileNotFoundError("The sealed evaluation is required")
-        destination = OUTPUT / "figure_verified"
+        destination = args.output
         destination.mkdir()
-        data = OUTPUT / "candidate_features.json"
+        data = LEGACY_OUTPUT / "candidate_features.json"
         plot(read(data), destination, args.panel_audit_scripts)
-        seal(destination, code=[Path(__file__)], inputs=hashes([data, OUTPUT / "summary.json", OUTPUT / "manifest.json"]))
+        seal(destination, code=[Path(__file__)], inputs=hashes([data, LEGACY_OUTPUT / "summary.json", LEGACY_OUTPUT / "manifest.json"]))
         return
-    OUTPUT.mkdir()
+    destination = args.output
+    destination.mkdir()
     cv2.setNumThreads(1)
-    rows, sources = sample_pool()
+    from tools.offline_sprint_io import offline_models
+
+    offline_models(destination)
+    diagnostics = []
+    rows, sources = sample_pool(legacy_hand_references=args.legacy_hand_references, diagnostic=diagnostics)
     summary = evaluate(rows)
-    write(OUTPUT / "candidate_features.json", rows)
-    write(OUTPUT / "summary.json", summary)
-    plot(rows, OUTPUT, args.panel_audit_scripts)
+    write(destination / "candidate_features.json", rows)
+    write(destination / "summary.json", dict(summary, legacy_hand_references=args.legacy_hand_references,
+                                               unresolved_automatic_cases=diagnostics))
+    if args.panel_audit_scripts:
+        plot(rows, destination, args.panel_audit_scripts)
     lines = ["# 空气泡未拉伸光学特征诊断", "",
              "使用原始 DN 和同帧油相归一化。阈值开发和真滴评分按整片分离；空气阈值训练排除 Chip A。",
              "空气正例来自单一芯片。描述性同集上界和留出误杀分开报告。", "",
@@ -321,8 +362,8 @@ def main() -> None:
         cells = [f"{r['air_blocked']}/{r['air_scored']} | {r['droplet_crossfit_false_reject']}/{r['droplet_scored']}"
                  for r in values]
         lines.append(f"| {name} | {result['auc']:.3f} | {' | '.join(cells)} |")
-    (OUTPUT / "report.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
-    seal(OUTPUT, code=[Path(__file__), ROOT / "tools/offline_sprint_io.py", ROOT / "tools/offline_sprint_vision.py",
+    (destination / "report.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    seal(destination, code=[Path(__file__), ROOT / "tools/offline_sprint_io.py", ROOT / "tools/offline_sprint_vision.py",
                        ROOT / "backend/vision/rectified_roi.py"], inputs=sources)
 
 

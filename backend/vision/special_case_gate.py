@@ -528,3 +528,33 @@ def evaluate_special_case_gate(
             cat: sum(1 for d in decisions if d.category == cat) for cat in sorted(FOUR_CLASS_CATEGORIES)
         },
     }
+
+
+def generation_gate_evidence(gray, *, source_sha256, prepared=None, accepted_intervals=(), flow_direction="right_to_left"):
+    """Bind native-frame gate evidence to the same candidates and image as measurement."""
+    context = prepared or {}
+    candidates = context.get("candidates", ())
+    probability = context.get("normalized_cnn_probability")
+    if probability is not None:
+        probability = np.interp(np.arange(gray.shape[1]) * context["matrix"][0][0],
+                                np.arange(len(probability)), probability)
+    guard = evaluate_special_case_gate(gray, candidates, cnn_prob_native=probability,
+                                       ignored_ranges=context.get("ignored_ranges", ()),
+                                       config=SpecialCaseGateConfig(flow_direction=flow_direction))
+    ribbons = [r for r in guard["unclosed_ribbons"]
+               if (flow_direction != "left_to_right" and r[1] >= .92 * gray.shape[1]
+                   or flow_direction != "right_to_left" and r[0] <= .08 * gray.shape[1])]
+    sufficient = bool(guard["frame_phase_evidence"]["sufficient"])
+    # Low phase evidence can also occur in an empty duct or on a continuous jet.
+    # A collapsed intensity range is independent positive optical-fault evidence.
+    optical_fault = float(np.ptp(gray)) < 3.
+    static_artifact = any("explicit_occluded_region" in d["triggers"]
+                          and candidates[i].get("yolo_confidence", 0.) >= .75
+                          for i, d in enumerate(guard["decisions"]))
+    filament = bool(ribbons) or any(d["hard_filament_evidence"] and d["aspect_ratio"] >= 4.
+                                   for d in guard["decisions"])
+    regime = ("occluded" if optical_fault else "unbroken_filament" if filament else
+              "complete_droplet" if sufficient and len(accepted_intervals) else "undetermined")
+    return dict(regime_label=regime, optical_fault=optical_fault, static_artifact=static_artifact,
+                upstream_ribbons=ribbons, phase_sufficient=sufficient, category_counts=guard["category_counts"],
+                source_sha256=source_sha256)

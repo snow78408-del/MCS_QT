@@ -107,6 +107,10 @@ class Tier1Metrology:
                 or (self.q1_range[0] <= flow.q1_ul_min <= self.q1_range[1]
                     and math.isclose(flow.q2_ul_min, self.fixed_q2_ul_min, abs_tol=1e-6)))
 
+    def matches_exposure(self, exposure_us: object) -> bool:
+        return (type(exposure_us) in (int, float) and exposure_us > 0.
+                and math.isclose(exposure_us * 1e-6, self.exposure_s, rel_tol=.005))
+
     def diameter_um(self, apparent_um: float, flow: FlowPair) -> float:
         if not self.covers_flow(flow):
             raise ValueError("Current readback is outside the metrology calibration domain")
@@ -185,11 +189,13 @@ class FaultTolerantSupervisoryGate:
         if self._stop_required:
             return GateDecision("safe_stop_required")
         metadata = window.metrology or {}
-        if metadata.get("wall_status") != "centered":
+        if window.regime_label == "occluded" or metadata.get("optical_fault") is True:
+            state = "occlusion_hold"
+        elif metadata.get("wall_status") != "centered":
             state = "wall_evidence_blocked"
         elif metadata.get("static_artifact") is not False:
             state = "static_artifact_blocked"
-        elif window.regime_label == "occluded" or metadata.get("optical_fault") is not False:
+        elif metadata.get("optical_fault") is not False:
             state = "occlusion_hold"
         elif window.flow_readback is None:
             state = "readback_unconfirmed"

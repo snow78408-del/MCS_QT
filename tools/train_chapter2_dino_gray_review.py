@@ -24,8 +24,8 @@ from tools.train_recognition_reviewers import truncated_review_examples
 
 FIT_DAYS = ("20261026", "20261105", "20261112", "20261117")
 SELECT_DAYS = ("20261118",)
-# Candidate windows on original-backed reviewed strips, from the user's
-# 19-frame phase record and a raw-first review of the endcaps in those strips.
+# Morphology labels for connection and ROI clipping classification only.
+# These intervals must never enter endpoint regression or size calibration.
 CONTINUOUS = {2, 3, 7, 14, 15}
 CONNECTED_HEADS = {
     6: [(280, 347), (284, 353), (291, 359)],
@@ -34,6 +34,30 @@ CONNECTED_HEADS = {
     17: [(381, 454), (390, 457), (399, 467)],
 }
 ROI_TRUNCATED = {4: [(1, 67), (445, 500)]}
+
+
+def audit_classification_intervals(known, semantic):
+    from tools.chip2_pancake_generation import native_caps
+
+    result = []
+    for row in known:
+        ordinal = semantic.get(row["source_sha256"], {}).get("ordinal_1_based")
+        regions = [(pair, task) for pairs, task in ((CONNECTED_HEADS, NECK_TASK), (ROI_TRUNCATED, BODY_TASK))
+                   for pair in pairs.get(ordinal, [])]
+        if not regions:
+            continue
+        image = archive_frame(row)
+        for interval, task in regions:
+            assert task in {NECK_TASK, BODY_TASK}
+            caps = native_caps(image, interval)
+            offsets = ([edge["cuts"]["0.5"] - x for edge, x in zip(caps["caps"], interval, strict=True)]
+                       if caps is not None else None)
+            result.append(dict(source_sha256=row["source_sha256"], ordinal=ordinal, task=task,
+                               interval=interval, optical_offset_px=offsets,
+                               endpoint_regression_eligible=False, size_calibration_eligible=False))
+    resolved = [row["optical_offset_px"] for row in result if row["optical_offset_px"] is not None]
+    return dict(regions=result, total=len(result), resolved=len(resolved),
+                median_absolute_offset_px=float(np.median(np.abs(resolved))) if resolved else None)
 
 
 def evenly_spaced(rows, limit):
@@ -64,6 +88,8 @@ def labeled_batches(model, row, gray, sem):
                   for pair in CONNECTED_HEADS.get(ordinal, [])])
     pairs.extend([(pair, BODY_TASK, "visually_cropped_measurement_view")
                   for pair in ROI_TRUNCATED.get(ordinal, [])])
+    assert all(label in {NECK_TASK, BODY_TASK} for _, label, kind in pairs
+               if kind in {"assistant_localized_user_confirmed_filament", "visually_cropped_measurement_view"})
     pairs.extend(sem.get("reviewed_hard_cases", ()))
     if ordinal in CONTINUOUS:
         for center in np.linspace(65, width - 65, 6):
@@ -206,6 +232,7 @@ def main():
     cv2.setNumThreads(1)
     known = read(args.archive / "known.json")
     semantic = {r["source_sha256"]: r for r in read(args.semantic)["records"]}
+    write(args.output / "classification_interval_audit.json", audit_classification_intervals(known, semantic))
     hard_cases = add_reviewed_hard_cases(read(args.reviewed_hard_cases), known, semantic) if args.reviewed_hard_cases else []
     train_rows, select_rows = [choose_rows(known, days, semantic) for days in (FIT_DAYS, SELECT_DAYS)]
     cohorts = {

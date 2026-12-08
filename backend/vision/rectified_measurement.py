@@ -43,6 +43,7 @@ from .rectified_roi import (rectify_channel_frame, rectify_lower_outer_band,
                             wall_line_quad, wall_separation_px)
 
 SCALE_SOURCES = frozenset({
+    "calibration_file",
     "scale_bar",                  # 同一成像配置下的实物标尺，独立测量
     "channel_width_reference",    # 由“框选内通道宽度 = 已知值”反推
     "configured_optical",         # 只是配置里的光学比例，无本次测量证据
@@ -155,6 +156,8 @@ class ScaleEvidence:
     validated: bool
     reference_um: float | None = None
     detail: str = ""
+    calibration_id: str = ""
+    uncertainty_um_per_px: float | None = None
 
     @property
     def usable(self) -> bool:
@@ -173,6 +176,8 @@ class ScaleEvidence:
             "validated": self.validated,
             "reference_um": self.reference_um,
             "detail": self.detail,
+            "calibration_id": self.calibration_id,
+            "uncertainty_um_per_px": self.uncertainty_um_per_px,
             "usable": self.usable,
         }
 
@@ -303,6 +308,9 @@ class PlugMeasurement:
     equivalent_diameters_px: tuple[float, ...] = ()
     equivalent_diameters_um: tuple[float, ...] = ()
     complete_plug_flags: tuple[bool, ...] = ()
+    axial_source_px_per_view_px: float | None = None
+    diameter_metrology_mode: str = "apparent_static_uncorrected"
+    deblurred_equivalent_diameters_um: tuple[float, ...] = ()
     rectified_preview: np.ndarray | None = field(default=None, repr=False, compare=False)
     detection_trace: dict | None = field(default=None, repr=False, compare=False)
 
@@ -337,6 +345,9 @@ class PlugMeasurement:
         payload["plug_count"] = self.plug_count
         payload["complete_plug_count"] = self.complete_plug_count
         payload["has_complete_plug"] = self.has_complete_plug
+        payload["length_coordinates"] = "source_pixels"
+        payload["apparent_plug_lengths_um"] = list(self.plug_lengths_um)
+        payload["apparent_static_equivalent_diameters_um"] = list(self.equivalent_diameters_um)
         payload["detection_trace"] = self.detection_trace_summary()
         return payload
 
@@ -998,7 +1009,10 @@ def measure_generation_plugs(
     geometry = wall_line_quad(width, height, wall_lines)
     if geometry is None:
         return PlugMeasurement(valid=False, reason="wall_geometry_unusable", **base)
-    _, _, rectified_height = geometry
+    quad, rectified_width, rectified_height = geometry
+    axial_scale = float((np.linalg.norm(quad[1] - quad[0]) + np.linalg.norm(quad[2] - quad[3]))
+                        / (2. * (rectified_width - 1)))
+    base["axial_source_px_per_view_px"] = axial_scale
     separation = wall_separation_px(width, height, wall_lines)
     evidence = WallGeometryEvidence(
         lines=tuple(dict(line) for line in wall_lines),
@@ -1069,7 +1083,7 @@ def measure_generation_plugs(
     if reviewed_measurement is None:
         detected, trace = detect_rectified_generation_plugs(
             gray, detector=detector, trace=trace, outer_observation=outer_gray)
-        lengths = tuple(float(v) for v in detected.plug_lengths_px)
+        lengths = tuple(float(v) * axial_scale for v in detected.plug_lengths_px)
         flags = tuple(bool(v) for v in detected.diameter_valid)
     else:
         lengths = tuple(float(ratio * separation) for ratio in ratios)

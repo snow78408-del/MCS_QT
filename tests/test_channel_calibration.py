@@ -172,7 +172,7 @@ class ChannelCalibrationTests(unittest.TestCase):
         self.assertIsNone(result.width_px)
         self.assertNotEqual(result.reason, "ok")
 
-    def test_five_stable_startup_frames_replace_configured_scale(self) -> None:
+    def test_five_stable_startup_frames_diagnose_width_without_replacing_configured_scale(self) -> None:
         service = PipelineVisionService()
         service.set_recognition_roi(
             {
@@ -197,8 +197,8 @@ class ChannelCalibrationTests(unittest.TestCase):
             for _ in range(5):
                 service._try_channel_calibration(frame)
 
-        self.assertEqual(service._channel_calibration_status, "calibrated")
-        self.assertAlmostEqual(service._pixel_to_micron, 2.0)
+        self.assertEqual(service._channel_calibration_status, "diagnostic_only")
+        self.assertAlmostEqual(service._pixel_to_micron, 1.725)
         self.assertAlmostEqual(service._channel_width_px or 0.0, 215.0)
 
     def test_test_frame_auto_suggests_roi_and_returns_overlay(self) -> None:

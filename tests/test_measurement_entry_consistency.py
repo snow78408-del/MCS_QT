@@ -139,7 +139,8 @@ def test_production_and_detection_core_agree_on_candidates_and_thresholds():
     detect_rectified_generation_plugs(_rectified_gray(42.0), detector=detector, trace=trace_core)
 
     core_lengths = tuple(float(item[2]) for item in trace_core["selected_intervals"])
-    assert measurement.plug_lengths_px == core_lengths
+    assert measurement.to_dict()["length_coordinates"] == "source_pixels"
+    assert measurement.plug_lengths_px == pytest.approx(tuple(x * WIDTH / (WIDTH - 1) for x in core_lengths))
     assert trace_entry["selected_intervals"] == trace_core["selected_intervals"]
     assert trace_entry["minimum_length_px"] == trace_core["minimum_length_px"]
     assert trace_entry["maximum_length_px"] == trace_core["maximum_length_px"]

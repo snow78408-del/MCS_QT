@@ -293,6 +293,7 @@ def train(
     image_size: int = 112,
     reuse_cnn: bool = False,
     endpoint_search_fraction: float = 0.0,
+    approximate_weight: float = 0.,
 ) -> dict:
     if type(epochs) is not int or not 1 <= epochs <= 2000:
         raise ValueError("Positive bounded CNN training epochs required")
@@ -337,7 +338,8 @@ def train(
         seed=20261114,
         dino_input_size=image_size,
         dino_training_device=training_device,
-        annotation_policy='withhold uncertain endpoint columns and completeness labels, approximate reference weight 0.25',
+        annotation_policy='phase/extent classification keeps distinct supervision from endpoint regression',
+        approximate_endpoint_reference_weight=approximate_weight,
         hardware_operations=0,
         code_sha256={str(p): sha(p) for p in code},
         physical_size_validated=False,
@@ -363,7 +365,7 @@ def train(
         output / "dino_training.json",
         fit_dino(cases, encoder, sha(backbone / "model.safetensors"), output / "dino_head.npz"),
     )
-    train_endpoint(effective_manifest, parent_bundle, output / "endpoint")
+    train_endpoint(effective_manifest, parent_bundle, output / "endpoint", approximate_weight=approximate_weight)
     bundle = read(output / "endpoint/bundle.json")
     # A source-view adapter belongs to the old imaging profile. Fresh weights
     # learn the convention declared by their own training manifest.
