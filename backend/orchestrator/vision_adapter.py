@@ -2877,7 +2877,11 @@ class PipelineVisionService:
                                        control_batch_id=self._control_batch_id)
                 self._recognition_condition.notify_all()
                 return
-        capture_count = self._control_capture_frames if self._control_batch_active else MOTION_WINDOW_FRAMES
+        capture_count = (
+            self._control_capture_frames
+            if self._control_batch_active
+            else (1 if self._tier1_metrology is not None else MOTION_WINDOW_FRAMES)
+        )
         if len(self._capture_batch) < capture_count:
             return
         item = self._capture_batch

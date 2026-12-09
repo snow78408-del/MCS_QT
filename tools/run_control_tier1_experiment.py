@@ -19,7 +19,7 @@ from backend.campaign.chapter3_runtime import encoded_flow
 from backend.campaign.decoupled_controller import TargetAuthority
 from backend.campaign.live_gateway import ChronologicalFrameStream, LiveOrchestratorGateway, MockTSPumpPlant, ReplayFrameBenchGateway
 from backend.campaign.models import FlowPair, WindowObservation
-from backend.campaign.tier1_control import ARMS, PriorGuidedRestartMPCController
+from backend.campaign.tier1_control import ARMS, PriorGuidedRestartMPCController, Tier1Settings
 from backend.campaign.tier1_runtime import OIL_RESERVE_UL, ReferenceSchedule, run_tier1_campaign
 from backend.campaign.tier1_supervision import Tier1LivePreflight, Tier1Metrology
 from backend.pid_control.restart_response import RestartResidualModel
@@ -182,8 +182,17 @@ def _live_entry(args, parser):
     walls_check = precheck_wall_centering([raw],walls) if raw.ndim == 2 else {"status":"wall_evidence_unresolved"}
     initial = FlowPair(args.q1,args.q2)
     encoded = encoded_flow(initial)
-    hardware_and_reserve = (args.oil_ul >= OIL_RESERVE_UL + encoded.q1_ul_min * 10./60.
-                            and args.water_ul >= encoded.q2_ul_min * 10./60.
+    period_s = float(args.period_s)
+    response_wait_s = float(args.response_wait_s)
+    poll_interval_s = float(args.poll_interval_s)
+    settings = Tier1Settings.fast_live(
+        period_s=period_s,
+        response_wait_s=response_wait_s,
+        tolerance_um=float(args.tolerance_um),
+        immediate_nominal=not args.no_fast_nominal,
+    )
+    hardware_and_reserve = (args.oil_ul >= OIL_RESERVE_UL + encoded.q1_ul_min * period_s / 60.
+                            and args.water_ul >= encoded.q2_ul_min * period_s / 60.
                             and candidate.covers_flow(initial) and candidate.covers_flow(encoded))
     optical_verified = (type(factor) in (float,int) and candidate.scale_um_per_px is not None
                         and abs(factor / candidate.scale_um_per_px - 1.) <= .005
@@ -196,6 +205,11 @@ def _live_entry(args, parser):
                   acceptance_status=candidate.acceptance_status,
                   physical_diameter_validated=candidate.physical_diameter_validated,
                   allow_in_chip_calibrated_live=allow_in_chip,
+                  control_period_s=settings.period_s,
+                  response_wait_s=settings.response_wait_s,
+                  horizon_windows=settings.horizon_windows,
+                  poll_interval_s=poll_interval_s,
+                  immediate_nominal_on_target_change=settings.immediate_nominal_on_target_change,
                   schedule=list(schedule.steps),
                   recommended_camera_parameters=HIKROBOT_TIER1_GENERATION_PARAMETERS,
                   sources={str(path):digest(path) for path in (args.wall_frame,args.wall_metadata,args.wall_geometry,
@@ -218,7 +232,7 @@ def _live_entry(args, parser):
     prior = _prior(args.chip_id,candidate,support)
     controller = PriorGuidedRestartMPCController(grid_flows=support, authority=authority, prior=prior,
                                                 restart_model=RestartResidualModel(2.,12.,rebound_amplitude_um=-1.2),
-                                                metrology=candidate,arm=args.arm)
+                                                metrology=candidate,settings=settings,arm=args.arm)
     gates = Tier1LivePreflight(True,True,True,True,True)
     orchestrator = OrchestratorService()
     orchestrator.configure_tier1_metrology(candidate)
@@ -258,7 +272,10 @@ def _live_entry(args, parser):
             allow_in_chip_bias_observed=allow_in_chip,
         )
         gateway = LiveOrchestratorGateway(orchestrator,initial_oil_ul=args.oil_ul,initial_water_ul=args.water_ul,
-                                          flow_executor=orchestrator.execute_external_tier1,tier1_metrology=candidate,
+                                          flow_executor=orchestrator.execute_external_tier1,
+                                          window_duration_s=settings.period_s,
+                                          poll_interval_s=poll_interval_s,
+                                          tier1_metrology=candidate,
                                           tier1_live_preflight=gates)
         result = run_tier1_campaign(gateway,controller,schedule,
                                     chip_id=args.chip_id,windows=args.windows,mode="live",
@@ -309,7 +326,17 @@ def main() -> int:
     parser.add_argument("--schedule", type=str, default=None,
                         help="Multi-step reference schedule 't0:d0,t1:d1,...' (seconds:micrometres)")
     parser.add_argument("--windows",type=int,default=12)
-    parser.add_argument("--baseline-attempts",type=int,default=6)
+    parser.add_argument("--period-s",type=float,default=3.0,
+                        help="Live control/observation window period in seconds (default 3.0)")
+    parser.add_argument("--response-wait-s",type=float,default=12.0,
+                        help="Live post-restart transient hold in seconds (default 12.0)")
+    parser.add_argument("--poll-interval-s",type=float,default=0.25,
+                        help="Live gateway snapshot polling interval in seconds (default 0.25)")
+    parser.add_argument("--tolerance-um",type=float,default=1.0,
+                        help="Live tracking deadband tolerance in micrometres (default 1.0)")
+    parser.add_argument("--no-fast-nominal",action="store_true",
+                        help="Disable immediate single-window nominal feedforward on target change")
+    parser.add_argument("--baseline-attempts",type=int,default=10)
     parser.add_argument("--raw-frame-interval-s",type=float,default=2.0)
     parser.add_argument("--no-save-raw-frames",action="store_true")
     parser.add_argument("--confirmed-band",type=float,nargs=2)

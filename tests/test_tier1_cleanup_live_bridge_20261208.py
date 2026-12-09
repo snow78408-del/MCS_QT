@@ -12,7 +12,7 @@ from backend.campaign.chapter3_runtime import encoded_flow
 from backend.campaign.decoupled_controller import TargetAuthority
 from backend.campaign.live_gateway import tier1_frame_diameters
 from backend.campaign.models import FlowPair, PumpTransactionRecord, WindowObservation
-from backend.campaign.tier1_control import HistoricalPrior, PriorGuidedRestartMPCController
+from backend.campaign.tier1_control import HistoricalPrior, PriorGuidedRestartMPCController, Tier1Settings
 from backend.campaign.tier1_runtime import ReferenceSchedule, run_tier1_campaign
 from backend.campaign.tier1_supervision import Tier1Metrology
 from backend.orchestrator.models import PumpRuntimeState, SystemConfig
@@ -29,6 +29,7 @@ from backend.vision.recognition_preprocess import endpoint_reference_weight
 from backend.vision.special_case_gate import generation_gate_evidence
 from tools.analyze_chip2_pancake_metrology import OUTPUT as CHIP2, capture
 from tools.capture_tier1_live_walls import qualify_and_write_live_walls
+from tools.control_tier1_sim_plant import IndependentPlant, PlantShape
 from tools.offline_sprint_io import DEFAULT_REGISTRY, grayscale, read
 from tools.run_control_tier1_experiment import RawFrameArchiver, parse_reference_schedule
 from tools.tier1_real_adapter_drill import run_drill
@@ -389,5 +390,82 @@ def test_capture_tier1_live_walls_offline_produces_preflight_artifacts(tmp_path)
         assert target.is_file()
         assert hashlib.sha256(target.read_bytes()).hexdigest()
     assert read(Path(summary["walls_file"]))["status"] == "centered"
+
+
+def test_vision_adapter_uses_single_frame_batch_in_tier1_mode():
+    frame = np.zeros((32, 64), dtype=np.uint8)
+
+    default_adapter = PipelineVisionService(recognition_backend="legacy")
+    default_adapter._submit_processing_frame(1, 1.0, frame)
+    assert default_adapter._frame_queue.qsize() == 0
+
+    tier1_adapter = PipelineVisionService(recognition_backend="legacy")
+    tier1_adapter.set_tier1_metrology(Tier1Metrology(scale_um_per_px=1.624667))
+    tier1_adapter._submit_processing_frame(1, 1.0, frame)
+    assert tier1_adapter._frame_queue.qsize() == 1
+    queued = tier1_adapter._frame_queue.get_nowait()
+    assert len(queued) == 1 and queued[0][0] == 1
+
+
+def test_fast_3s_live_mode_accelerates_tracking_without_losing_accuracy_or_occlusion_safety():
+    metrology = Tier1Metrology(
+        volume_correction_factor=0.84787,
+        slip_ratio_kappa=0.93245,
+        exposure_s=80e-6,
+        scale_um_per_px=1.624666518,
+        q1_range=(30.0, 60.0),
+        fixed_q2_ul_min=20.0,
+    )
+    grid = tuple(encoded_flow(FlowPair(q, 20.0)) for q in range(30, 61, 2))
+    initial = encoded_flow(FlowPair(50.0, 20.0))
+    authority = TargetAuthority((56.0, 68.0), tuple((f, (56.0, 68.0)) for f in grid))
+    prior = HistoricalPrior(
+        -13.5, 3.0, (0.95,) * len(grid),
+        tuple(66.3 - 0.29 * (f.q1_ul_min - 30.0) for f in grid),
+        slope_unit="diameter_um_per_log_flow_ratio",
+    )
+    shape = PlantShape(
+        "chip2_biased_test",
+        (30.0, 40.0, 50.0, 60.0),
+        (66.34, 62.77, 59.39, 57.68),
+        "chip2_g1_m2_plus_offset",
+        offset_um=1.6,
+        curvature_um=0.8,
+    )
+    schedule = ReferenceSchedule(((0.0, 64.0), (180.0, 60.5)))
+
+    def run_for(settings: Tier1Settings, windows: int):
+        plant = IndependentPlant(shape, initial, metrology, seed=20261209, event="occlusion",
+                                 window_period_s=settings.period_s)
+        controller = PriorGuidedRestartMPCController(
+            grid_flows=grid, authority=authority, prior=prior,
+            restart_model=RestartResidualModel(2.0, 12.0, rebound_amplitude_um=-1.2),
+            metrology=metrology, settings=settings, arm="proposed",
+        )
+        return run_tier1_campaign(plant, controller, schedule, chip_id="fast-test", windows=windows, mode="simulation")
+
+    slow = run_for(Tier1Settings(), 30)  # 300 s at 10 s/window
+    fast_settings = Tier1Settings.fast_live(period_s=3.0, response_wait_s=12.0)
+    assert fast_settings.horizon_windows == 20
+    assert fast_settings.immediate_nominal_on_target_change is True
+    fast = run_for(fast_settings, 100)  # 300 s at 3 s/window
+
+    assert slow["status"] == "completed" and fast["status"] == "completed"
+    # Fast mode dispatches the first nominal feedforward action on the first 3 s window, far ahead of 10 s mode.
+    slow_first_tx_s = slow["transitions"][0]["stop_started_s"] - slow["baseline"][-1]["window"]["source_end_s"]
+    fast_first_tx_s = fast["transitions"][0]["stop_started_s"] - fast["baseline"][-1]["window"]["source_end_s"]
+    assert fast_first_tx_s <= 6.0 and slow_first_tx_s >= 18.0
+
+    # Zero pump actions during the [120, 140) s occlusion window in fast mode, and full recovery afterward.
+    occl_rows = [r for r in fast["trace"] if r["plant_event"] == "occlusion"]
+    assert len(occl_rows) >= 6
+    assert all(r["transaction_id"] is None and r["decision"]["gate"] == "occlusion_hold" for r in occl_rows)
+
+    # Steady accuracy on the tail of step 2 stays well inside 1.0 um without excess restarts.
+    tail = [r for r in fast["trace"][-12:] if r["true_diameter_um"] is not None]
+    tail_mae = float(np.mean([abs(r["true_diameter_um"] - r["target_um"]) for r in tail]))
+    assert tail_mae <= 0.85
+    assert fast["confirmed_restarts"] <= 4
+
 
 

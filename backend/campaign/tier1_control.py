@@ -49,9 +49,39 @@ class Tier1Settings:
     tracking_weight: float = 1.0
     terminal_weight: float = 2.0
     uncertainty_weight: float = .04
+    immediate_nominal_on_target_change: bool = False
+
+    @classmethod
+    def fast_live(
+        cls,
+        *,
+        period_s: float = 3.0,
+        response_wait_s: float = 12.0,
+        horizon_s: float = 60.0,
+        tolerance_um: float = 1.0,
+        immediate_nominal: bool = True,
+    ) -> Tier1Settings:
+        """Short-period live settings preserving the 60 s physical MPC horizon."""
+        if not (math.isfinite(period_s) and period_s >= 1.5
+                and math.isfinite(response_wait_s) and response_wait_s >= 8.0
+                and math.isfinite(horizon_s) and horizon_s >= 30.0):
+            raise ValueError("fast_live requires period_s >= 1.5, response_wait_s >= 8.0, horizon_s >= 30.0")
+        horizon_windows = max(6, int(round(horizon_s / period_s)))
+        return cls(
+            period_s=float(period_s),
+            response_wait_s=float(response_wait_s),
+            horizon_windows=horizon_windows,
+            tolerance_um=float(tolerance_um),
+            immediate_nominal_on_target_change=bool(immediate_nominal),
+        )
 
     def __post_init__(self) -> None:
-        numbers = tuple(v for v in asdict(self).values() if isinstance(v, (float, int))) + self.gain_bounds
+        if type(self.immediate_nominal_on_target_change) is not bool:
+            raise ValueError("immediate_nominal_on_target_change must be boolean")
+        numbers = tuple(
+            v for k, v in asdict(self).items()
+            if k != "immediate_nominal_on_target_change" and isinstance(v, (float, int))
+        ) + self.gain_bounds
         if not all(math.isfinite(x) for x in numbers):
             raise ValueError("Finite controller settings required")
         if (min(self.period_s, self.response_wait_s, self.transaction_s, self.response_tau_s,
@@ -235,6 +265,7 @@ class PriorGuidedRestartMPCController:
         self._last_key: tuple[int, int] | None = None
         self._last_window_end = -math.inf
         self._error_sign = self._error_windows = 0
+        self._nominal_step_pending = False
         self._target = None
         self._exploring = False
         self._last_readback: FlowPair | None = None
@@ -257,9 +288,11 @@ class PriorGuidedRestartMPCController:
                 or not any(l <= target_um <= h for _, (l, h) in self.authority.safe_support)):
             self._target = None
             self._error_windows = self._error_sign = 0
+            self._nominal_step_pending = False
             return "out_of_domain_rejected"
         if self._target != target_um:
             self._error_windows = self._error_sign = 0
+            self._nominal_step_pending = bool(self.settings.immediate_nominal_on_target_change)
             if self._pi is not None:
                 self._pi.set_target(target_um)
         self._target = target_um
@@ -420,15 +453,18 @@ class PriorGuidedRestartMPCController:
         sign = 1 if error > s.tolerance_um else -1 if error < -s.tolerance_um else 0
         self._error_windows = self._error_windows + 1 if sign and sign == self._error_sign else int(bool(sign))
         self._error_sign = sign
-        persistence = s.persistent_windows if self._use_restart else 1
+        immediate_nominal = bool(self._nominal_step_pending and self._use_restart)
+        persistence = 1 if immediate_nominal else (s.persistent_windows if self._use_restart else 1)
         if sign == 0:
+            self._nominal_step_pending = False
             return ControllerAction("hold", reason="within_target_band", predicted_diameter_um=steady)
         if self._error_windows < persistence:
             return ControllerAction("hold", reason="persistent_deviation_not_confirmed")
         # An in-band steady forecast and a still-progressing measurement are evidence to wait.
-        if (self._use_restart and abs(steady - self._target) <= s.tolerance_um
+        if (not immediate_nominal and self._use_restart and abs(steady - self._target) <= s.tolerance_um
                 and progress < s.observer_settled_fraction):
             return ControllerAction("hold", reason="predicted_hold_recovering", predicted_diameter_um=steady)
+        self._nominal_step_pending = False
         flow, prediction = self._plan(current, observation.source_end_s, measured, committed, self._target)
         return self._action(current, flow, prediction, bool(committed), "quantized_horizon")
 

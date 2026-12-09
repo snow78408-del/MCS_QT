@@ -30,12 +30,15 @@ class IndependentPlant:
     def __init__(self, shape: PlantShape, initial: FlowPair, metrology: Tier1Metrology, *,
                  seed: int, event: str = "none", amplitude_scale: float = 1.0,
                  time_scale: float = 1.0, noise_scale: float = 1.0,
-                 plant_kappa: float | None = None) -> None:
+                 plant_kappa: float | None = None, window_period_s: float = 10.0) -> None:
         self.shape, self._flow, self._anchor = shape, initial, initial
         self.metrology = metrology
         self.plant_kappa = metrology.slip_ratio_kappa if plant_kappa is None else plant_kappa
         if not math.isfinite(self.plant_kappa) or self.plant_kappa <= 0.0:
             raise ValueError("Simulated sensor kappa must be finite and positive")
+        if not math.isfinite(window_period_s) or window_period_s <= 0.0:
+            raise ValueError("Simulated window period must be finite and positive")
+        self._window_period_s = float(window_period_s)
         self._event = event
         self._scale_a, self._scale_t, self._noise_scale = amplitude_scale, time_scale, noise_scale
         self._curve = PchipInterpolator(shape.q1, shape.diameter_um, extrapolate=False)
@@ -114,18 +117,24 @@ class IndependentPlant:
         start = self._time
         self._window += 1
         samples, pulses = [], []
-        for _ in range(20):
-            self._advance(.5, self._flow)
+        substeps = max(4, int(round(self._window_period_s / 0.5)))
+        dt = self._window_period_s / substeps
+        for _ in range(substeps):
+            self._advance(dt, self._flow)
             if self._time >= self._pending_until:
                 self._response_flow = self._flow
             equilibrium = self.equilibrium(self._response_flow) + self.drift_at(self._time)
             delta = equilibrium - self._bulk
             tau = 17.0 + (3.0 if delta > 0 else 0.0) + 1.6 * abs(delta)
-            self._bulk += -math.expm1(-.5 / tau) * delta
+            self._bulk += -math.expm1(-dt / tau) * delta
             pulse = self._pulse()
             pulses.append(pulse)
             samples.append(self._bulk + pulse)
-        occlusion = self._event == "occlusion" and self._window in (13, 14)
+        occlusion = self._event == "occlusion" and (
+            self._window in (13, 14)
+            if math.isclose(self._window_period_s, 10.0, abs_tol=1e-6)
+            else 120.0 <= start < 140.0
+        )
         transient = self._event == "transient_filament" and self._epoch == 1 and 0 <= start - self._last_run < 10.0
         if (self._event == "persistent_filament" and self._window >= 6 and start >= self._last_run + 20.0
                 and 0 < abs(self._flow.q1_ul_min - self._anchor.q1_ul_min) <= 22.0):
