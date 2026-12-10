@@ -620,6 +620,11 @@ class ReplayFrameBenchGateway:
         )
 
 
+def _upstream_ribbon_reach(guard: dict) -> float | None:
+    reach = guard.get("upstream_ribbon_reach")
+    return float(reach) if type(reach) in (int, float) and 0 <= reach <= 1 else None
+
+
 class LiveOrchestratorGateway:
     """Production BenchGateway adapter delegating exclusively to orchestrator public APIs.
 
@@ -642,6 +647,12 @@ class LiveOrchestratorGateway:
         wall_status_provider: Callable[[], str] | None = None,
         special_case_checker: Callable[[Any], dict[str, Any]] | None = None,
         tier1_live_preflight: Tier1LivePreflight | None = None,
+        fresh_frame_coverage: bool = False,
+        min_fresh_frames: int = 5,
+        min_fresh_span_s: float = 1.5,
+        max_fresh_gap_s: float = 0.8,
+        min_fresh_valid_ratio: float = 0.9,
+        min_upstream_ribbon_reach: float | None = None,
     ) -> None:
         self._orch = orchestrator
         self._flow_executor = flow_executor
@@ -654,6 +665,19 @@ class LiveOrchestratorGateway:
             for value in (self._window_duration_s, self._poll_interval_s, self._oil_ul, self._water_ul)
         ):
             raise ValueError("Positive window times and available oil and water volumes are required")
+        if (type(min_fresh_frames) is not int or min_fresh_frames < 1
+                or not math.isfinite(min_fresh_span_s) or min_fresh_span_s < 0
+                or not math.isfinite(max_fresh_gap_s) or max_fresh_gap_s <= 0
+                or not 0 < min_fresh_valid_ratio <= 1):
+            raise ValueError("Invalid fresh recognition coverage limits")
+        if min_upstream_ribbon_reach is not None and not 0 <= min_upstream_ribbon_reach <= 1:
+            raise ValueError("Upstream ribbon reach threshold must be between zero and one")
+        self._fresh_frame_coverage = fresh_frame_coverage
+        self._min_fresh_frames = min_fresh_frames
+        self._min_fresh_span_s = min_fresh_span_s
+        self._max_fresh_gap_s = max_fresh_gap_s
+        self._min_fresh_valid_ratio = min_fresh_valid_ratio
+        self._min_upstream_ribbon_reach = min_upstream_ribbon_reach
         self._clock = clock_fn
         self._sleep = sleep_fn
         self._epoch_id = 0
@@ -769,7 +793,13 @@ class LiveOrchestratorGateway:
                  == (rec.frame_id, rec.capture_monotonic))
         metrology = self._tier1_metrology
         lengths = []
+        reach = _upstream_ribbon_reach(guard)
+        if self._min_upstream_ribbon_reach is not None and (
+            guard.get("regime_label") == "unbroken_filament" or guard.get("unbroken_filament") is True
+        ) and (reach is None or reach < self._min_upstream_ribbon_reach):
+            guard = dict(guard, regime_label="undetermined", unbroken_filament=False, subthreshold_filament=True)
         if (wall == "centered" and guard.get("regime_label") == "complete_droplet"
+                and not guard.get("subthreshold_filament") and guard.get("unbroken_filament") is not True
                 and guard.get("phase_sufficient") is True and measurement.get("length_coordinates") == "source_pixels"
                 and guard.get("static_artifact") is False and guard.get("optical_fault") is False
                 and bound and measurement.get("valid") is True and rec.measurement_quality_valid
@@ -791,8 +821,11 @@ class LiveOrchestratorGateway:
         frame_sources = []
         source_keys = []
         frame_latency = []
+        fresh_stamps: dict[float, None] = {}
         aggregate_ns = 0
         filament_frames = 0
+        subthreshold_filament_frames = 0
+        maximum_ribbon_reach = None
         static_artifact = optical_fault = evidence_missing = False
         while self._clock() < deadline:
             expected_frames += 1
@@ -817,6 +850,10 @@ class LiveOrchestratorGateway:
                         started_ns = time.perf_counter_ns()
                         wall, guard, diameters, identity = self._tier1_frame(rec, cur)
                         wall_statuses.add(wall)
+                        reach = _upstream_ribbon_reach(guard)
+                        if reach is not None and (maximum_ribbon_reach is None or reach > maximum_ribbon_reach):
+                            maximum_ribbon_reach = reach
+                        subthreshold_filament_frames += int(guard.get("subthreshold_filament") is True)
                         static_artifact |= guard.get("static_artifact") is True
                         optical_fault |= guard.get("optical_fault") is True or guard.get("regime_label") == "occluded"
                         filament_frames += int(guard.get("regime_label") == "unbroken_filament"
@@ -828,7 +865,10 @@ class LiveOrchestratorGateway:
                                              or not isinstance(guard.get("category_counts"), dict)
                                              or not isinstance(guard.get("upstream_ribbons"), (list, tuple))
                                              or not guard.get("source_sha256")
-                                             or not tier1.matches_exposure(measurement.get("exposure_us")))
+                                             or not tier1.matches_exposure(measurement.get("exposure_us"))
+                                             or (self._fresh_frame_coverage and (
+                                                 identity.get("frame_id"), identity.get("capture_monotonic")
+                                             ) != (rec.frame_id, rec.capture_monotonic)))
                         source_id = f"{rec.session_id}/{rec.run_generation}/{rec.frame_id}"
                         frame_sources.append(str(guard.get("source_sha256") or source_id))
                         source_keys.append(dict(session_id=rec.session_id, run_generation=rec.run_generation,
@@ -837,8 +877,9 @@ class LiveOrchestratorGateway:
                         completed_s = getattr(rec, "processing_completed_monotonic", 0.)
                         if math.isfinite(completed_s) and completed_s >= rec.capture_monotonic:
                             frame_latency.append(1000 * (completed_s - rec.capture_monotonic))
-                        if diameters:
+                        if diameters and (not self._fresh_frame_coverage or rec.capture_monotonic not in fresh_stamps):
                             samples.append(float(median(diameters)))
+                        fresh_stamps[rec.capture_monotonic] = None
                         aggregate_ns += time.perf_counter_ns() - started_ns
                     elif eligible and tier1 is None and (
                         rec.measurement_quality_valid and rec.avg_diameter is not None
@@ -849,15 +890,26 @@ class LiveOrchestratorGateway:
         t_end = self._clock()
         started_ns = time.perf_counter_ns()
         self._deduct_reserve(cur.q1_ul_min, cur.q2_ul_min)
-        if not flow_unchanged:
-            samples.clear()
         wall_status = ("centered" if wall_statuses == {"centered"} else
                        next(iter(wall_statuses)) if len(wall_statuses) == 1 else "wall_evidence_unresolved")
-        if tier1 is not None and (wall_status != "centered" or static_artifact or optical_fault
-                                  or evidence_missing or filament_frames):
+        safe_evidence = (wall_status == "centered" and not static_artifact and not optical_fault
+                         and not evidence_missing and filament_frames == 0 and flow_unchanged)
+        if not flow_unchanged or (tier1 is not None and not safe_evidence):
             samples.clear()
         valid_frames = len(samples)
+        poll_slots = expected_frames
         accepted = expected_frames > 0 and valid_frames / expected_frames >= 0.6
+        coverage_basis = "poll_slots"
+        if tier1 is not None and self._fresh_frame_coverage:
+            stamps = list(fresh_stamps)
+            accepted = (safe_evidence and len(stamps) >= self._min_fresh_frames
+                        and stamps[-1] - stamps[0] >= self._min_fresh_span_s - 1e-8
+                        and all(0 < right - left <= self._max_fresh_gap_s + 1e-8
+                                for left, right in zip(stamps, stamps[1:]))
+                        and valid_frames / len(stamps) >= self._min_fresh_valid_ratio)
+            if accepted:
+                expected_frames = len(stamps)
+                coverage_basis = "fresh_recognition_frames"
         mean_val = float(np.mean(samples)) if samples else None
         med_val = float(median(samples)) if samples else None
         cv_val = (float(np.std(samples) / mean_val * 100.0) if (samples and mean_val and mean_val > 0.0) else None)
@@ -870,6 +922,11 @@ class LiveOrchestratorGateway:
                                        optical_fault=optical_fault, source_frames=tuple(frame_sources))
             metrology.update(frame_sources=source_keys, gate_evidence_missing=evidence_missing,
                              readback_in_calibration_domain=tier1.covers_flow(cur), coherent_readback=flow_unchanged)
+            if self._fresh_frame_coverage:
+                metrology.update(poll_slots=poll_slots, fresh_frames=len(fresh_stamps), coverage_basis=coverage_basis)
+            metrology.update(ribbon_reach_threshold=self._min_upstream_ribbon_reach,
+                             maximum_ribbon_reach=maximum_ribbon_reach,
+                             subthreshold_or_unlocated_filament_frames=subthreshold_filament_frames)
             latency_ms = dict(capture_to_recognition_ms=frame_latency,
                               window_aggregate_ms=(aggregate_ns + time.perf_counter_ns() - started_ns) / 1e6)
         return WindowObservation(

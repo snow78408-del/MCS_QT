@@ -1,0 +1,219 @@
+from __future__ import annotations
+
+import json
+import math
+import sys
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import numpy as np
+import pytest
+
+from backend.campaign.live_gateway import MockTSPumpPlant
+from backend.campaign.models import FlowPair, WindowObservation
+from backend.campaign.protocols import ControllerAction
+from backend.campaign.tier1_control import Tier1Settings
+from backend.campaign.tier1_runtime import ReferenceSchedule, run_tier1_campaign
+from backend.campaign.tier1_supervision import Tier1Metrology
+from backend.orchestrator import service
+from backend.vision import rectified_measurement
+from tools import run_control_tier1_experiment as runner
+
+
+@pytest.fixture
+def live_mock(monkeypatch, tmp_path):
+    input_files = {
+        "calibration": {}, "optical-calibration": dict(schema_version=1, pixel_to_micron=1.6,
+            calibration_id="offline", created_at="2026-12-11T00:00:00Z", magnification="4x", view_id="mock",
+            uncertainty_um_per_px=.003, calibration_image_sha256="a" * 64),
+        "wall-geometry": [{}, {}], "wall-frame": {}, "wall-metadata": {"camera": {"exposure_us": 80.}},
+    }
+    output = tmp_path / "result.json"
+    arguments = ["tier1", "--mode", "live", "--output", str(output), "--chip-id", "test-chip",
+                 "--pump-port", "mock", "--camera", "mock", "--camera-backend", "mock",
+                 "--oil-ul", "1000", "--water-ul", "1000", "--confirmed-band", "54", "64",
+                 "--safe-q1", "40", "50", "60", "--confirm-live-hardware", "--confirm-raw-review",
+                 "--confirm-stop-path", "--max-elapsed-s", "240"]
+    for flag, value in input_files.items():
+        path = tmp_path / f"{flag}.json"
+        path.write_text(json.dumps(value), encoding="utf-8")
+        arguments.extend([f"--{flag}", str(path)])
+    monkeypatch.setattr(sys, "argv", arguments)
+    metrology = Tier1Metrology(physical_diameter_validated=True, acceptance_status="accepted", scale_um_per_px=1.6,
+                              q1_range=(30., 60.), fixed_q2_ul_min=20.)
+    monkeypatch.setattr(runner.Tier1Metrology, "from_calibration_file", lambda *a, **kw: metrology)
+    monkeypatch.setattr(runner, "grayscale", lambda _: np.zeros((20, 20)))
+    monkeypatch.setattr(rectified_measurement, "precheck_wall_centering", lambda *a: {"status": "centered"})
+    orchestrator = Mock()
+    orchestrator.vision_service.tier1_camera_preflight.return_value = {"wall_status": "centered", "exposure_us": 80.}
+    orchestrator.get_shutdown_status.return_value = {"ready": True, "reasons": []}
+    monkeypatch.setattr(service, "OrchestratorService", Mock(return_value=orchestrator))
+    monkeypatch.setattr(runner, "_prior", Mock())
+    monkeypatch.setattr(runner, "PriorGuidedRestartMPCController", Mock())
+    monkeypatch.setattr(runner, "LiveOrchestratorGateway", Mock())
+    archiver = Mock()
+    archiver.stop.return_value = {"saved_frames": 2}
+    monkeypatch.setattr(runner, "RawFrameArchiver", Mock(return_value=archiver))
+    campaign = Mock(return_value={"status": "completed", "stop": {"verified": True}, "trace": ["archived"]})
+    monkeypatch.setattr(runner, "run_tier1_campaign", campaign)
+
+    def invoke():
+        code = runner.main()
+        data = json.loads(output.read_text(encoding="utf-8"))
+        assert len(data["sources"]) == 5 and data["live_window_settings"]["fresh_frame_coverage"]
+        assert data["live_baseline_settings"]["steady_baseline_windows"] == 5
+        return code, data
+
+    return SimpleNamespace(orchestrator=orchestrator, campaign=campaign, archiver=archiver, invoke=invoke)
+
+
+def test_live_camera_timeout_releases_vision_without_pump_io(live_mock, monkeypatch):
+    clock = iter((0., .5, 5.1))
+    monkeypatch.setattr(runner, "time", SimpleNamespace(monotonic=lambda: next(clock), sleep=lambda _: None))
+    orch = live_mock.orchestrator
+    orch.vision_service.tier1_camera_preflight.return_value["exposure_us"] = 160.
+    code, result = live_mock.invoke()
+    assert code == 2 and result["status"] == "startup_or_runtime_error"
+    assert result["lifecycle_stage"] == "video_prepared" and result["failed_stage"] == "camera_verified"
+    assert result["startup_error"] == {"type": "RuntimeError",
+                                       "message": "Actual camera wall or 80 µs exposure could not be verified"}
+    assert not result["pump_may_have_started"] and not result["system_initialized"]
+    assert result["stop_verified"] is None and result["stop_error"] is None
+    orch.vision_adapter.stop.assert_called_once()
+    orch.initialize_system.assert_not_called()
+    orch.stop.assert_not_called()
+    orch.pump_service.disconnect.assert_not_called()
+    orch.get_shutdown_status.assert_not_called()
+
+
+def test_live_init_readback_failure_verifies_stop_and_preserves_error(live_mock):
+    orch = live_mock.orchestrator
+    orch.initialize_system.side_effect = OSError("initial flow readback failed")
+    code, result = live_mock.invoke()
+    assert code == 2 and result["status"] == "startup_or_runtime_error"
+    assert result["lifecycle_stage"] == "camera_verified" and result["failed_stage"] == "system_initialized"
+    assert result["startup_error"] == {"type": "OSError", "message": "initial flow readback failed"}
+    assert result["pump_may_have_started"] and not result["system_initialized"] and result["stop_verified"]
+    orch.start_external_tier1.assert_not_called()
+    orch.stop.assert_called_once()
+    orch.pump_service.disconnect.assert_called_once()
+
+
+@pytest.mark.parametrize("stop_ready", [True, False])
+def test_live_running_failure_persists_both_primary_and_shutdown_results(live_mock, stop_ready):
+    orch = live_mock.orchestrator
+    orch.get_shutdown_status.return_value = {"ready": stop_ready, "reasons": ["pump channels not verified"]}
+    live_mock.campaign.side_effect = ConnectionError("lost running readback")
+    code, result = live_mock.invoke()
+    assert code == 2 and result["status"] == "startup_or_runtime_error"
+    assert result["lifecycle_stage"] == result["failed_stage"] == "campaign_running"
+    assert result["startup_error"] == {"type": "ConnectionError", "message": "lost running readback"}
+    assert result["pump_may_have_started"] and result["system_initialized"]
+    assert result["stop_verified"] is stop_ready
+    assert result["stop_error"] == (None if stop_ready else "pump channels not verified")
+    assert result["raw_frame_archive"] == {"saved_frames": 2}
+    orch.stop.assert_called_once()
+    orch.pump_service.disconnect.assert_called_once()
+    live_mock.archiver.stop.assert_called_once()
+
+
+def test_live_success_persists_cutoff_settings_and_verified_campaign_stop(live_mock):
+    code, result = live_mock.invoke()
+    assert code == 0 and result["lifecycle_stage"] == "completed"
+    assert result["startup_error"] is None and result["stop_verified"] and result["trace"] == ["archived"]
+    assert result["max_elapsed_s"] == live_mock.campaign.call_args.kwargs["max_elapsed_s"] == 240.
+    live_mock.orchestrator.stop.assert_not_called()
+    live_mock.orchestrator.pump_service.disconnect.assert_called_once()
+
+
+def test_preflight_only_records_cutoff_before_constructing_orchestrator(live_mock, monkeypatch):
+    monkeypatch.setattr(sys, "argv", [*sys.argv, "--preflight-only"])
+    code, result = live_mock.invoke()
+    assert code == 0 and result["ready_for_hardware"] and result["max_elapsed_s"] == 240.
+    service.OrchestratorService.assert_not_called()
+
+
+def test_invalid_cli_elapsed_limit_gets_a_receipt_before_video(live_mock, monkeypatch):
+    argv = list(sys.argv)
+    argv[argv.index("--max-elapsed-s") + 1] = "nan"
+    monkeypatch.setattr(sys, "argv", argv)
+    code, result = live_mock.invoke()
+    assert code == 2 and result["failed_stage"] == "preflight"
+    assert "--max-elapsed-s" in result["startup_error"]["message"]
+    service.OrchestratorService.assert_not_called()
+
+
+class TimedMockBench:
+    """Place sampled windows on a common 3 s clock after mock pump transactions."""
+
+    def __init__(self):
+        self.pump = MockTSPumpPlant(initial_flow=FlowPair(50., 20.))
+        self.window_index = 0
+
+    def current_flow(self):
+        return self.pump.current_flow
+
+    def remaining_volume_ul(self):
+        return self.pump.remaining_volume_ul()
+
+    def apply_flow(self, flow, *, kind):
+        return self.pump.apply_flow(flow, kind=kind)
+
+    def verify_stop(self):
+        return self.pump.verify_stop()
+
+    def observe_window(self):
+        start = math.ceil(self.pump.clock_s / 3.) * 3.
+        self.pump.advance_time(start + 3. - self.pump.clock_s)
+        self.window_index += 1
+        return WindowObservation(self.pump.epoch_id, self.window_index, start, start + 3., 5, 5, 60., 60.,
+                                 flow_readback=self.pump.current_flow,
+                                 metrology=dict(wall_status="centered", static_artifact=False, optical_fault=False))
+
+
+def run_timed_mock(arm="proposed", action_windows=(), **options):
+    bench = TimedMockBench()
+    controller = Mock(settings=Tier1Settings.fast_live(), metrology=Tier1Metrology(), last_audit={})
+    controller.name = arm
+
+    def propose(window, _history, transactions):
+        if window.source_start_s - 3. in action_windows:
+            next_flow = FlowPair(40. if len(transactions) % 2 == 0 else 50., 20.)
+            return ControllerAction("feedback_correction", next_flow)
+        return ControllerAction("hold")
+
+    controller.propose.side_effect = propose
+    result = run_tier1_campaign(bench, controller, ReferenceSchedule(((0., 60.), (120., 58.))),
+                                chip_id="offline", windows=90, **options)
+    return result, bench, controller
+
+
+def test_default_elapsed_limit_uses_the_window_budget():
+    result, bench, _ = run_timed_mock()
+    assert result["completed_windows"] == result["planned_windows"] == 90
+    assert result["max_elapsed_s"] is None and result["stop_reason"] == "window_budget_completed"
+    assert bench.pump.stopped and result["stop"]["verified"]
+
+
+@pytest.mark.parametrize(("arm", "actions"), [
+    ("standard_mpc", (0., 120.)), ("proposed", (0.,)), ("discrete_pi", (0., 60., 120.)),
+])
+def test_arms_with_different_restart_counts_use_the_same_elapsed_gate(arm, actions):
+    result, bench, controller = run_timed_mock(arm, (*actions, 240.), max_elapsed_s=240.)
+    assert result["status"] == "completed" and result["stop_reason"] == "max_elapsed_s_reached"
+    assert result["elapsed_at_limit_s"] == 240.
+    assert result["confirmed_restarts"] == len(actions)
+    assert all(row["elapsed_s"] < 240. for row in result["trace"])
+    assert all(call.args[0].source_start_s < 243. for call in controller.propose.call_args_list)
+    assert bench.pump.stopped and result["stop"]["verified"]
+
+
+def test_campaign_preserves_runtime_error_when_stop_raises():
+    bench = TimedMockBench()
+    bench.verify_stop = Mock(side_effect=OSError("stop polling failed"))
+    controller = Mock(settings=Tier1Settings.fast_live(), metrology=Tier1Metrology())
+    controller.propose.side_effect = ConnectionError("readback lost")
+    with pytest.raises(ConnectionError, match="readback lost") as raised:
+        run_tier1_campaign(bench, controller, ReferenceSchedule(((0., 60.),)), chip_id="offline", windows=3)
+    assert isinstance(raised.value.__cause__, OSError)
+    bench.verify_stop.assert_called_once()

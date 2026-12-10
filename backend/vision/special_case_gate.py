@@ -530,8 +530,11 @@ def evaluate_special_case_gate(
     }
 
 
-def generation_gate_evidence(gray, *, source_sha256, prepared=None, accepted_intervals=(), flow_direction="right_to_left"):
+def generation_gate_evidence(gray, *, source_sha256, prepared=None, accepted_intervals=(),
+                             flow_direction="right_to_left", min_upstream_ribbon_reach: float | None = None):
     """Bind native-frame gate evidence to the same candidates and image as measurement."""
+    if min_upstream_ribbon_reach is not None and not 0 <= min_upstream_ribbon_reach <= 1:
+        raise ValueError("Upstream ribbon reach threshold must be between zero and one")
     context = prepared or {}
     candidates = context.get("candidates", ())
     probability = context.get("normalized_cnn_probability")
@@ -541,9 +544,15 @@ def generation_gate_evidence(gray, *, source_sha256, prepared=None, accepted_int
     guard = evaluate_special_case_gate(gray, candidates, cnn_prob_native=probability,
                                        ignored_ranges=context.get("ignored_ranges", ()),
                                        config=SpecialCaseGateConfig(flow_direction=flow_direction))
-    ribbons = [r for r in guard["unclosed_ribbons"]
-               if (flow_direction != "left_to_right" and r[1] >= .92 * gray.shape[1]
-                   or flow_direction != "right_to_left" and r[0] <= .08 * gray.shape[1])]
+    width = gray.shape[1]
+    right_ribbons = [r for r in guard["unclosed_ribbons"]
+                     if flow_direction != "left_to_right" and r[1] >= .92 * width]
+    left_ribbons = [r for r in guard["unclosed_ribbons"]
+                    if flow_direction != "right_to_left" and r[0] <= .08 * width]
+    ribbons = [r for r in guard["unclosed_ribbons"] if r in right_ribbons or r in left_ribbons]
+    reaches = [(width - left) / width for left, _ in right_ribbons]
+    reaches.extend(right / width for _, right in left_ribbons)
+    reach = max(reaches, default=None)
     sufficient = bool(guard["frame_phase_evidence"]["sufficient"])
     # Low phase evidence can also occur in an empty duct or on a continuous jet.
     # A collapsed intensity range is independent positive optical-fault evidence.
@@ -553,8 +562,13 @@ def generation_gate_evidence(gray, *, source_sha256, prepared=None, accepted_int
                           for i, d in enumerate(guard["decisions"]))
     filament = bool(ribbons) or any(d["hard_filament_evidence"] and d["aspect_ratio"] >= 4.
                                    for d in guard["decisions"])
+    subthreshold = (filament and min_upstream_ribbon_reach is not None
+                    and (reach is None or reach < min_upstream_ribbon_reach))
     regime = ("occluded" if optical_fault else "unbroken_filament" if filament else
               "complete_droplet" if sufficient and len(accepted_intervals) else "undetermined")
+    if subthreshold and not optical_fault:
+        regime = "undetermined"
     return dict(regime_label=regime, optical_fault=optical_fault, static_artifact=static_artifact,
-                upstream_ribbons=ribbons, phase_sufficient=sufficient, category_counts=guard["category_counts"],
+                upstream_ribbons=ribbons, upstream_ribbon_reach=reach, subthreshold_filament=subthreshold,
+                phase_sufficient=sufficient, category_counts=guard["category_counts"],
                 source_sha256=source_sha256)

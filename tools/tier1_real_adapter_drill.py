@@ -77,7 +77,8 @@ class RecordedBench:
         self.pump.verify_stop()
 
 
-def run_drill(output):
+def run_drill(output, *, min_upstream_ribbon_reach: float | None = None,
+              cases: tuple[str, ...] = ("normal", "occlusion", "jet")):
     folder = output / "real_adapter_live_bridge_drill"
     folder.mkdir(exist_ok=True)
     offline_models(output)
@@ -87,6 +88,8 @@ def run_drill(output):
     for case, key, count, occlusion, onset in (("normal", "50_80", 2, None, 100.),
                                                 ("occlusion", "50_80", 5, (13., 33.), 100.),
                                                 ("jet", "70_80", 5, None, 145.)):
+        if case not in cases:
+            continue
         geometry = audited[key]
         bench = RecordedBench(capture(key, "generation"), geometry["walls"]["effective_walls"],
                               FlowPair(*geometry["readback"]), metrology.scale_um_per_px,
@@ -94,7 +97,8 @@ def run_drill(output):
         gateway = LiveOrchestratorGateway(bench, initial_oil_ul=1000., initial_water_ul=1000.,
                                           flow_executor=bench.execute, window_duration_s=10., poll_interval_s=1.,
                                           clock_fn=lambda: bench.pump.clock_s, sleep_fn=bench.pump.advance_time,
-                                          tier1_metrology=metrology)
+                                          tier1_metrology=metrology,
+                                          min_upstream_ribbon_reach=min_upstream_ribbon_reach)
         gate = FaultTolerantSupervisoryGate(min_coverage=.8)
         windows = []
         try:

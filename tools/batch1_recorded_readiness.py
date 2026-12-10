@@ -104,7 +104,8 @@ class RecordedFrameOrchestrator:
         self.stop_verified = self.pump.verify_stop()["verified"]
 
 
-def run_batch1_drill(capture: Path, output: Path, bundle: Path, phase: str, audit: Path, pump, controller):
+def run_batch1_drill(capture: Path, output: Path, bundle: Path, phase: str, audit: Path, pump, controller, *,
+                     max_elapsed_s: float | None = None):
     geometry = read(audit)["results"]["50"]
     offline_models(output.parent)
     recognizer, hashes = load_yolo_bundle(bundle, flow_direction="right_to_left")
@@ -118,7 +119,8 @@ def run_batch1_drill(capture: Path, output: Path, bundle: Path, phase: str, audi
                                       poll_interval_s=1., clock_fn=lambda: pump.clock_s, sleep_fn=pump.advance_time,
                                       tier1_metrology=controller.metrology)
     result = run_tier1_campaign(gateway, controller, ReferenceSchedule(((0., 57.), (40., 90.), (70., 54.))),
-                                chip_id="20261207-50-archived-only", windows=12, mode="recorded")
+                                chip_id="20261207-50-archived-only", windows=12, mode="recorded",
+                                max_elapsed_s=max_elapsed_s)
     result["geometry_precheck"] = stream.geometry_precheck
     result["recognition_sources"] = hashes
     result["recorded_frames"] = recorded.frames

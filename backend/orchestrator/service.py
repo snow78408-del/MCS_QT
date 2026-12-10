@@ -1903,9 +1903,14 @@ class OrchestratorService:
             self._tier1_pump_poll_at = time.monotonic()
             self._tier1_gateway_owned = True
             self._set_state(SystemState.RUNNING, message="external Tier 1 running")
-        except Exception:
-            self._safety.trip("external Tier 1 startup failed")
-            self.stop()
+        except Exception as startup_error:
+            try:
+                try:
+                    self._safety.trip("external Tier 1 startup failed")
+                finally:
+                    self.stop()
+            except Exception as cleanup_error:
+                raise startup_error from cleanup_error
             raise
 
     def execute_external_tier1(self, q1, q2, *, kind):

@@ -1,11 +1,12 @@
 """A single campaign execution path for replay, simulation and injected gateways."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import math
 from time import perf_counter_ns
 
 from .chapter3_runtime import request_encoding, transaction_error, transaction_evidence
+from .gates import check_steady_windows
 from .models import CampaignProtocol, PumpTransactionRecord, WindowObservation
 from .protocols import BenchGateway
 from .tier1_control import PriorGuidedRestartMPCController
@@ -33,15 +34,26 @@ class ReferenceSchedule:
 def run_tier1_campaign(gateway: BenchGateway, controller: PriorGuidedRestartMPCController,
                        schedule: ReferenceSchedule, *, chip_id: str, windows: int,
                        mode: str = "simulation", baseline_attempts: int = 3,
+                       steady_baseline_windows: int = 1, steady_baseline_min_duration_s: float = 0.0,
+                       steady_baseline_max_duration_s: float | None = None,
+                       max_elapsed_s: float | None = None,
                        allow_in_chip_bias_observed: bool = False) -> dict:
     """Check all observations before updates and verify every confirmed actuation.
 
-    A future native adapter supplies this interface after physical acceptance. It
-    must deliver full guarded windows, five timestamped events and syringe readback.
-    The CLI constructs only simulated or recorded-frame gateways.
+    Multi-window baselines use a continuous, steady suffix at the initial flow.
+    A configured duration cap supersedes the attempt budget in multi-window mode.
+    Without a duration cap, the attempt budget allows at least one full candidate.
     """
     if mode not in {"simulation", "recorded", "live"} or windows < 1 or baseline_attempts < 1:
         raise ValueError("Valid mode and positive finite window budgets required")
+    if max_elapsed_s is not None and (not math.isfinite(max_elapsed_s) or max_elapsed_s <= 0):
+        raise ValueError("Maximum elapsed time must be finite and positive")
+    if (type(steady_baseline_windows) is not int or steady_baseline_windows < 1
+            or not math.isfinite(steady_baseline_min_duration_s) or steady_baseline_min_duration_s < 0
+            or (steady_baseline_max_duration_s is not None
+                and (not math.isfinite(steady_baseline_max_duration_s) or steady_baseline_max_duration_s <= 0
+                     or steady_baseline_max_duration_s < steady_baseline_min_duration_s))):
+        raise ValueError("Invalid steady baseline limits")
     if mode == "live" and not controller.metrology.live_hardware_authorized(
         allow_in_chip_bias_observed=allow_in_chip_bias_observed
     ):
@@ -63,6 +75,8 @@ def run_tier1_campaign(gateway: BenchGateway, controller: PriorGuidedRestartMPCC
     validated_transactions = 0
     targets: list[dict] = []
     status = "completed"
+    completion_reason = "window_budget_completed"
+    elapsed_at_limit_s = None
     anchor_gate = FaultTolerantSupervisoryGate(min_coverage=s.min_coverage, filament_windows=s.filament_windows)
 
     def can_sample() -> bool:
@@ -92,6 +106,7 @@ def run_tier1_campaign(gateway: BenchGateway, controller: PriorGuidedRestartMPCC
             ):
                 raise ValueError("Live window metrology provenance is missing")
 
+    run_error = None
     try:
         initial = gateway.current_flow()
         protocol = CampaignProtocol("control-tier1-v1", "sjr1", "multi_arm_closed_loop", chip_id,
@@ -101,7 +116,14 @@ def run_tier1_campaign(gateway: BenchGateway, controller: PriorGuidedRestartMPCC
         start_oil, _ = gateway.remaining_volume_ul()
         anchor = None
         previous_end = -math.inf
-        for _ in range(baseline_attempts):
+        multi_window = steady_baseline_windows > 1
+        baseline_max_s = steady_baseline_max_duration_s if multi_window else None
+        attempt_limit = baseline_attempts
+        if multi_window:
+            attempt_limit = max(attempt_limit, steady_baseline_windows, math.ceil(steady_baseline_min_duration_s / s.period_s))
+        baseline_start = None
+        consecutive: list[WindowObservation] = []
+        while baseline_max_s is not None or len(baseline) < attempt_limit:
             if not can_sample():
                 status = "oil_or_water_reserve_stop"
                 break
@@ -110,9 +132,35 @@ def run_tier1_campaign(gateway: BenchGateway, controller: PriorGuidedRestartMPCC
             previous_end = window.source_end_s
             decision = anchor_gate.evaluate(window, restarting=False, exploring=False, safe_anchor=None)
             baseline.append(dict(window=window.to_dict(), gate=decision.state))
-            if (decision.allow_measurement and window.flow_readback is not None
-                    and window.flow_readback.matches(initial, tol_ul_min=1e-4)):
+            if decision.state == "safe_stop_required":
+                status = decision.state
+                break
+            if baseline_start is None:
+                baseline_start = window.source_start_s
+            elapsed_baseline_s = window.source_end_s - baseline_start
+            if baseline_max_s is not None and elapsed_baseline_s > baseline_max_s + 1e-8:
+                break
+            qualified = (decision.allow_measurement and window.flow_readback is not None
+                         and window.flow_readback.matches(initial, tol_ul_min=1e-4))
+            if qualified and not multi_window:
                 anchor = window
+                break
+            if qualified:
+                consecutive.append(window)
+                while (len(consecutive) > steady_baseline_windows
+                       and window.source_end_s - consecutive[1].source_start_s >= steady_baseline_min_duration_s - 1e-8):
+                    consecutive.pop(0)
+                held_s = window.source_end_s - consecutive[0].source_start_s
+                if len(consecutive) >= steady_baseline_windows and held_s >= steady_baseline_min_duration_s - 1e-8:
+                    audit = check_steady_windows(consecutive, expected_flow=initial, min_coverage=s.min_coverage,
+                                                 flow_tol_ul_min=1e-4)
+                    baseline[-1]["steady_anchor_audit"] = dict(audit, duration_s=held_s)
+                    if audit["steady"]:
+                        anchor = replace(window, median_um=audit["median_um"])
+                        break
+            else:
+                consecutive.clear()
+            if baseline_max_s is not None and elapsed_baseline_s >= baseline_max_s - 1e-8:
                 break
         if anchor is None:
             if status == "completed":
@@ -131,6 +179,10 @@ def run_tier1_campaign(gateway: BenchGateway, controller: PriorGuidedRestartMPCC
                 qualify_clock(window, previous_end)
                 previous_end = window.source_end_s
                 elapsed = window.source_start_s - origin
+                if max_elapsed_s is not None and elapsed >= max_elapsed_s - 1e-8:
+                    completion_reason = "max_elapsed_s_reached"
+                    elapsed_at_limit_s = elapsed
+                    break
                 step = schedule.index_at(max(0.0, elapsed))
                 target = schedule.steps[step][1]
                 if step != active_step:
@@ -177,8 +229,16 @@ def run_tier1_campaign(gateway: BenchGateway, controller: PriorGuidedRestartMPCC
                     status = f"pump_transaction_failed:{failure or 'noncanonical_readback'}"
                     break
                 validated_transactions += 1
+    except BaseException as exc:
+        run_error = exc
+        raise
     finally:
-        stop = gateway.verify_stop()
+        try:
+            stop = gateway.verify_stop()
+        except Exception as stop_error:
+            if run_error is not None:
+                raise run_error from stop_error
+            raise
     oil_remaining, _ = gateway.remaining_volume_ul()
     if stop.get("verified") is not True:
         status = "safe_stop_unverified"
@@ -188,6 +248,8 @@ def run_tier1_campaign(gateway: BenchGateway, controller: PriorGuidedRestartMPCC
                 physical_diameter_validated=mode == "live" and controller.metrology.physical_diameter_validated,
                 mode=mode, metrology=controller.metrology.evidence(wall_status="per_window"),
                 planned_windows=windows, completed_windows=len(trace), baseline=baseline, reference=targets,
+                max_elapsed_s=max_elapsed_s, elapsed_at_limit_s=elapsed_at_limit_s,
+                stop_reason=completion_reason if status == "completed" else status,
                 schedule=schedule.steps, transitions=[transaction_evidence(t, d) for t, d in zip(transactions, dispatches, strict=True)],
                 confirmed_restarts=validated_transactions, trace=trace, stop=stop,
                 oil_used_ul=start_oil - oil_remaining, oil_remaining_ul=oil_remaining)

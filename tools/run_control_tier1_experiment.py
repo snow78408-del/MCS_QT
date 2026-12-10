@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 from pathlib import Path
 import sys
 import threading
@@ -149,152 +150,238 @@ class RawFrameArchiver:
         )
 
 
-def _live_entry(args, parser):
+def _error_details(exc: BaseException) -> dict[str, str]:
+    return {"type": type(exc).__name__, "message": str(exc)}
+
+
+def _close_live_orchestrator(orchestrator, *, stop_pump: bool, campaign_stop_verified: bool) -> dict:
+    cleanup_errors = {}
+    if not stop_pump:
+        # The vision adapter owns camera release. Full orchestrator stop would issue a pump stop.
+        try:
+            if orchestrator.vision_adapter is not None:
+                orchestrator.vision_adapter.stop()
+        except Exception as exc:
+            cleanup_errors["vision_stop"] = _error_details(exc)
+        return dict(stop_verified=None, stop_error=None, cleanup_errors=cleanup_errors)
+
+    stop_problems = []
+    already_ready = False
+    if campaign_stop_verified:
+        try:
+            already_ready = orchestrator.get_shutdown_status()["ready"] is True
+        except Exception as exc:
+            stop_problems.append(f"{type(exc).__name__}: {exc}")
+    if not already_ready:
+        try:
+            orchestrator.stop()
+        except Exception as exc:
+            stop_problems.append(f"{type(exc).__name__}: {exc}")
+    verified = False
+    try:
+        shutdown = orchestrator.get_shutdown_status()
+        verified = shutdown["ready"] is True
+        if not verified:
+            stop_problems.extend(shutdown.get("reasons") or ["External Tier 1 stop could not be verified"])
+    except Exception as exc:
+        stop_problems.append(f"{type(exc).__name__}: {exc}")
+    finally:
+        try:
+            orchestrator.pump_service.disconnect()
+        except Exception as exc:
+            cleanup_errors["pump_disconnect"] = _error_details(exc)
+    return dict(stop_verified=verified, stop_error=" | ".join(stop_problems) or None, cleanup_errors=cleanup_errors)
+
+
+def _live_entry(args) -> int:
     from backend.vision.camera_profiles import HIKROBOT_TIER1_GENERATION_PARAMETERS
     from backend.vision.rectified_measurement import precheck_wall_centering
 
-    required = ("calibration", "optical_calibration", "wall_geometry", "wall_frame", "wall_metadata",
-                "pump_port", "camera", "camera_backend", "chip_id", "oil_ul", "water_ul")
-    missing = ["--" + name.replace("_", "-") for name in required if getattr(args,name) is None]
-    if missing:
-        parser.error("Live preflight requires " + ", ".join(missing))
-    if not args.preflight_only and (not args.confirm_live_hardware or not args.confirmed_band or not args.safe_q1):
-        parser.error("Live operation requires --confirm-live-hardware, --confirmed-band and --safe-q1")
-    schedule = parse_reference_schedule(args.schedule, args.target_um)
-    table = read(args.wall_geometry)
-    walls = table if isinstance(table,list) else table.get("effective_walls",table.get("walls"))
-    if isinstance(walls,dict):
-        walls = walls.get("effective_walls")
-    if not isinstance(walls,list) or len(walls)!=2:
-        parser.error("Provide two registered normalized inner walls")
-    allow_in_chip = bool(args.allow_in_chip_calibrated_live)
-    candidate = Tier1Metrology.from_calibration_file(
-        args.calibration,
-        allow_unaccepted=args.preflight_only,
-        allow_in_chip_bias_observed=allow_in_chip,
-    )
-    optical = read(args.optical_calibration)
-    factor = optical.get("pixel_to_micron")
-    meta = read(args.wall_metadata)
-    camera = meta.get("camera",meta)
-    exposure = camera.get("exposure_us")
-    raw = grayscale(args.wall_frame)
-    walls_check = precheck_wall_centering([raw],walls) if raw.ndim == 2 else {"status":"wall_evidence_unresolved"}
-    initial = FlowPair(args.q1,args.q2)
-    encoded = encoded_flow(initial)
-    period_s = float(args.period_s)
-    response_wait_s = float(args.response_wait_s)
-    poll_interval_s = float(args.poll_interval_s)
-    settings = Tier1Settings.fast_live(
-        period_s=period_s,
-        response_wait_s=response_wait_s,
-        tolerance_um=float(args.tolerance_um),
-        immediate_nominal=not args.no_fast_nominal,
-    )
-    hardware_and_reserve = (args.oil_ul >= OIL_RESERVE_UL + encoded.q1_ul_min * period_s / 60.
-                            and args.water_ul >= encoded.q2_ul_min * period_s / 60.
-                            and candidate.covers_flow(initial) and candidate.covers_flow(encoded))
-    optical_verified = (type(factor) in (float,int) and candidate.scale_um_per_px is not None
-                        and abs(factor / candidate.scale_um_per_px - 1.) <= .005
-                        and bool(optical.get("calibration_id")))
-    calibration_authorized = candidate.live_hardware_authorized(allow_in_chip_bias_observed=allow_in_chip)
-    checks = dict(reserve_and_flows=hardware_and_reserve,optical_scale=optical_verified,
-                  wall_centered=walls_check["status"]=="centered",exposure_matches=candidate.matches_exposure(exposure),
-                  accepted_calibration=calibration_authorized)
-    result = dict(preflight_only=args.preflight_only, checks=checks, exposure_us=exposure, walls=walls_check,
-                  acceptance_status=candidate.acceptance_status,
-                  physical_diameter_validated=candidate.physical_diameter_validated,
-                  allow_in_chip_calibrated_live=allow_in_chip,
-                  control_period_s=settings.period_s,
-                  response_wait_s=settings.response_wait_s,
-                  horizon_windows=settings.horizon_windows,
-                  poll_interval_s=poll_interval_s,
-                  immediate_nominal_on_target_change=settings.immediate_nominal_on_target_change,
-                  schedule=list(schedule.steps),
-                  recommended_camera_parameters=HIKROBOT_TIER1_GENERATION_PARAMETERS,
-                  sources={str(path):digest(path) for path in (args.wall_frame,args.wall_metadata,args.wall_geometry,
-                                                              args.calibration,args.optical_calibration)},
-                  ready_for_hardware=all(checks.values()), hardware_operations=0)
-    if args.preflight_only:
-        write(args.output,result)
-        return 0 if all(value for key,value in checks.items() if key!="accepted_calibration") else 2
-    if not all(checks.values()) or not args.confirm_raw_review or not args.confirm_stop_path:
-        parser.error("Live operation requires passing preflight with explicit raw-phase and stop-path review")
-
-    from backend.orchestrator.models import SystemConfig
-    from backend.orchestrator.service import OrchestratorService
-
-    support = tuple(sorted({encoded_flow(FlowPair(q,args.q2)) for q in args.safe_q1}, key=lambda f:f.q1_ul_min))
-    if len(support)<2 or encoded not in support or any(not candidate.covers_flow(flow) for flow in support):
-        parser.error("Confirmed safe flows must include the initial setting and remain inside calibration applicability")
-    lower,upper = args.confirmed_band
-    authority = TargetAuthority((lower,upper),tuple((f,(lower,upper)) for f in support))
-    prior = _prior(args.chip_id,candidate,support)
-    controller = PriorGuidedRestartMPCController(grid_flows=support, authority=authority, prior=prior,
-                                                restart_model=RestartResidualModel(2.,12.,rebound_amplitude_um=-1.2),
-                                                metrology=candidate,settings=settings,arm=args.arm)
-    gates = Tier1LivePreflight(True,True,True,True,True)
-    orchestrator = OrchestratorService()
-    orchestrator.configure_tier1_metrology(candidate)
-    configuration = SystemConfig(target_diameter=schedule.steps[0][1],pixel_to_micron=factor,
-                                 video_source_type="industrial_camera",video_source=args.camera,
-                                 pump_port=args.pump_port,pump_address=args.pump_address,camera_backend=args.camera_backend,
-                                 initial_q1=initial.q1_ul_min,initial_q2=initial.q2_ul_min,control_interval_ms=10000,
-                                 recognition_roi=dict(enabled=True,wall_lines=walls,generation_measurement_enabled=True,
-                                                      chip_depth_um=50.,scale_validated=True),
-                                 calibration=optical,camera_parameters=HIKROBOT_TIER1_GENERATION_PARAMETERS)
-    orchestrator.configure(configuration)
+    coverage_options = dict(fresh_frame_coverage=args.fresh_frame_coverage, min_fresh_frames=args.min_fresh_frames,
+                            min_fresh_span_s=args.min_fresh_span_s, max_fresh_gap_s=args.max_fresh_gap_s,
+                            min_fresh_valid_ratio=args.min_fresh_valid_ratio,
+                            min_upstream_ribbon_reach=args.min_upstream_ribbon_reach)
+    baseline_options = dict(steady_baseline_windows=args.steady_baseline_windows,
+                            steady_baseline_min_duration_s=args.steady_baseline_min_duration_s,
+                            steady_baseline_max_duration_s=args.steady_baseline_max_duration_s)
+    receipt = dict(chip=args.chip_id, arm=args.arm, mode="live", preflight_only=args.preflight_only,
+                   lifecycle_stage="preflight", failed_stage=None, video_prepared=False, system_initialized=False,
+                   pump_may_have_started=False, startup_error=None, stop_verified=None, stop_error=None,
+                   raw_frame_archive=None, sources={}, max_elapsed_s=args.max_elapsed_s,
+                   live_window_settings=coverage_options, live_baseline_settings=baseline_options)
+    orchestrator = None
     archiver = None
-    archive_summary = None
-    if not args.no_save_raw_frames:
-        frames_dir = args.raw_frames_dir or args.output.with_suffix(".raw_frames")
-        archiver = RawFrameArchiver(
-            orchestrator.vision_service.latest_raw_frame_copy,
-            frames_dir,
-            interval_s=args.raw_frame_interval_s,
-        )
+    campaign = None
+    next_stage = "preflight"
     try:
+        source_fields = ("calibration", "optical_calibration", "wall_geometry", "wall_frame", "wall_metadata")
+        required = (*source_fields, "pump_port", "camera", "camera_backend", "chip_id", "oil_ul", "water_ul")
+        missing = ["--" + name.replace("_", "-") for name in required if getattr(args, name) is None]
+        if missing:
+            raise ValueError("Live preflight requires " + ", ".join(missing))
+        for field in source_fields:
+            path = getattr(args, field)
+            receipt["sources"][str(path)] = digest(path)
+        if not args.preflight_only and (not args.confirm_live_hardware or not args.confirmed_band or not args.safe_q1):
+            raise ValueError("Live operation requires --confirm-live-hardware, --confirmed-band and --safe-q1")
+        if (args.max_elapsed_s is not None
+                and (not math.isfinite(args.max_elapsed_s) or args.max_elapsed_s <= 0)):
+            raise ValueError("--max-elapsed-s must be finite and positive")
+        if args.windows < 1 or not math.isfinite(args.poll_interval_s) or args.poll_interval_s <= 0:
+            raise ValueError("Live windows and polling interval must be positive and finite")
+        if not args.no_save_raw_frames and (not math.isfinite(args.raw_frame_interval_s) or args.raw_frame_interval_s <= 0):
+            raise ValueError("Raw frame archive interval must be positive and finite")
+        if (args.min_fresh_frames < 1 or not math.isfinite(args.min_fresh_span_s) or args.min_fresh_span_s < 0
+                or not math.isfinite(args.max_fresh_gap_s) or args.max_fresh_gap_s <= 0
+                or not 0 < args.min_fresh_valid_ratio <= 1
+                or (args.min_upstream_ribbon_reach is not None and not 0 <= args.min_upstream_ribbon_reach <= 1)
+                or args.baseline_attempts < 1 or args.steady_baseline_windows < 1
+                or not math.isfinite(args.steady_baseline_min_duration_s) or args.steady_baseline_min_duration_s < 0
+                or not math.isfinite(args.steady_baseline_max_duration_s) or args.steady_baseline_max_duration_s <= 0
+                or args.steady_baseline_max_duration_s < args.steady_baseline_min_duration_s):
+            raise ValueError("Invalid live fresh-frame, upstream ribbon or steady baseline limits")
+
+        schedule = parse_reference_schedule(args.schedule, args.target_um)
+        table = read(args.wall_geometry)
+        walls = table if isinstance(table, list) else table.get("effective_walls", table.get("walls"))
+        if isinstance(walls, dict):
+            walls = walls.get("effective_walls")
+        if not isinstance(walls, list) or len(walls) != 2:
+            raise ValueError("Provide two registered normalized inner walls")
+        allow_in_chip = bool(args.allow_in_chip_calibrated_live)
+        candidate = Tier1Metrology.from_calibration_file(args.calibration, allow_unaccepted=args.preflight_only,
+                                                        allow_in_chip_bias_observed=allow_in_chip)
+        optical = read(args.optical_calibration)
+        factor = optical.get("pixel_to_micron")
+        meta = read(args.wall_metadata)
+        exposure = meta.get("camera", meta).get("exposure_us")
+        raw = grayscale(args.wall_frame)
+        walls_check = (precheck_wall_centering([raw], walls) if raw.ndim == 2
+                       else {"status": "wall_evidence_unresolved"})
+        initial = FlowPair(args.q1, args.q2)
+        encoded = encoded_flow(initial)
+        settings = Tier1Settings.fast_live(period_s=args.period_s, response_wait_s=args.response_wait_s,
+                                           tolerance_um=args.tolerance_um, immediate_nominal=not args.no_fast_nominal)
+        hardware_and_reserve = (math.isfinite(args.oil_ul) and math.isfinite(args.water_ul)
+                                and args.oil_ul >= OIL_RESERVE_UL + encoded.q1_ul_min * settings.period_s / 60.
+                                and args.water_ul >= encoded.q2_ul_min * settings.period_s / 60.
+                                and candidate.covers_flow(initial) and candidate.covers_flow(encoded))
+        optical_verified = (type(factor) in (float, int) and candidate.scale_um_per_px is not None
+                            and abs(factor / candidate.scale_um_per_px - 1.) <= .005
+                            and bool(optical.get("calibration_id")))
+        calibration_authorized = candidate.live_hardware_authorized(allow_in_chip_bias_observed=allow_in_chip)
+        checks = dict(reserve_and_flows=hardware_and_reserve, optical_scale=optical_verified,
+                      wall_centered=walls_check["status"] == "centered", exposure_matches=candidate.matches_exposure(exposure),
+                      accepted_calibration=calibration_authorized)
+        receipt.update(checks=checks, ready_for_hardware=all(checks.values()), schedule=list(schedule.steps),
+                       control_period_s=settings.period_s, response_wait_s=settings.response_wait_s,
+                       horizon_windows=settings.horizon_windows)
+        if args.preflight_only:
+            if all(checks.values()):
+                receipt["lifecycle_stage"] = "preflight_passed"
+            write(args.output, dict(receipt, exposure_us=exposure, walls=walls_check,
+                                    acceptance_status=candidate.acceptance_status,
+                                    physical_diameter_validated=candidate.physical_diameter_validated,
+                                    allow_in_chip_calibrated_live=allow_in_chip, poll_interval_s=args.poll_interval_s,
+                                    immediate_nominal_on_target_change=settings.immediate_nominal_on_target_change,
+                                    recommended_camera_parameters=HIKROBOT_TIER1_GENERATION_PARAMETERS,
+                                    hardware_operations=0))
+            return 0 if all(value for key, value in checks.items() if key != "accepted_calibration") else 2
+        if not all(checks.values()) or not args.confirm_raw_review or not args.confirm_stop_path:
+            raise ValueError("Live operation requires passing preflight with explicit raw-phase and stop-path review")
+        support = tuple(sorted({encoded_flow(FlowPair(q, args.q2)) for q in args.safe_q1}, key=lambda f: f.q1_ul_min))
+        if len(support) < 2 or encoded not in support or any(not candidate.covers_flow(flow) for flow in support):
+            raise ValueError("Confirmed safe flows must include the initial setting and remain inside calibration applicability")
+        lower, upper = args.confirmed_band
+        authority = TargetAuthority((lower, upper), tuple((f, (lower, upper)) for f in support))
+        receipt["lifecycle_stage"] = "preflight_passed"
+
+        from backend.orchestrator.models import SystemConfig
+        from backend.orchestrator.service import OrchestratorService
+
+        next_stage = "video_prepared"
+        prior = _prior(args.chip_id, candidate, support)
+        controller = PriorGuidedRestartMPCController(grid_flows=support, authority=authority, prior=prior,
+                                                     restart_model=RestartResidualModel(2., 12., rebound_amplitude_um=-1.2),
+                                                     metrology=candidate, settings=settings, arm=args.arm)
+        gates = Tier1LivePreflight(True, True, True, True, True)
+        orchestrator = OrchestratorService()
+        orchestrator.configure_tier1_metrology(candidate)
+        configuration = SystemConfig(target_diameter=schedule.steps[0][1], pixel_to_micron=factor,
+                                     video_source_type="industrial_camera", video_source=args.camera,
+                                     pump_port=args.pump_port, pump_address=args.pump_address, camera_backend=args.camera_backend,
+                                     initial_q1=initial.q1_ul_min, initial_q2=initial.q2_ul_min, control_interval_ms=10000,
+                                     recognition_roi=dict(enabled=True, wall_lines=walls, generation_measurement_enabled=True,
+                                                          chip_depth_um=50., scale_validated=True),
+                                     calibration=optical, camera_parameters=HIKROBOT_TIER1_GENERATION_PARAMETERS)
+        orchestrator.configure(configuration)
         orchestrator.prepare_video()
-        deadline = time.monotonic()+5.
-        while time.monotonic()<deadline:
+        receipt.update(lifecycle_stage="video_prepared", video_prepared=True)
+        next_stage = "camera_verified"
+        deadline = time.monotonic() + 5.
+        while time.monotonic() < deadline:
             camera_check = orchestrator.vision_service.tier1_camera_preflight()
-            if camera_check["wall_status"]=="centered" and candidate.matches_exposure(camera_check["exposure_us"]):
+            if camera_check["wall_status"] == "centered" and candidate.matches_exposure(camera_check["exposure_us"]):
                 break
             time.sleep(.1)
         else:
             raise RuntimeError("Actual camera wall or 80 µs exposure could not be verified")
+        receipt["lifecycle_stage"] = "camera_verified"
+        next_stage = "system_initialized"
+        # Initialization can reach the pump and can fail after a partial transaction.
+        receipt["pump_may_have_started"] = True
         orchestrator.initialize_system()
-        if archiver is not None:
+        receipt.update(lifecycle_stage="system_initialized", system_initialized=True)
+        next_stage = "pump_started"
+        if not args.no_save_raw_frames:
+            frames_dir = args.raw_frames_dir or args.output.with_suffix(".raw_frames")
+            archiver = RawFrameArchiver(orchestrator.vision_service.latest_raw_frame_copy, frames_dir,
+                                        interval_s=args.raw_frame_interval_s)
             archiver.start()
-        orchestrator.start_external_tier1(
-            candidate,
-            gates,
-            allow_in_chip_bias_observed=allow_in_chip,
-        )
-        gateway = LiveOrchestratorGateway(orchestrator,initial_oil_ul=args.oil_ul,initial_water_ul=args.water_ul,
+        orchestrator.start_external_tier1(candidate, gates, allow_in_chip_bias_observed=allow_in_chip)
+        receipt["lifecycle_stage"] = "pump_started"
+        next_stage = "campaign_running"
+        gateway = LiveOrchestratorGateway(orchestrator, initial_oil_ul=args.oil_ul, initial_water_ul=args.water_ul,
                                           flow_executor=orchestrator.execute_external_tier1,
-                                          window_duration_s=settings.period_s,
-                                          poll_interval_s=poll_interval_s,
+                                          window_duration_s=settings.period_s, poll_interval_s=args.poll_interval_s,
                                           tier1_metrology=candidate,
-                                          tier1_live_preflight=gates)
-        result = run_tier1_campaign(gateway,controller,schedule,
-                                    chip_id=args.chip_id,windows=args.windows,mode="live",
-                                    baseline_attempts=args.baseline_attempts,
-                                    allow_in_chip_bias_observed=allow_in_chip)
-        if archiver is not None:
-            archive_summary = archiver.stop()
-            archiver = None
-            result["raw_frame_archive"] = archive_summary
-        write(args.output,result)
-        return 0 if result["status"]=="completed" else 2
+                                          tier1_live_preflight=gates, **coverage_options)
+        receipt["lifecycle_stage"] = "campaign_running"
+        campaign = run_tier1_campaign(gateway, controller, schedule, chip_id=args.chip_id, windows=args.windows,
+                                      mode="live", baseline_attempts=args.baseline_attempts,
+                                      allow_in_chip_bias_observed=allow_in_chip,
+                                      max_elapsed_s=args.max_elapsed_s, **baseline_options)
+        receipt["lifecycle_stage"] = "completed"
+    except (Exception, KeyboardInterrupt) as exc:
+        receipt.update(failed_stage=next_stage, startup_error=_error_details(exc))
+        print(f"Tier 1 {next_stage}: {type(exc).__name__}: {exc}", file=sys.stderr)
     finally:
+        if orchestrator is not None:
+            receipt.update(_close_live_orchestrator(
+                orchestrator, stop_pump=receipt["system_initialized"] or receipt["pump_may_have_started"],
+                campaign_stop_verified=bool(campaign and campaign.get("stop", {}).get("verified") is True),
+            ))
         if archiver is not None:
-            archive_summary = archiver.stop()
-        if not orchestrator.get_shutdown_status()["ready"]:
-            orchestrator.stop()
-        if not orchestrator.get_shutdown_status()["ready"]:
-            raise RuntimeError("External Tier 1 stop could not be verified")
-        orchestrator.pump_service.disconnect()
+            try:
+                receipt["raw_frame_archive"] = archiver.stop()
+            except Exception as exc:
+                receipt["cleanup_errors"]["raw_frame_archive"] = _error_details(exc)
+
+    if campaign is None:
+        result = dict(receipt, status="startup_or_runtime_error", stop_reason="startup_or_runtime_error")
+        # Rejected CLI values still need a valid JSON receipt, including nonfinite float tokens.
+        for settings_dict in (result, coverage_options, baseline_options):
+            for key, value in settings_dict.items():
+                if isinstance(value, float) and not math.isfinite(value):
+                    settings_dict[key] = str(value)
+    else:
+        result = {**campaign, **receipt}
+        if receipt["stop_verified"] is not True or receipt["stop_error"] is not None:
+            result.update(status="safe_stop_unverified", stop_reason="safe_stop_unverified", failed_stage="shutdown")
+        elif receipt["cleanup_errors"]:
+            result.update(status="startup_or_runtime_error", stop_reason="cleanup_error", failed_stage="shutdown")
+    write(args.output, result)
+    return 0 if result["status"] == "completed" else 2
 
 
 def main() -> int:
@@ -326,6 +413,8 @@ def main() -> int:
     parser.add_argument("--schedule", type=str, default=None,
                         help="Multi-step reference schedule 't0:d0,t1:d1,...' (seconds:micrometres)")
     parser.add_argument("--windows",type=int,default=12)
+    parser.add_argument("--max-elapsed-s", type=float, default=None,
+                        help="Stop before deciding on the first window starting at or beyond this elapsed time")
     parser.add_argument("--period-s",type=float,default=3.0,
                         help="Live control/observation window period in seconds (default 3.0)")
     parser.add_argument("--response-wait-s",type=float,default=12.0,
@@ -337,6 +426,19 @@ def main() -> int:
     parser.add_argument("--no-fast-nominal",action="store_true",
                         help="Disable immediate single-window nominal feedforward on target change")
     parser.add_argument("--baseline-attempts",type=int,default=10)
+    parser.add_argument("--fresh-frame-coverage", action=argparse.BooleanOptionalAction, default=True,
+                        help="Require qualified fresh recognition frame coverage in live mode")
+    parser.add_argument("--min-fresh-frames", type=int, default=5)
+    parser.add_argument("--min-fresh-span-s", type=float, default=1.5)
+    parser.add_argument("--max-fresh-gap-s", type=float, default=0.8)
+    parser.add_argument("--min-fresh-valid-ratio", type=float, default=0.9)
+    parser.add_argument("--steady-baseline-windows", type=int, default=5)
+    parser.add_argument("--steady-baseline-min-duration-s", type=float, default=15.0)
+    parser.add_argument("--steady-baseline-max-duration-s", type=float, default=180.0)
+    ribbon = parser.add_mutually_exclusive_group()
+    ribbon.add_argument("--min-upstream-ribbon-reach", type=float, default=0.5)
+    ribbon.add_argument("--no-upstream-ribbon-reach", dest="min_upstream_ribbon_reach",
+                        action="store_const", const=None)
     parser.add_argument("--raw-frame-interval-s",type=float,default=2.0)
     parser.add_argument("--no-save-raw-frames",action="store_true")
     parser.add_argument("--confirmed-band",type=float,nargs=2)
@@ -347,7 +449,9 @@ def main() -> int:
     if args.output.resolve() == DEFAULT_REGISTRY.resolve():
         raise ValueError("The default registry is protected")
     if args.mode == "live" or args.preflight_only:
-        return _live_entry(args,parser)
+        return _live_entry(args)
+    if args.max_elapsed_s is not None and (not math.isfinite(args.max_elapsed_s) or args.max_elapsed_s <= 0):
+        parser.error("--max-elapsed-s must be finite and positive")
     if ((args.mode == "recorded" and args.capture is None)
             or (args.mode == "simulation" and args.capture is not None)):
         parser.error("Mode must match the supplied recording inputs")
@@ -385,7 +489,7 @@ def main() -> int:
 
         args.output.mkdir()
         result = run_batch1_drill(args.capture, args.output, args.bundle, args.phase,
-                                  args.generation_audit, pump, controller)
+                                  args.generation_audit, pump, controller, max_elapsed_s=args.max_elapsed_s)
         write(args.output / "result.json", result)
         print(f"{result['status']}: {result['completed_windows']}/{result['planned_windows']} windows, "
               f"{result['confirmed_restarts']} restarts, stop_verified={result['stop_verified']}")
@@ -396,7 +500,7 @@ def main() -> int:
         else ReferenceSchedule(((0, 58.0), (120, 90.0), (150, 54.0)))
     )
     result = run_tier1_campaign(gateway, controller, offline_schedule,
-                               chip_id=chip_id, windows=windows, mode=mode)
+                               chip_id=chip_id, windows=windows, mode=mode, max_elapsed_s=args.max_elapsed_s)
     if args.capture:
         result["recorded_frames"] = gateway.frame_audit_log
         result["frame_manifest_sha256"] = digest(args.capture / "frame_manifest.ndjson")
