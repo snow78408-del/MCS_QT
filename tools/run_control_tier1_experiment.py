@@ -314,7 +314,7 @@ def _live_entry(args) -> int:
         orchestrator = OrchestratorService()
         orchestrator.configure_tier1_metrology(candidate)
         configuration = SystemConfig(target_diameter=schedule.steps[0][1], pixel_to_micron=factor,
-                                     video_source_type="industrial_camera", video_source=args.camera,
+                                     video_source_type="camera", video_source=args.camera,
                                      pump_port=args.pump_port, pump_address=args.pump_address, camera_backend=args.camera_backend,
                                      initial_q1=initial.q1_ul_min, initial_q2=initial.q2_ul_min, control_interval_ms=10000,
                                      recognition_roi=dict(enabled=True, wall_lines=walls, generation_measurement_enabled=True,

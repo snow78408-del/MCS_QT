@@ -16,6 +16,7 @@ from backend.campaign.tier1_control import Tier1Settings
 from backend.campaign.tier1_runtime import ReferenceSchedule, run_tier1_campaign
 from backend.campaign.tier1_supervision import Tier1Metrology
 from backend.orchestrator import service
+from backend.orchestrator.service import OrchestratorService
 from backend.vision import rectified_measurement
 from tools import run_control_tier1_experiment as runner
 
@@ -122,6 +123,8 @@ def test_live_success_persists_cutoff_settings_and_verified_campaign_stop(live_m
     assert code == 0 and result["lifecycle_stage"] == "completed"
     assert result["startup_error"] is None and result["stop_verified"] and result["trace"] == ["archived"]
     assert result["max_elapsed_s"] == live_mock.campaign.call_args.kwargs["max_elapsed_s"] == 240.
+    configuration = live_mock.orchestrator.configure.call_args.args[0]
+    assert OrchestratorService._is_realtime_mode(SimpleNamespace(_cfg=configuration))
     live_mock.orchestrator.stop.assert_not_called()
     live_mock.orchestrator.pump_service.disconnect.assert_called_once()
 
