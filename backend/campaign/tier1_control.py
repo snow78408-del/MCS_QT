@@ -59,6 +59,7 @@ class Tier1Settings:
         response_wait_s: float = 12.0,
         horizon_s: float = 60.0,
         tolerance_um: float = 1.0,
+        min_coverage: float = .75,
         immediate_nominal: bool = True,
     ) -> Tier1Settings:
         """Short-period live settings preserving the 60 s physical MPC horizon."""
@@ -72,6 +73,7 @@ class Tier1Settings:
             response_wait_s=float(response_wait_s),
             horizon_windows=horizon_windows,
             tolerance_um=float(tolerance_um),
+            min_coverage=float(min_coverage),
             immediate_nominal_on_target_change=bool(immediate_nominal),
         )
 

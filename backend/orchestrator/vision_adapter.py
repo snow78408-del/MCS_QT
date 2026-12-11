@@ -1153,8 +1153,12 @@ class PipelineVisionService:
                 strip = rectify_channel_frame(frame, selected_walls)
             if strip is not None:
                 gray = cv2.cvtColor(strip, cv2.COLOR_BGR2GRAY) if strip.ndim == 3 else strip
-                guard = generation_gate_evidence(gray, source_sha256=source_hash,
-                                                 accepted_intervals=result.complete_plug_flags)
+                guard = generation_gate_evidence(
+                    gray, source_sha256=source_hash,
+                    accepted_intervals=result.plug_intervals_view_px or result.complete_plug_flags,
+                    flow_direction={"negative": "right_to_left", "positive": "left_to_right"}.get(
+                        self._ensure_pipeline().config.metrics.flow_direction, "right_to_left"),
+                )
         payload["special_case_gate"] = guard
         payload["wall_status"] = centered["status"]
         payload["wall_centering"] = centered
@@ -1952,6 +1956,7 @@ class PipelineVisionService:
         geometry = result.detection_geometry
         reported = geometry.get('detector_reported', {})
         recognition = reported.get('recognition_review', {})
+        shape = getattr(getattr(result, "analysis_frame", None), "shape", (None, None))
         ratios = recognition.get('source_channel_length_ratios')
         if ratios is None:
             span = float(geometry.get('channel_width_px') or 0.)
@@ -1965,6 +1970,9 @@ class PipelineVisionService:
             walls=geometry.get('recognition_walls', []),
             length_width_ratios=ratios,
             complete_flags=list(result.detections.diameter_valid) if recognition else [],
+            plug_intervals_view_px=recognition.get("intervals", []),
+            rectified_width_px=shape[1],
+            rectified_height_px=shape[0],
             model_calls=recognition.get('model_calls', {}),
             volume_correction=recognition.get('volume_correction', 1.),
             interval_source=recognition.get('interval_source'),

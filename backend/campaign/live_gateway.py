@@ -406,7 +406,9 @@ def plug_lengths_to_conditional_diameters_um(
     return out
 
 
-def tier1_frame_diameters(measurement: dict, metrology: Tier1Metrology, flow: FlowPair) -> list[float]:
+def tier1_frame_diameters(
+    measurement: dict, metrology: Tier1Metrology, flow: FlowPair, *, plug_indices: tuple[int, ...] | None = None,
+) -> list[float]:
     """Use complete apparent lengths from this frame, never an old diameter average."""
     flags = measurement.get("complete_plug_flags", ())
     lengths = measurement.get("plug_lengths_um", ())
@@ -426,7 +428,8 @@ def tier1_frame_diameters(measurement: dict, metrology: Tier1Metrology, flow: Fl
     if len(flags) != len(lengths):
         return []
     result = []
-    for length, complete in zip(lengths, flags, strict=True):
+    for index in range(len(lengths)) if plug_indices is None else plug_indices:
+        length, complete = lengths[index], flags[index]
         if complete is not True or type(length) not in (float, int) or not math.isfinite(length) or length <= 0:
             continue
         try:
@@ -793,18 +796,18 @@ class LiveOrchestratorGateway:
                  == (rec.frame_id, rec.capture_monotonic))
         metrology = self._tier1_metrology
         lengths = []
-        reach = _upstream_ribbon_reach(guard)
-        if self._min_upstream_ribbon_reach is not None and (
-            guard.get("regime_label") == "unbroken_filament" or guard.get("unbroken_filament") is True
-        ) and (reach is None or reach < self._min_upstream_ribbon_reach):
-            guard = dict(guard, regime_label="undetermined", unbroken_filament=False, subthreshold_filament=True)
+        plug_indices = None
+        if self._min_upstream_ribbon_reach is not None:
+            from ..vision.special_case_gate import isolate_upstream_ribbon
+
+            guard, plug_indices = isolate_upstream_ribbon(guard, measurement, self._min_upstream_ribbon_reach)
         if (wall == "centered" and guard.get("regime_label") == "complete_droplet"
                 and not guard.get("subthreshold_filament") and guard.get("unbroken_filament") is not True
                 and guard.get("phase_sufficient") is True and measurement.get("length_coordinates") == "source_pixels"
                 and guard.get("static_artifact") is False and guard.get("optical_fault") is False
                 and bound and measurement.get("valid") is True and rec.measurement_quality_valid
                 and metrology.covers_flow(flow) and metrology.matches_exposure(measurement.get("exposure_us"))):
-            lengths = tier1_frame_diameters(measurement, metrology, flow)
+            lengths = tier1_frame_diameters(measurement, metrology, flow, plug_indices=plug_indices)
         return wall, guard, lengths, identity
 
     def observe_window(self) -> WindowObservation:
@@ -825,6 +828,7 @@ class LiveOrchestratorGateway:
         aggregate_ns = 0
         filament_frames = 0
         subthreshold_filament_frames = 0
+        coexisting_ribbon_frames = 0
         maximum_ribbon_reach = None
         static_artifact = optical_fault = evidence_missing = False
         while self._clock() < deadline:
@@ -854,6 +858,7 @@ class LiveOrchestratorGateway:
                         if reach is not None and (maximum_ribbon_reach is None or reach > maximum_ribbon_reach):
                             maximum_ribbon_reach = reach
                         subthreshold_filament_frames += int(guard.get("subthreshold_filament") is True)
+                        coexisting_ribbon_frames += int(guard.get("coexisting_subthreshold_ribbon") is True)
                         static_artifact |= guard.get("static_artifact") is True
                         optical_fault |= guard.get("optical_fault") is True or guard.get("regime_label") == "occluded"
                         filament_frames += int(guard.get("regime_label") == "unbroken_filament"
@@ -902,7 +907,7 @@ class LiveOrchestratorGateway:
         coverage_basis = "poll_slots"
         if tier1 is not None and self._fresh_frame_coverage:
             stamps = list(fresh_stamps)
-            accepted = (safe_evidence and len(stamps) >= self._min_fresh_frames
+            accepted = (safe_evidence and valid_frames >= 5 and len(stamps) >= self._min_fresh_frames
                         and stamps[-1] - stamps[0] >= self._min_fresh_span_s - 1e-8
                         and all(0 < right - left <= self._max_fresh_gap_s + 1e-8
                                 for left, right in zip(stamps, stamps[1:]))
@@ -923,8 +928,11 @@ class LiveOrchestratorGateway:
             metrology.update(frame_sources=source_keys, gate_evidence_missing=evidence_missing,
                              readback_in_calibration_domain=tier1.covers_flow(cur), coherent_readback=flow_unchanged)
             if self._fresh_frame_coverage:
-                metrology.update(poll_slots=poll_slots, fresh_frames=len(fresh_stamps), coverage_basis=coverage_basis)
-            metrology.update(ribbon_reach_threshold=self._min_upstream_ribbon_reach,
+                metrology.update(poll_slots=poll_slots, coverage_basis=coverage_basis)
+            metrology.update(fresh_frames=len(fresh_stamps), valid_frames=valid_frames,
+                             fresh_valid_ratio=valid_frames / len(fresh_stamps) if fresh_stamps else 0.,
+                             coexisting_subthreshold_ribbon_frames=coexisting_ribbon_frames,
+                             ribbon_reach_threshold=self._min_upstream_ribbon_reach,
                              maximum_ribbon_reach=maximum_ribbon_reach,
                              subthreshold_or_unlocated_filament_frames=subthreshold_filament_frames)
             latency_ms = dict(capture_to_recognition_ms=frame_latency,

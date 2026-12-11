@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Sequence
 import hashlib
 import json
 from pathlib import Path
@@ -17,11 +18,14 @@ if str(ROOT) not in sys.path:
 
 from backend.vision.camera_profiles import HIKROBOT_TIER1_GENERATION_PARAMETERS
 from backend.vision.rectified_measurement import check_generation_wall_frames, normalize_generation_wall_frame
+from backend.vision.rectified_roi import wall_separation_px
 from tools.chip2_pancake_generation import qualify_walls
 from tools.offline_sprint_io import digest, grayscale, read, write
 
 
-def _draw_wall_overlay(gray: np.ndarray, walls: list[dict[str, float]]) -> np.ndarray:
+def _draw_wall_overlay(
+    gray: np.ndarray, walls: list[dict[str, float]], upstream_exclusion: Sequence[dict[str, float]] = (),
+) -> np.ndarray:
     canvas = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
     h, w = gray.shape[:2]
     pts = []
@@ -33,7 +37,24 @@ def _draw_wall_overlay(gray: np.ndarray, walls: list[dict[str, float]]) -> np.nd
     if len(pts) == 2:
         cv2.line(canvas, pts[0][0], pts[1][0], (0, 230, 255), 1, cv2.LINE_AA)
         cv2.line(canvas, pts[0][1], pts[1][1], (0, 230, 255), 1, cv2.LINE_AA)
+    for line in upstream_exclusion:
+        a = np.array([line["x1"] * w, line["y1"] * h])
+        b = np.array([line["x2"] * w, line["y2"] * h])
+        length = float(np.linalg.norm(b - a))
+        for start in range(0, int(np.ceil(length)), 8):
+            p, q = (tuple(np.rint(a + (b - a) * (value / length)).astype(int))
+                    for value in (start, min(start + 4, length)))
+            cv2.line(canvas, p, q, (255, 80, 210), 1, cv2.LINE_AA)
     return canvas
+
+
+def _wall_extent(walls: list[dict[str, float]], left: float, right: float) -> list[dict[str, float]]:
+    updated = []
+    for line in walls:
+        slope = (line["y2"] - line["y1"]) / (line["x2"] - line["x1"])
+        updated.append(dict(x1=left, x2=right, y1=line["y1"] + slope * (left - line["x1"]),
+                            y2=line["y1"] + slope * (right - line["x1"])))
+    return updated
 
 
 def qualify_and_write_live_walls(
@@ -48,6 +69,8 @@ def qualify_and_write_live_walls(
     registered_walls_path: Path | None = None,
     measurement_x_range_px: tuple[int, int] | None = None,
     registered_wall_shift_px: float = 0.0,
+    upstream_pinch_margin_widths: float = 0.0,
+    flow_direction: str = "right_to_left",
 ) -> dict:
     """Qualify unbiased inner walls from captured frames and write preflight artifacts."""
     if len(images) < 6:
@@ -57,6 +80,9 @@ def qualify_and_write_live_walls(
     grays = [cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) if img.ndim == 3 else img for img in images]
     if not np.isfinite(registered_wall_shift_px) or (registered_wall_shift_px and registered_walls_path is None):
         raise ValueError("A finite vertical seed shift requires registered walls")
+    if (not np.isfinite(upstream_pinch_margin_widths) or upstream_pinch_margin_widths < 0
+            or flow_direction not in {"right_to_left", "left_to_right"}):
+        raise ValueError("Use a finite nonnegative inlet margin and a known flow direction")
 
     normalized = [normalize_generation_wall_frame(frame) for frame in grays]
     if registered_walls_path is None:
@@ -78,26 +104,50 @@ def qualify_and_write_live_walls(
         walls = [dict(line, y1=line["y1"] + dy, y2=line["y2"] + dy) for line in walls]
         mode = "registered_same_view_split_frame_recheck"
 
+    height, width = grays[0].shape
     if measurement_x_range_px is not None:
         left, right = measurement_x_range_px
-        width = grays[0].shape[1]
         if not 0 <= left < right < width or right - left < 36:
             raise ValueError("Measurement range must span at least 36 pixels inside the frame")
-        expanded = []
-        for line in walls:
-            slope = (line["y2"] - line["y1"]) / (line["x2"] - line["x1"])
-            x1, x2 = left / width, right / width
-            expanded.append(dict(x1=x1, x2=x2, y1=line["y1"] + slope * (x1 - line["x1"]),
-                                 y2=line["y1"] + slope * (x2 - line["x1"])))
-        walls = expanded
+        walls = _wall_extent(walls, left / width, right / width)
         mode = "requested_extent_split_frame_recheck"
-    if registered_walls_path is not None or measurement_x_range_px is not None:
+    margin_record = None
+    excluded_walls = []
+    if upstream_pinch_margin_widths > 0:
+        span = wall_separation_px(width, height, walls)
+        if span is None or not np.isfinite(span) or span <= 0:
+            raise ValueError("A valid inner-wall separation is required for the inlet margin")
+        before = (max(line["x1"] for line in walls), min(line["x2"] for line in walls))
+        inset = upstream_pinch_margin_widths * span
+        after = before
+        if (before[1] - before[0]) * width - inset >= max(36, 6 * span):
+            left, right = before
+            if flow_direction == "right_to_left":
+                after = (left, right - inset / width)
+                excluded_walls = _wall_extent(walls, after[1], right)
+            else:
+                after = (left + inset / width, right)
+                excluded_walls = _wall_extent(walls, left, after[0])
+            walls = _wall_extent(walls, *after)
+            mode = "upstream_margin_split_frame_recheck"
+        margin_record = dict(flow_direction=flow_direction, upstream_pinch_margin_widths=upstream_pinch_margin_widths,
+                             upstream_pinch_margin_applied=bool(excluded_walls),
+                             x1_x2_before_px=[x * width for x in before],
+                             x1_x2_after_px=[x * width for x in after])
+    split_check = registered_walls_path is not None or measurement_x_range_px is not None or bool(excluded_walls)
+    margin_widths_ok = True
+    if split_check:
         halves = [check_generation_wall_frames(normalized[half::2], walls) for half in (0, 1)]
         verdict = dict(halves[1])
         if any(half["status"] != "centered" for half in halves):
             verdict.update(status="wall_evidence_unresolved")
         if verdict["span_px"] is not None:
             verdict["span_um"] = verdict["span_px"] * factor
+        if excluded_walls:
+            half_widths = [half["span_px"] * factor if half["span_px"] is not None else None for half in halves]
+            margin_widths_ok = all(width is not None and abs(width - nominal_width_um) <= width_tol_um
+                                   for width in half_widths)
+            margin_record["split_half_widths_um"] = half_widths
 
     representative = next((frame for frame, prepared in reversed(list(zip(grays, normalized, strict=True)))
                            if check_generation_wall_frames([prepared], walls)["status"] == "centered"), None)
@@ -121,14 +171,14 @@ def qualify_and_write_live_walls(
     frame_path.write_bytes(raw_bytes)
 
     effective_walls = verdict.get("effective_walls") or []
-    overlay = _draw_wall_overlay(representative, effective_walls) if len(effective_walls) == 2 else cv2.cvtColor(representative, cv2.COLOR_GRAY2BGR)
+    overlay = _draw_wall_overlay(representative, effective_walls, excluded_walls)
     ok_ov, ov_buf = cv2.imencode(".png", overlay)
     if ok_ov:
         overlay_path.write_bytes(ov_buf.tobytes())
 
     span_um = verdict.get("span_um")
     width_ok = (
-        span_um is not None
+        margin_widths_ok and span_um is not None
         and np.isfinite(span_um)
         and abs(float(span_um) - nominal_width_um) <= width_tol_um
     )
@@ -152,10 +202,12 @@ def qualify_and_write_live_walls(
     if registered_walls_path is not None:
         walls_payload["registered_walls_sha256"] = digest(registered_walls_path)
         walls_payload["registered_wall_seed_shift_px"] = registered_wall_shift_px
-    if registered_walls_path is not None or measurement_x_range_px is not None:
+    if split_check:
         walls_payload["independent_half_checks"] = halves
     if measurement_x_range_px is not None:
         walls_payload["measurement_x_range_px"] = measurement_x_range_px
+    if margin_record is not None:
+        walls_payload.update(margin_record)
     write(walls_path, walls_payload)
 
     meta_payload = dict(
@@ -253,6 +305,9 @@ def main() -> int:
     parser.add_argument("--registered-walls", type=Path, help="Recheck already qualified geometry in the same view")
     parser.add_argument("--registered-wall-shift-px", type=float, default=0.0,
                         help="Vertical translation to seed a new independent check of registered walls")
+    parser.add_argument("--upstream-pinch-margin-widths", type=float, default=0.0,
+                        help="Exclude this many channel widths at the inlet (recommended 1.5)")
+    parser.add_argument("--flow-direction", choices=("right_to_left", "left_to_right"), default="right_to_left")
     parser.add_argument("--measurement-x-range-px", type=int, nargs=2,
                         help="Verify the full requested axial measurement extent on both frame halves")
     args = parser.parse_args()
@@ -282,6 +337,8 @@ def main() -> int:
         registered_walls_path=args.registered_walls,
         measurement_x_range_px=tuple(args.measurement_x_range_px) if args.measurement_x_range_px is not None else None,
         registered_wall_shift_px=args.registered_wall_shift_px,
+        upstream_pinch_margin_widths=args.upstream_pinch_margin_widths,
+        flow_direction=args.flow_direction,
         camera_meta=meta,
     )
     print(json.dumps(summary, indent=2, ensure_ascii=False))

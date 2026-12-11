@@ -256,6 +256,7 @@ def run_tier1_campaign(gateway: BenchGateway, controller: PriorGuidedRestartMPCC
                 mode=mode, metrology=controller.metrology.evidence(wall_status="per_window"),
                 planned_windows=windows, completed_windows=len(trace), baseline=baseline, reference=targets,
                 shared_baseline_um=shared_baseline_um,
+                min_window_coverage=s.min_coverage,
                 max_elapsed_s=max_elapsed_s, elapsed_at_limit_s=elapsed_at_limit_s,
                 stop_reason=completion_reason if status == "completed" else status,
                 schedule=schedule.steps, transitions=[transaction_evidence(t, d) for t, d in zip(transactions, dispatches, strict=True)],

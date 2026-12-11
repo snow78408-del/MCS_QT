@@ -308,6 +308,9 @@ class PlugMeasurement:
     equivalent_diameters_px: tuple[float, ...] = ()
     equivalent_diameters_um: tuple[float, ...] = ()
     complete_plug_flags: tuple[bool, ...] = ()
+    plug_intervals_view_px: tuple[tuple[float, float], ...] = ()
+    rectified_width_px: int | None = None
+    rectified_height_px: int | None = None
     axial_source_px_per_view_px: float | None = None
     diameter_metrology_mode: str = "apparent_static_uncorrected"
     deblurred_equivalent_diameters_um: tuple[float, ...] = ()
@@ -1134,9 +1137,15 @@ def measure_generation_plugs(
             gray, detector=detector, trace=trace, outer_observation=outer_gray)
         lengths = tuple(float(v) * axial_scale for v in detected.plug_lengths_px)
         flags = tuple(bool(v) for v in detected.diameter_valid)
+        selected = trace.get("selected_intervals", ())
+        intervals = [pair[:2] for pair in selected] if len(selected) == len(lengths) else ()
+        view_width, view_height = gray.shape[1], gray.shape[0]
     else:
         lengths = tuple(float(ratio * separation) for ratio in ratios)
         flags = tuple(flags)
+        intervals = reviewed_measurement.get("plug_intervals_view_px") or ()
+        view_width = reviewed_measurement.get("rectified_width_px")
+        view_height = reviewed_measurement.get("rectified_height_px")
         trace = dict(trace or {}, reviewed_recognition=dict(
             model_calls=reviewed_measurement.get('model_calls', {}),
             interval_source=reviewed_measurement.get('interval_source'),
@@ -1146,7 +1155,12 @@ def measure_generation_plugs(
             length_coordinates='source axial L/W times current source inner-wall separation'))
         trace['reviewed_recognition']['volume_correction'] = correction
     base["detection_trace"] = trace
+    if (not isinstance(intervals, (list, tuple)) or len(intervals) != len(lengths)
+            or not all(isinstance(pair, (list, tuple)) and len(pair) == 2 for pair in intervals)):
+        intervals = ()
     base.update(plug_lengths_px=lengths, complete_plug_flags=flags,
+                plug_intervals_view_px=tuple(tuple(pair) for pair in intervals),
+                rectified_width_px=view_width, rectified_height_px=view_height,
                 rectified_preview=rectified)
     if reviewed_measurement is not None and not lengths:
         return PlugMeasurement(valid=False, reason='reviewed_phase_or_completeness_unresolved', **base)

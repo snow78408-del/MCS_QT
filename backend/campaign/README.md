@@ -23,6 +23,9 @@
 - 调用方可传入 `TargetAuthority`，登记当前芯片已确认的尺寸带和带有尺寸证据的安全流量点。尺寸带之外须有安全网格上的有界可达路径，否则保持并记录 `out_of_domain_rejected`。安全流量点约束计划路径，每次启步和回执登记请求、编码、读回及计量参数。
 - `ReplayFrameBenchGateway` 可显式接收已完成整套光学复核的归档区间，用于离线控制器诊断。几何门禁与遮挡注入仍先于光学测量，结果继续使用条件等效直径。
 - `LiveOrchestratorGateway` 从 `SystemSnapshot.pump_state` 读取回读参数，从 `recognition` 读取源帧及测量质量。默认按预期轮询数计算覆盖，跨窗去重并排除当前动作前的尺寸样本。Tier 1 可选新鲜帧覆盖；通过安全门控、独立帧数量、首末跨度、最大相邻间隔及有效比例后才更换覆盖分母。可用油水体积由调用方传入。
+- Tier 1 的 3 s 真机新鲜帧口径要求至少 6 个新鲜帧、5 个有效帧、跨度 1.5 s，且相邻帧间隔最多 0.8 s。网关、监督器和稳态检查共用 `--min-fresh-valid-ratio`，默认 0.75。遮挡、壁线异常、静态伪影、真射流、证据缺失及回读变化仍整窗清零。
+- 显式启用 `--min-upstream-ribbon-reach 0.5` 后，局部入口捏断仅允许与入口液丝间隔至少半个通道宽、且逐候选审核合格的完整下游液滴进入反馈。抓壁线时可按流向选用 `--upstream-pinch-margin-widths 1.5`，抓拍回执和叠图记录实际退距。
+- 三臂共用基线时可传入 `--shared-baseline-um` 和 `--schedule-offsets "0:+2,120:-2"`，所有台阶必须落入 `--confirmed-band`。闭环首目标至少偏离基线一个容差，保持实验可显式传入 `--allow-hold-only-target`。
 - 实机调用方需在独占控制会话内注入 `flow_executor(q1, q2, kind=...)`。回执给出实际回读及停泵发起、停泵确认、写入确认、重启发起和运行确认的单调时标。退出通过编排器 `stop()` 并读取验停状态。桌面编排器目前未注册此网关作为控制入口。
 - 视觉候选消融可用 `tools/benchmark_sjr1_route1_v2.py --candidate-ablation OUTPUT_JSON` 执行。主动标定回放支持 `tools/benchmark_sjr1_decoupled_mpc.py --start-oil 50 --output OUTPUT_JSON`。固定扫档、仅私库主动选档、公库质量和质量加历史尺寸四组共用稳态预测模型的基础形式、预算和验收口径。
 

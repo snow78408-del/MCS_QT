@@ -560,15 +560,94 @@ def generation_gate_evidence(gray, *, source_sha256, prepared=None, accepted_int
     static_artifact = any("explicit_occluded_region" in d["triggers"]
                           and candidates[i].get("yolo_confidence", 0.) >= .75
                           for i, d in enumerate(guard["decisions"]))
-    filament = bool(ribbons) or any(d["hard_filament_evidence"] and d["aspect_ratio"] >= 4.
-                                   for d in guard["decisions"])
+    elongated = [d for d in guard["decisions"] if d["hard_filament_evidence"] and d["aspect_ratio"] >= 4.]
+    independent_filament = any(
+        not any(min(d["interval"][1], right) > max(d["interval"][0], left) for left, right in ribbons)
+        for d in elongated
+    )
+    filament = bool(ribbons) or bool(elongated)
     subthreshold = (filament and min_upstream_ribbon_reach is not None
-                    and (reach is None or reach < min_upstream_ribbon_reach))
+                    and not independent_filament and (reach is None or reach < min_upstream_ribbon_reach))
     regime = ("occluded" if optical_fault else "unbroken_filament" if filament else
               "complete_droplet" if sufficient and len(accepted_intervals) else "undetermined")
     if subthreshold and not optical_fault:
         regime = "undetermined"
     return dict(regime_label=regime, optical_fault=optical_fault, static_artifact=static_artifact,
                 upstream_ribbons=ribbons, upstream_ribbon_reach=reach, subthreshold_filament=subthreshold,
+                hard_filament_evidence=independent_filament, flow_direction=flow_direction,
+                rectified_width_px=width, rectified_height_px=gray.shape[0],
+                candidate_decisions=[dict(interval=d["interval"], category=d["category"])
+                                     for d in guard["decisions"]],
                 phase_sufficient=sufficient, category_counts=guard["category_counts"],
                 source_sha256=source_sha256)
+
+
+def isolate_upstream_ribbon(guard: dict, measurement: dict, threshold: float) -> tuple[dict, tuple[int, ...] | None]:
+    """Separate a local inlet neck from individually reviewed downstream droplets."""
+    if guard.get("optical_fault") is True or guard.get("regime_label") == "occluded":
+        return guard, None
+    reach = guard.get("upstream_ribbon_reach")
+    if guard.get("hard_filament_evidence") is True or (
+        type(reach) in (int, float) and threshold <= reach <= 1
+    ):
+        return dict(guard, regime_label="unbroken_filament", unbroken_filament=True,
+                    subthreshold_filament=False), None
+    if not (guard.get("regime_label") == "unbroken_filament" or guard.get("unbroken_filament") is True
+            or guard.get("subthreshold_filament") is True or guard.get("upstream_ribbons")):
+        return guard, None
+    local = dict(guard, regime_label="undetermined", unbroken_filament=False, subthreshold_filament=True)
+    width = measurement.get("rectified_width_px")
+    height = measurement.get("rectified_height_px")
+    direction = guard.get("flow_direction")
+    if (guard.get("optical_fault") is not False or guard.get("static_artifact") is not False
+            or guard.get("phase_sufficient") is not True or type(reach) not in (int, float)
+            or not 0 <= reach < threshold or direction not in {"right_to_left", "left_to_right"}
+            or type(width) is not int or type(height) is not int or min(width, height) < 2
+            or (width, height) != (guard.get("rectified_width_px"), guard.get("rectified_height_px"))):
+        return local, ()
+
+    def valid_interval(pair, *, stop):
+        return (isinstance(pair, (list, tuple)) and len(pair) == 2
+                and all(type(x) in (int, float) for x in pair) and 0 <= pair[0] < pair[1] <= stop)
+
+    ribbons = guard.get("upstream_ribbons")
+    intervals = measurement.get("plug_intervals_view_px")
+    flags = measurement.get("complete_plug_flags")
+    decisions = guard.get("candidate_decisions")
+    lengths = measurement.get("plug_lengths_px") or measurement.get("plug_lengths_um") or ()
+    if (not isinstance(ribbons, (list, tuple)) or not ribbons
+            or not all(valid_interval(r, stop=width) for r in ribbons)
+            or not isinstance(intervals, (list, tuple)) or not isinstance(flags, (list, tuple))
+            or len(intervals) != len(flags) or len(intervals) != len(lengths)
+            or not all(valid_interval(iv, stop=width - 1) for iv in intervals)
+            or not isinstance(decisions, (list, tuple))
+            or any(not isinstance(d, dict) or d.get("category") not in FOUR_CLASS_CATEGORIES
+                   or not valid_interval(d.get("interval"), stop=width) for d in decisions)):
+        return local, ()
+    right_to_left = direction == "right_to_left"
+    if right_to_left:
+        boundary = min(left for left, _ in ribbons)
+        actual_reach = (width - boundary) / width
+    else:
+        boundary = max(right for _, right in ribbons)
+        actual_reach = boundary / width
+    if actual_reach >= threshold:
+        return dict(guard, regime_label="unbroken_filament", unbroken_filament=True,
+                    upstream_ribbon_reach=actual_reach, subthreshold_filament=False), None
+    rejected_categories = {"unbroken_filament", "half_droplet", "occlusion_or_low_snr"}
+    selected = []
+    upstream_count = 0
+    for index, ((left, right), full) in enumerate(zip(intervals, flags, strict=True)):
+        gap = boundary - right if right_to_left else left - boundary
+        if gap < .5 * height:
+            upstream_count += 1
+        elif full is True:
+            categories = {d["category"] for d in decisions
+                          if min(right, d["interval"][1]) > max(left, d["interval"][0])}
+            if categories and categories.isdisjoint(rejected_categories):
+                selected.append(index)
+    local.update(excluded_upstream_plug_count=upstream_count, isolated_downstream_plug_count=len(selected),
+                 coexisting_subthreshold_ribbon=bool(selected))
+    if selected:
+        local.update(regime_label="complete_droplet", subthreshold_filament=False)
+    return local, tuple(selected)

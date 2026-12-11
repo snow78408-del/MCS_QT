@@ -68,7 +68,9 @@ def _prior(chip_id, metrology, grid):
     return fit_historical_prior(read(COHORT), chip_id, metrology, grid, archived)
 
 
-def parse_reference_schedule(spec: str | None, default_target_um: float) -> ReferenceSchedule:
+def parse_reference_schedule(
+    spec: str | None, default_target_um: float, *, offset_from_um: float | None = None,
+) -> ReferenceSchedule:
     """Parse 't0:d0,t1:d1,...' (seconds:micrometres) into a validated ReferenceSchedule."""
     if not spec or not spec.strip():
         return ReferenceSchedule(((0.0, float(default_target_um)),))
@@ -80,8 +82,30 @@ def parse_reference_schedule(spec: str | None, default_target_um: float) -> Refe
         parts = item.split(":")
         if len(parts) != 2:
             raise ValueError(f"Invalid schedule entry {item!r}; expected 'seconds:diameter_um'")
-        steps.append((float(parts[0].strip()), float(parts[1].strip())))
+        target = float(parts[1].strip())
+        if offset_from_um is not None:
+            target = round(offset_from_um + target, 1)
+        steps.append((float(parts[0].strip()), target))
     return ReferenceSchedule(tuple(steps))
+
+
+def _live_reference_schedule(args, baseline_um: float | None) -> ReferenceSchedule:
+    if args.schedule_offsets is not None:
+        if baseline_um is None or args.confirmed_band is None or not args.schedule_offsets.strip():
+            raise ValueError("--schedule-offsets requires an explicit shared baseline and --confirmed-band")
+        schedule = parse_reference_schedule(args.schedule_offsets, args.target_um, offset_from_um=baseline_um)
+        low, high = args.confirmed_band
+        if not (math.isfinite(low) and math.isfinite(high) and 0 < low <= high):
+            raise ValueError("--confirmed-band requires ordered finite positive diameter limits")
+        if any(not low <= target <= high for _, target in schedule.steps):
+            raise ValueError("Offset-derived targets must all lie in --confirmed-band")
+    else:
+        schedule = parse_reference_schedule(args.schedule, args.target_um)
+    if (args.arm != "open_loop" and baseline_um is not None and not args.allow_hold_only_target
+            and abs(schedule.steps[0][1] - baseline_um) < args.tolerance_um):
+        raise ValueError("First live target must differ from the shared baseline by at least the tolerance. "
+                         "Use --allow-hold-only-target for an intentional hold experiment")
+    return schedule
 
 
 class RawFrameArchiver:
@@ -272,7 +296,6 @@ def _live_entry(args) -> int:
                 or args.steady_baseline_max_duration_s < args.steady_baseline_min_duration_s):
             raise ValueError("Invalid live fresh-frame, upstream ribbon or steady baseline limits")
 
-        schedule = parse_reference_schedule(args.schedule, args.target_um)
         table = read(args.wall_geometry)
         walls = table if isinstance(table, list) else table.get("effective_walls", table.get("walls"))
         if isinstance(walls, dict):
@@ -302,7 +325,11 @@ def _live_entry(args) -> int:
             receipt["fixed_view_patches_px"] = patches
         initial = FlowPair(args.q1, args.q2)
         encoded = encoded_flow(initial)
-        shared_baseline_um = None
+        shared_baseline_um = args.shared_baseline_um
+        if shared_baseline_um is not None:
+            if not math.isfinite(shared_baseline_um) or shared_baseline_um <= 0:
+                raise ValueError("--shared-baseline-um must be finite and positive")
+            receipt["shared_baseline_source"] = "explicit_operator_value"
         if args.shared_baseline_last_valid and args.shared_baseline_receipt is None:
             raise ValueError("--shared-baseline-last-valid requires --shared-baseline-receipt")
         if args.shared_baseline_receipt is not None:
@@ -311,8 +338,12 @@ def _live_entry(args) -> int:
                                                   last_valid=args.shared_baseline_last_valid)
             receipt["shared_baseline_receipt"] = dict(path=str(shared_path), sha256=digest(shared_path),
                                                        median_um=shared_baseline_um, last_valid=args.shared_baseline_last_valid)
+        schedule = _live_reference_schedule(args, shared_baseline_um)
+        if shared_baseline_um is not None:
+            receipt["shared_baseline_um"] = shared_baseline_um
         settings = Tier1Settings.fast_live(period_s=args.period_s, response_wait_s=args.response_wait_s,
-                                           tolerance_um=args.tolerance_um, immediate_nominal=not args.no_fast_nominal)
+                                           tolerance_um=args.tolerance_um, min_coverage=args.min_fresh_valid_ratio,
+                                           immediate_nominal=not args.no_fast_nominal)
         hardware_and_reserve = (math.isfinite(args.oil_ul) and math.isfinite(args.water_ul)
                                 and args.oil_ul >= OIL_RESERVE_UL + encoded.q1_ul_min * settings.period_s / 60.
                                 and args.water_ul >= encoded.q2_ul_min * settings.period_s / 60.
@@ -326,7 +357,7 @@ def _live_entry(args) -> int:
                       accepted_calibration=calibration_authorized)
         receipt.update(checks=checks, ready_for_hardware=all(checks.values()), schedule=list(schedule.steps),
                        control_period_s=settings.period_s, response_wait_s=settings.response_wait_s,
-                       horizon_windows=settings.horizon_windows)
+                       horizon_windows=settings.horizon_windows, min_window_coverage=settings.min_coverage)
         if args.preflight_only:
             if all(checks.values()):
                 receipt["lifecycle_stage"] = "preflight_passed"
@@ -467,8 +498,13 @@ def main() -> int:
     parser.add_argument("--q1",type=float,default=50.)
     parser.add_argument("--q2",type=float,default=20.)
     parser.add_argument("--target-um",type=float,default=58.)
-    parser.add_argument("--schedule", type=str, default=None,
+    schedule_args = parser.add_mutually_exclusive_group()
+    schedule_args.add_argument("--schedule", type=str, default=None,
                         help="Multi-step reference schedule 't0:d0,t1:d1,...' (seconds:micrometres)")
+    schedule_args.add_argument("--schedule-offsets",
+                               help="Live schedule using offsets from the shared baseline, e.g. '0:+2,120:-2'")
+    parser.add_argument("--allow-hold-only-target", action="store_true",
+                        help="Allow an intentional first target within one tolerance of the shared baseline")
     parser.add_argument("--windows",type=int,default=12)
     parser.add_argument("--max-elapsed-s", type=float, default=None,
                         help="Stop before deciding on the first window starting at or beyond this elapsed time")
@@ -485,17 +521,19 @@ def main() -> int:
     parser.add_argument("--baseline-attempts",type=int,default=10)
     parser.add_argument("--fresh-frame-coverage", action=argparse.BooleanOptionalAction, default=True,
                         help="Require qualified fresh recognition frame coverage in live mode")
-    parser.add_argument("--min-fresh-frames", type=int, default=5)
+    parser.add_argument("--min-fresh-frames", type=int, default=6)
     parser.add_argument("--min-fresh-span-s", type=float, default=1.5)
     parser.add_argument("--max-fresh-gap-s", type=float, default=0.8)
-    parser.add_argument("--min-fresh-valid-ratio", type=float, default=0.9)
+    parser.add_argument("--min-fresh-valid-ratio", type=float, default=0.75)
     parser.add_argument("--steady-baseline-windows", type=int, default=5)
     parser.add_argument("--steady-baseline-min-duration-s", type=float, default=15.0)
     parser.add_argument("--steady-baseline-max-duration-s", type=float, default=180.0)
     parser.add_argument("--settle-after-start", action="store_true",
                         help="Apply --response-wait-s to the first infusion before qualifying the live baseline")
-    parser.add_argument("--shared-baseline-receipt", type=Path,
+    baseline_args = parser.add_mutually_exclusive_group()
+    baseline_args.add_argument("--shared-baseline-receipt", type=Path,
                         help="Reuse the five-window anchor from this chip's completed live open-loop run")
+    baseline_args.add_argument("--shared-baseline-um", type=float, help="Explicit shared baseline diameter in micrometres")
     parser.add_argument("--shared-baseline-last-valid", action="store_true",
                         help="Use the last accepted window in the shared baseline receipt when authorized")
     ribbon = parser.add_mutually_exclusive_group()
@@ -513,8 +551,9 @@ def main() -> int:
         raise ValueError("The default registry is protected")
     if args.mode == "live" or args.preflight_only:
         return _live_entry(args)
-    if args.shared_baseline_receipt is not None or args.shared_baseline_last_valid:
-        parser.error("Shared baseline options require --mode live")
+    if (args.shared_baseline_receipt is not None or args.shared_baseline_last_valid
+            or args.shared_baseline_um is not None or args.schedule_offsets is not None or args.allow_hold_only_target):
+        parser.error("Shared baseline, offsets and hold authorization require --mode live")
     if args.max_elapsed_s is not None and (not math.isfinite(args.max_elapsed_s) or args.max_elapsed_s <= 0):
         parser.error("--max-elapsed-s must be finite and positive")
     if ((args.mode == "recorded" and args.capture is None)
