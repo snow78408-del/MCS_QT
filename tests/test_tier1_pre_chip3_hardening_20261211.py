@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import math
 import sys
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -291,6 +292,33 @@ def test_default_elapsed_limit_uses_the_window_budget():
     assert result["completed_windows"] == result["planned_windows"] == 90
     assert result["max_elapsed_s"] is None and result["stop_reason"] == "window_budget_completed"
     assert bench.pump.stopped and result["stop"]["verified"]
+
+
+@pytest.mark.parametrize(("filament_windows", "expected"), [(2, "completed"), (8, "safe_stop_required")])
+def test_initial_settling_wait_preserves_persistent_filament_stop(monkeypatch, filament_windows, expected):
+    observe = TimedMockBench.observe_window
+
+    def observe_startup(bench):
+        window = observe(bench)
+        if window.window_index <= filament_windows:
+            return replace(window, valid_frames=0, mean_um=None, median_um=None,
+                           regime_label="unbroken_filament", filament_frame_fraction=1.0)
+        return window
+
+    monkeypatch.setattr(TimedMockBench, "observe_window", observe_startup)
+
+    result, _, _ = run_timed_mock(settle_after_start=True, baseline_attempts=12, steady_baseline_windows=5,
+                                  steady_baseline_min_duration_s=15.0, max_elapsed_s=3.0)
+
+    gates = [row["gate"] for row in result["baseline"]]
+    assert gates[:4] == ["restart_transient_hold"] * 4
+    assert result["status"] == expected and result["stop"]["verified"]
+    if expected == "completed":
+        assert result["baseline"][-1]["steady_anchor_audit"]["valid_windows"] == 5
+        assert result["completed_windows"] == 1
+    else:
+        assert gates[4:] == ["filament_confirmation_hold", "safe_stop_required"]
+        assert result["completed_windows"] == 0
 
 
 @pytest.mark.parametrize(("arm", "actions"), [

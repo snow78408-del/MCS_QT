@@ -206,7 +206,8 @@ def _live_entry(args) -> int:
                             min_upstream_ribbon_reach=args.min_upstream_ribbon_reach)
     baseline_options = dict(steady_baseline_windows=args.steady_baseline_windows,
                             steady_baseline_min_duration_s=args.steady_baseline_min_duration_s,
-                            steady_baseline_max_duration_s=args.steady_baseline_max_duration_s)
+                            steady_baseline_max_duration_s=args.steady_baseline_max_duration_s,
+                            settle_after_start=args.settle_after_start)
     receipt = dict(chip=args.chip_id, arm=args.arm, mode="live", preflight_only=args.preflight_only,
                    lifecycle_stage="preflight", failed_stage=None, video_prepared=False, system_initialized=False,
                    pump_may_have_started=False, startup_error=None, stop_verified=None, stop_error=None,
@@ -454,6 +455,8 @@ def main() -> int:
     parser.add_argument("--steady-baseline-windows", type=int, default=5)
     parser.add_argument("--steady-baseline-min-duration-s", type=float, default=15.0)
     parser.add_argument("--steady-baseline-max-duration-s", type=float, default=180.0)
+    parser.add_argument("--settle-after-start", action="store_true",
+                        help="Apply --response-wait-s to the first infusion before qualifying the live baseline")
     ribbon = parser.add_mutually_exclusive_group()
     ribbon.add_argument("--min-upstream-ribbon-reach", type=float, default=0.5)
     ribbon.add_argument("--no-upstream-ribbon-reach", dest="min_upstream_ribbon_reach",

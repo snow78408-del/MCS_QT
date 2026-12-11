@@ -37,6 +37,7 @@ def run_tier1_campaign(gateway: BenchGateway, controller: PriorGuidedRestartMPCC
                        steady_baseline_windows: int = 1, steady_baseline_min_duration_s: float = 0.0,
                        steady_baseline_max_duration_s: float | None = None,
                        max_elapsed_s: float | None = None,
+                       settle_after_start: bool = False,
                        allow_in_chip_bias_observed: bool = False) -> dict:
     """Check all observations before updates and verify every confirmed actuation.
 
@@ -130,13 +131,15 @@ def run_tier1_campaign(gateway: BenchGateway, controller: PriorGuidedRestartMPCC
             window = gateway.observe_window()
             qualify_clock(window, previous_end)
             previous_end = window.source_end_s
-            decision = anchor_gate.evaluate(window, restarting=False, exploring=False, safe_anchor=None)
+            if baseline_start is None:
+                baseline_start = window.source_start_s
+            # The first verified infusion can have the same transient as a restart.
+            settling = settle_after_start and window.source_start_s - baseline_start < s.response_wait_s - 1e-9
+            decision = anchor_gate.evaluate(window, restarting=settling, exploring=False, safe_anchor=None)
             baseline.append(dict(window=window.to_dict(), gate=decision.state))
             if decision.state == "safe_stop_required":
                 status = decision.state
                 break
-            if baseline_start is None:
-                baseline_start = window.source_start_s
             elapsed_baseline_s = window.source_end_s - baseline_start
             if baseline_max_s is not None and elapsed_baseline_s > baseline_max_s + 1e-8:
                 break
