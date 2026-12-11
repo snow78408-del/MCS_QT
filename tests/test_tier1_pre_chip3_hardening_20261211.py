@@ -170,24 +170,28 @@ def test_fixed_view_rejects_a_patch_that_touches_the_measurement_band():
         FixedDropletView(reference, walls, [[10, 23, 24, 24], [70, 65, 24, 24]])
 
 
-@pytest.mark.parametrize("same_chip", [True, False])
-def test_live_shared_baseline_accepts_only_same_chip_and_sources(live_mock, monkeypatch, tmp_path, same_chip):
+@pytest.mark.parametrize(("same_chip", "last_valid"), [(True, False), (False, False), (True, True)])
+def test_live_shared_baseline_accepts_only_same_chip_and_sources(live_mock, monkeypatch, tmp_path, same_chip, last_valid):
     source_names = ("calibration", "optical-calibration", "wall-geometry", "wall-frame", "wall-metadata")
     sources = {str(tmp_path / f"{name}.json"): digest(tmp_path / f"{name}.json") for name in source_names}
     baseline_receipt = tmp_path / "open_loop.json"
     baseline_receipt.write_text(json.dumps({
-        "mode": "live", "arm": "open_loop", "status": "completed", "stop_verified": True, "confirmed_restarts": 0,
+        "mode": "live", "arm": "open_loop", "status": "baseline_rejected" if last_valid else "completed",
+        "stop_verified": True, "confirmed_restarts": 0,
         "chip": "test-chip" if same_chip else "other-chip", "sources": sources,
-        "baseline": [{"gate": "accepted", "window": {"flow_readback": {"q1_ul_min": 50.0, "q2_ul_min": 20.0}},
-                      "steady_anchor_audit": {"steady": True, "valid_windows": 5, "duration_s": 15.0, "median_um": 63.0}}],
+        "baseline": [{"gate": "accepted", "window": {"median_um": 63.2, "flow_readback": {"q1_ul_min": 50.0, "q2_ul_min": 20.0}},
+                      "steady_anchor_audit": {} if last_valid else {"steady": True, "valid_windows": 5, "duration_s": 15.0, "median_um": 63.0}},
+                     {"gate": "measurement_hold", "window": {"median_um": 76.0}}],
     }), encoding="utf-8")
-    monkeypatch.setattr(sys, "argv", [*sys.argv, "--shared-baseline-receipt", str(baseline_receipt)])
+    flags = ["--shared-baseline-last-valid"] if last_valid else []
+    monkeypatch.setattr(sys, "argv", [*sys.argv, "--shared-baseline-receipt", str(baseline_receipt), *flags])
 
     code, result = live_mock.invoke()
 
     if same_chip:
-        assert code == 0 and result["shared_baseline_receipt"]["median_um"] == 63.0
-        assert live_mock.campaign.call_args.kwargs["shared_baseline_um"] == 63.0
+        expected = 63.2 if last_valid else 63.0
+        assert code == 0 and result["shared_baseline_receipt"]["median_um"] == expected
+        assert live_mock.campaign.call_args.kwargs["shared_baseline_um"] == expected
     else:
         assert code == 2 and result["failed_stage"] == "preflight"
         service.OrchestratorService.assert_not_called()
