@@ -17,6 +17,7 @@ from backend.campaign.tier1_runtime import ReferenceSchedule, run_tier1_campaign
 from backend.campaign.tier1_supervision import Tier1Metrology
 from backend.orchestrator import service
 from backend.orchestrator.service import OrchestratorService
+from backend.orchestrator.state import SystemState
 from backend.vision import rectified_measurement
 from tools import run_control_tier1_experiment as runner
 
@@ -144,6 +145,33 @@ def test_invalid_cli_elapsed_limit_gets_a_receipt_before_video(live_mock, monkey
     assert code == 2 and result["failed_stage"] == "preflight"
     assert "--max-elapsed-s" in result["startup_error"]["message"]
     service.OrchestratorService.assert_not_called()
+
+
+@pytest.mark.parametrize("fresh_walls", [True, False])
+def test_external_tier1_rechecks_camera_after_pump_initialization(monkeypatch, fresh_walls):
+    vision = Mock()
+    pump = Mock()
+    orch = OrchestratorService(vision_service=vision, vision_adapter=vision, pump_service=pump)
+    orch._state = SystemState.INITIALIZED
+    orch._cfg = SimpleNamespace(video_source_type="camera")
+    orch.run_preflight_check = Mock(return_value={"ok": True})
+    orch._sync_pump_flow_readback = Mock(return_value=True)
+    first = {"wall_status": "wall_evidence_unresolved", "exposure_us": 80.0}
+    second = {"wall_status": "centered" if fresh_walls else first["wall_status"], "exposure_us": 80.0}
+    vision.tier1_camera_preflight.side_effect = [first, second]
+    clock = iter((0.0, 0.1, 0.2, 5.1))
+    monkeypatch.setattr(service, "time", SimpleNamespace(monotonic=lambda: next(clock), sleep=Mock()))
+    metrology = Mock()
+    metrology.matches_exposure.side_effect = lambda value: value == 80.0
+
+    if fresh_walls:
+        orch.start_external_tier1(metrology, Mock())
+        pump.start_infusion_and_verify.assert_called_once_with([1, 2])
+    else:
+        with pytest.raises(ValueError, match="required before infusion"):
+            orch.start_external_tier1(metrology, Mock())
+        pump.start_infusion_and_verify.assert_not_called()
+    assert vision.tier1_camera_preflight.call_count == 2
 
 
 class TimedMockBench:

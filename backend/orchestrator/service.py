@@ -1882,14 +1882,25 @@ class OrchestratorService:
             if (self._state != SystemState.INITIALIZED or not self._is_realtime_mode()
                     or self._tier1_gateway_owned or (self._loop_thread is not None and self._loop_thread.is_alive())):
                 raise RuntimeError("Tier 1 requires an initialized, exclusively owned live orchestrator")
+            generation = self._lifecycle_generation
         receipt = self.run_preflight_check()
         if not receipt["ok"]:
             raise RuntimeError("; ".join(receipt["issues"]))
-        measurement = self.vision_service.tier1_camera_preflight()
-        if measurement.get("wall_status") != "centered" or not metrology.matches_exposure(measurement.get("exposure_us")):
+        # Pump initialization can outlast the earlier camera check. Collect fresh
+        # wall evidence here before starting infusion.
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            measurement = self.vision_service.tier1_camera_preflight()
+            if measurement.get("wall_status") == "centered" and metrology.matches_exposure(measurement.get("exposure_us")):
+                break
+            time.sleep(0.1)
+        else:
             raise ValueError("Live wall centering and actual exposure are required before infusion")
-        token = self._safety.begin_session()
-        self._run_token = token
+        with self._lock:
+            if self._state != SystemState.INITIALIZED or self._lifecycle_generation != generation:
+                raise RuntimeError("Tier 1 startup was interrupted during camera verification")
+            token = self._safety.begin_session()
+            self._run_token = token
         try:
             self.vision_adapter.set_run_context(token.session_id, token.generation)
             self.vision_adapter.start()
