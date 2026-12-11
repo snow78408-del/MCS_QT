@@ -327,6 +327,7 @@ def _live_entry(args) -> int:
         deadline = time.monotonic() + 5.
         while time.monotonic() < deadline:
             camera_check = orchestrator.vision_service.tier1_camera_preflight()
+            receipt["camera_preflight"] = camera_check
             if camera_check["wall_status"] == "centered" and candidate.matches_exposure(camera_check["exposure_us"]):
                 break
             time.sleep(.1)

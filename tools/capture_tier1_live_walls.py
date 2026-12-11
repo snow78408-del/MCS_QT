@@ -46,6 +46,7 @@ def qualify_and_write_live_walls(
     nominal_width_um: float = 50.0,
     width_tol_um: float = 3.0,
     registered_walls_path: Path | None = None,
+    measurement_x_range_px: tuple[int, int] | None = None,
 ) -> dict:
     """Qualify unbiased inner walls from captured frames and write preflight artifacts."""
     if len(images) < 6:
@@ -70,13 +71,28 @@ def qualify_and_write_live_walls(
         walls = registered.get("effective_walls", [])
         if registered.get("status") != "centered" or registered.get("width_check_passed") is not True or len(walls) != 2:
             raise ValueError("Registered geometry must have qualified wall and width evidence")
+        mode = "registered_same_view_split_frame_recheck"
+
+    if measurement_x_range_px is not None:
+        left, right = measurement_x_range_px
+        width = grays[0].shape[1]
+        if not 0 <= left < right < width or right - left < 36:
+            raise ValueError("Measurement range must span at least 36 pixels inside the frame")
+        expanded = []
+        for line in walls:
+            slope = (line["y2"] - line["y1"]) / (line["x2"] - line["x1"])
+            x1, x2 = left / width, right / width
+            expanded.append(dict(x1=x1, x2=x2, y1=line["y1"] + slope * (x1 - line["x1"]),
+                                 y2=line["y1"] + slope * (x2 - line["x1"])))
+        walls = expanded
+        mode = "requested_extent_split_frame_recheck"
+    if registered_walls_path is not None or measurement_x_range_px is not None:
         halves = [check_generation_wall_frames(normalized[half::2], walls) for half in (0, 1)]
         verdict = dict(halves[1])
         if any(half["status"] != "centered" for half in halves):
             verdict.update(status="wall_evidence_unresolved")
         if verdict["span_px"] is not None:
             verdict["span_um"] = verdict["span_px"] * factor
-        mode = "registered_same_view_split_frame_recheck"
 
     representative = next((frame for frame, prepared in reversed(list(zip(grays, normalized, strict=True)))
                            if check_generation_wall_frames([prepared], walls)["status"] == "centered"), None)
@@ -129,8 +145,11 @@ def qualify_and_write_live_walls(
         overlay=str(overlay_path),
     )
     if registered_walls_path is not None:
-        walls_payload.update(registered_walls_sha256=digest(registered_walls_path),
-                             independent_half_checks=halves)
+        walls_payload["registered_walls_sha256"] = digest(registered_walls_path)
+    if registered_walls_path is not None or measurement_x_range_px is not None:
+        walls_payload["independent_half_checks"] = halves
+    if measurement_x_range_px is not None:
+        walls_payload["measurement_x_range_px"] = measurement_x_range_px
     write(walls_path, walls_payload)
 
     meta_payload = dict(
@@ -226,6 +245,8 @@ def main() -> int:
     parser.add_argument("--fps", type=float, default=float(HIKROBOT_TIER1_GENERATION_PARAMETERS["frame_rate"]))
     parser.add_argument("--from-frames-dir", type=Path, help="Offline PNG directory for zero-hardware testing")
     parser.add_argument("--registered-walls", type=Path, help="Recheck already qualified geometry in the same view")
+    parser.add_argument("--measurement-x-range-px", type=int, nargs=2,
+                        help="Verify the full requested axial measurement extent on both frame halves")
     args = parser.parse_args()
     if args.frames < 6 or args.frames > 60:
         parser.error("--frames must be between 6 and 60")
@@ -251,6 +272,7 @@ def main() -> int:
         prefix=args.prefix,
         optical_calibration=args.optical_calibration,
         registered_walls_path=args.registered_walls,
+        measurement_x_range_px=tuple(args.measurement_x_range_px) if args.measurement_x_range_px is not None else None,
         camera_meta=meta,
     )
     print(json.dumps(summary, indent=2, ensure_ascii=False))

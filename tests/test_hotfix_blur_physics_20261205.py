@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+
 import numpy as np
 import pytest
 
@@ -10,6 +12,7 @@ from tools.benchmark_air_bubble_guard import calibrate_threshold, evaluate, pair
 from tools.benchmark_library_size_curve import (
     COMMON_GRID, START_FLOW, TARGET_FLOWS, TransitionReference, oil_ratios, quality_profile, replay,
 )
+from tools.capture_tier1_live_walls import qualify_and_write_live_walls
 
 
 def step_scene(top_shift: float, bottom_shift: float, *, reverse=False,
@@ -56,6 +59,26 @@ def test_shared_live_wall_check_rechecks_polarity_without_admitting_shift(shift:
         assert centered["status"] == "centered" and centered["contrast_polarity"] == "reversed"
     else:
         assert not centered["feedback_allowed"]
+
+
+@pytest.mark.parametrize("shift", [0., 3.25])
+def test_capture_extends_measurement_only_after_both_frame_halves_pass(tmp_path, shift):
+    frames, walls = step_scene(shift, shift)
+    for wall in walls:
+        wall.update(x1=.3, x2=.7)
+    optical = tmp_path / "scale.json"
+    optical.write_text(json.dumps({"pixel_to_micron": 50. / 32.}), encoding="utf-8")
+    registered = tmp_path / "registered.json"
+    registered.write_text(json.dumps(dict(status="centered", width_check_passed=True, effective_walls=walls)),
+                          encoding="utf-8")
+    result = qualify_and_write_live_walls(
+        [frame.astype(np.uint8) for frame in frames], output_dir=tmp_path, prefix="extended",
+        optical_calibration=optical, camera_meta={}, registered_walls_path=registered, measurement_x_range_px=(20, 380),
+    )
+    payload = json.loads((tmp_path / "extended_walls.json").read_text(encoding="utf-8"))
+    assert payload["measurement_x_range_px"] == [20, 380]
+    assert payload["effective_walls"][0]["x1"] == .05 and payload["effective_walls"][0]["x2"] == .95
+    assert result["qualified"] is (shift == 0.)
 
 
 def test_signed_edge_robust_fit_excludes_one_top_wall_outlier() -> None:
