@@ -190,6 +190,25 @@ def test_tier1_wall_evidence_uses_only_recent_causal_camera_samples(monkeypatch)
 
     assert verdict == {"status": "wall_evidence_unresolved", "frame_basis": "raw_camera"}
     assert [int(frame[0, 0]) for frame in checks.call_args.args[0]] == [2, 3, 4, 5, 6, 7, 8]
+    assert checks.call_args.kwargs == {"phase_diverse": True}
+
+
+@pytest.mark.parametrize("second_half_valid", [True, False])
+def test_temporal_wall_quartile_requires_independent_centered_halves(monkeypatch, second_half_valid):
+    rejected = {"status": "wall_evidence_unresolved"}
+    centered = {"status": "centered", "dy_px": 0.5}
+    second = centered if second_half_valid else rejected
+    verify_scene = Mock(side_effect=[rejected, centered, centered, second, rejected])
+    monkeypatch.setattr(rectified_measurement, "_check_generation_wall_scene", verify_scene)
+    frames = [np.full((20, 20), i, dtype=np.uint8) for i in range(12)]
+
+    result = rectified_measurement.check_generation_wall_frames(frames, [], phase_diverse=True)
+
+    assert result["frame_count"] == 12
+    if second_half_valid:
+        assert result["status"] == "centered" and result["temporal_quantile"] == .25
+    else:
+        assert result["status"] == "wall_evidence_unresolved"
 
 
 class TimedMockBench:

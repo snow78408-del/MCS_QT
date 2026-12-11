@@ -686,18 +686,46 @@ def normalize_generation_wall_frame(gray: np.ndarray) -> np.ndarray:
     return np.clip(gray.astype(np.float32) * gain, 0, 255).astype(np.uint8)
 
 
-def check_generation_wall_frames(frames: Sequence[np.ndarray], walls: list[dict[str, float]]) -> dict:
-    """Apply the live rigid-pair verification to contrast-normalized frames."""
-    check = precheck_wall_centering(frames, walls)
+def _check_generation_wall_scene(scene: np.ndarray, walls: list[dict[str, float]]) -> dict:
+    check = precheck_wall_centering([scene], walls)
     if (check["status"] == "wall_evidence_unresolved"
             or check.get("wall_evidence_mode") == "coarse_parallel_edges_warn_only"):
         for radius in (4, 3):
-            narrow = precheck_wall_centering(frames, walls, radius=radius, max_auto_shift_px=3.)
+            narrow = precheck_wall_centering([scene], walls, radius=radius, max_auto_shift_px=3.)
             if narrow["status"] == "centered":
                 return dict(narrow, search_radius_px=radius)
-        alternate = precheck_wall_centering([255 - frame for frame in frames], walls)
+        alternate = precheck_wall_centering([255 - scene], walls)
         if alternate["status"] == "centered":
             return dict(alternate, contrast_polarity="reversed")
+    return check
+
+
+def check_generation_wall_frames(
+    frames: Sequence[np.ndarray], walls: list[dict[str, float]], *, phase_diverse: bool = False,
+) -> dict:
+    """Apply the live rigid-pair verification to contrast-normalized frames."""
+    if (not frames or len({frame.shape for frame in frames}) != 1
+            or any(frame.ndim != 2 or not np.isfinite(frame).all() for frame in frames)):
+        raise ValueError("Fixed finite grayscale frames are required")
+    scene = frames[0] if len(frames) == 1 else np.median(frames, axis=0)
+    check = dict(_check_generation_wall_scene(scene, walls), frame_count=len(frames))
+    if not phase_diverse or len(frames) < 12 or check["status"] != "wall_evidence_unresolved":
+        return check
+
+    # A moving droplet can dominate the median along a wall. Require the
+    # same rigid pair in both independent halves before using a quartile.
+    samples = np.stack(frames)
+    dark, bright = np.quantile(samples, (.25, .75), axis=0)
+    for quantile, appearance in ((.25, dark), (.75, bright)):
+        candidate = _check_generation_wall_scene(appearance, walls)
+        if candidate["status"] != "centered":
+            continue
+        halves = [_check_generation_wall_scene(np.quantile(samples[h::2], quantile, axis=0), walls)
+                  for h in (0, 1)]
+        if (all(half["status"] == "centered" for half in halves)
+                and max(abs(half["dy_px"] - candidate["dy_px"]) for half in halves) <= 1.0):
+            return dict(candidate, frame_count=len(frames), temporal_quantile=quantile,
+                        temporal_half_shifts_px=[half["dy_px"] for half in halves])
     return check
 
 

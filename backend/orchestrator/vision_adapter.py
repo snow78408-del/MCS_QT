@@ -1223,7 +1223,7 @@ class PipelineVisionService:
             wall_frames = [image for _, image in raw_evidence]
             if raw_evidence[-1][0] != frame_id:
                 wall_frames.append(normalize_generation_wall_frame(gray))
-            return dict(check_generation_wall_frames(wall_frames, walls), frame_basis="raw_camera")
+            return dict(check_generation_wall_frames(wall_frames, walls, phase_diverse=True), frame_basis="raw_camera")
         return check_generation_wall_frames(frames or [gray], walls)
 
     def _reset_channel_calibration(self) -> None:
