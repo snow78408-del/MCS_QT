@@ -16,8 +16,9 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from backend.vision.camera_profiles import HIKROBOT_TIER1_GENERATION_PARAMETERS
+from backend.vision.rectified_measurement import check_generation_wall_frames, normalize_generation_wall_frame
 from tools.chip2_pancake_generation import qualify_walls
-from tools.offline_sprint_io import grayscale, read, write
+from tools.offline_sprint_io import digest, grayscale, read, write
 
 
 def _draw_wall_overlay(gray: np.ndarray, walls: list[dict[str, float]]) -> np.ndarray:
@@ -44,6 +45,7 @@ def qualify_and_write_live_walls(
     camera_meta: dict,
     nominal_width_um: float = 50.0,
     width_tol_um: float = 3.0,
+    registered_walls_path: Path | None = None,
 ) -> dict:
     """Qualify unbiased inner walls from captured frames and write preflight artifacts."""
     if len(images) < 6:
@@ -52,13 +54,35 @@ def qualify_and_write_live_walls(
     factor = float(optical["pixel_to_micron"])
     grays = [cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) if img.ndim == 3 else img for img in images]
 
-    verdict = qualify_walls(grays, factor, narrow_support=False)
-    mode = "full_span"
-    if verdict.get("status") != "centered":
-        fallback = qualify_walls(grays, factor, narrow_support=True)
-        if fallback.get("status") == "centered":
-            verdict = fallback
-            mode = "narrow_support_extended"
+    normalized = [normalize_generation_wall_frame(frame) for frame in grays]
+    if registered_walls_path is None:
+        verdict = qualify_walls(grays, factor, narrow_support=False)
+        mode = "full_span"
+        if verdict.get("status") != "centered":
+            from tools.tier1_blind_1204_unbiased import independent_walls
+
+            verdict = independent_walls(grays, bounds=((155, 425), (200, 400), (150, 560)))
+            verdict["span_um"] = verdict["span_px"] * factor
+            mode = "verified_axial_support"
+        walls = verdict["effective_walls"]
+    else:
+        registered = read(registered_walls_path)
+        walls = registered.get("effective_walls", [])
+        if registered.get("status") != "centered" or registered.get("width_check_passed") is not True or len(walls) != 2:
+            raise ValueError("Registered geometry must have qualified wall and width evidence")
+        halves = [check_generation_wall_frames(normalized[half::2], walls) for half in (0, 1)]
+        verdict = dict(halves[1])
+        if any(half["status"] != "centered" for half in halves):
+            verdict.update(status="wall_evidence_unresolved")
+        if verdict["span_px"] is not None:
+            verdict["span_um"] = verdict["span_px"] * factor
+        mode = "registered_same_view_split_frame_recheck"
+
+    representative = next((frame for frame, prepared in reversed(list(zip(grays, normalized, strict=True)))
+                           if check_generation_wall_frames([prepared], walls)["status"] == "centered"), None)
+    if representative is None:
+        verdict.update(status="wall_evidence_unresolved", reason="no_verified_representative_frame")
+        representative = grays[-1]
 
     output_dir.mkdir(parents=True, exist_ok=True)
     frame_path = output_dir / f"{prefix}_wall_frame.png"
@@ -69,7 +93,6 @@ def qualify_and_write_live_walls(
         if path.exists():
             raise FileExistsError(f"Refusing to overwrite existing preflight artifact: {path}")
 
-    representative = grays[-1]
     ok, png_buf = cv2.imencode(".png", representative)
     if not ok:
         raise RuntimeError("Failed to encode representative wall frame")
@@ -105,6 +128,9 @@ def qualify_and_write_live_walls(
         representative_frame_sha256=hashlib.sha256(raw_bytes).hexdigest(),
         overlay=str(overlay_path),
     )
+    if registered_walls_path is not None:
+        walls_payload.update(registered_walls_sha256=digest(registered_walls_path),
+                             independent_half_checks=halves)
     write(walls_path, walls_payload)
 
     meta_payload = dict(
@@ -199,6 +225,7 @@ def main() -> int:
     parser.add_argument("--gain", type=float, default=float(HIKROBOT_TIER1_GENERATION_PARAMETERS["gain"]))
     parser.add_argument("--fps", type=float, default=float(HIKROBOT_TIER1_GENERATION_PARAMETERS["frame_rate"]))
     parser.add_argument("--from-frames-dir", type=Path, help="Offline PNG directory for zero-hardware testing")
+    parser.add_argument("--registered-walls", type=Path, help="Recheck already qualified geometry in the same view")
     args = parser.parse_args()
     if args.frames < 6 or args.frames > 60:
         parser.error("--frames must be between 6 and 60")
@@ -223,6 +250,7 @@ def main() -> int:
         output_dir=args.output_dir,
         prefix=args.prefix,
         optical_calibration=args.optical_calibration,
+        registered_walls_path=args.registered_walls,
         camera_meta=meta,
     )
     print(json.dumps(summary, indent=2, ensure_ascii=False))

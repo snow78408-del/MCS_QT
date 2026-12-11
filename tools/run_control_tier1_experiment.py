@@ -195,7 +195,9 @@ def _close_live_orchestrator(orchestrator, *, stop_pump: bool, campaign_stop_ver
 
 def _live_entry(args) -> int:
     from backend.vision.camera_profiles import HIKROBOT_TIER1_GENERATION_PARAMETERS
-    from backend.vision.rectified_measurement import precheck_wall_centering
+    from backend.vision.rectified_measurement import (
+        check_generation_wall_frames, normalize_generation_wall_frame, precheck_wall_centering,
+    )
 
     coverage_options = dict(fresh_frame_coverage=args.fresh_frame_coverage, min_fresh_frames=args.min_fresh_frames,
                             min_fresh_span_s=args.min_fresh_span_s, max_fresh_gap_s=args.max_fresh_gap_s,
@@ -258,6 +260,10 @@ def _live_entry(args) -> int:
         raw = grayscale(args.wall_frame)
         walls_check = (precheck_wall_centering([raw], walls) if raw.ndim == 2
                        else {"status": "wall_evidence_unresolved"})
+        if raw.ndim == 2 and walls_check["status"] == "wall_evidence_unresolved":
+            live_check = check_generation_wall_frames([normalize_generation_wall_frame(raw)], walls)
+            if live_check["status"] == "centered":
+                walls_check = dict(live_check, verification_source="live_generation_wall_check")
         initial = FlowPair(args.q1, args.q2)
         encoded = encoded_flow(initial)
         settings = Tier1Settings.fast_live(period_s=args.period_s, response_wait_s=args.response_wait_s,

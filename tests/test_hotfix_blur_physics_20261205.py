@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 
 from backend.vision.plug_geometry import motion_blur_compensated_plug_length_um, motion_blur_length_um
-from backend.vision.rectified_measurement import precheck_wall_centering
+from backend.vision.rectified_measurement import check_generation_wall_frames, normalize_generation_wall_frame, precheck_wall_centering
 from tools.analyze_motion_blur_metrology import verified_intervals
 from tools.benchmark_air_bubble_guard import calibrate_threshold, evaluate, paired_air_candidates, raw_optics
 from tools.benchmark_library_size_curve import (
@@ -45,6 +45,17 @@ def test_signed_edge_requires_matching_polarity_and_rigid_span() -> None:
     assert centered["feedback_allowed"] and centered["wall_evidence_mode"] == "signed_edge_polarity_pair"
     assert not precheck_wall_centering(*step_scene(.75, 3.25))["feedback_allowed"]
     assert not precheck_wall_centering(*step_scene(.75, .75, reverse=True))["feedback_allowed"]
+
+
+@pytest.mark.parametrize(("shift", "status"), [(.75, "centered"), (3.25, "geometry_offset_unresolved")])
+def test_shared_live_wall_check_rechecks_polarity_without_admitting_shift(shift: float, status: str) -> None:
+    frames, walls = step_scene(shift, shift, reverse=True)
+    frames = [normalize_generation_wall_frame(frame) for frame in frames]
+    centered = check_generation_wall_frames(frames, walls)
+    if status == "centered":
+        assert centered["status"] == "centered" and centered["contrast_polarity"] == "reversed"
+    else:
+        assert not centered["feedback_allowed"]
 
 
 def test_signed_edge_robust_fit_excludes_one_top_wall_outlier() -> None:

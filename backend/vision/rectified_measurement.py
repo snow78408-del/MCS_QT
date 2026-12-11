@@ -680,6 +680,27 @@ def precheck_wall_centering(
     return result
 
 
+def normalize_generation_wall_frame(gray: np.ndarray) -> np.ndarray:
+    """Match the generation-zone wall contrast used by the live adapter."""
+    gain = min(3., 123. / max(1., float(gray.mean())))
+    return np.clip(gray.astype(np.float32) * gain, 0, 255).astype(np.uint8)
+
+
+def check_generation_wall_frames(frames: Sequence[np.ndarray], walls: list[dict[str, float]]) -> dict:
+    """Apply the live rigid-pair verification to contrast-normalized frames."""
+    check = precheck_wall_centering(frames, walls)
+    if (check["status"] == "wall_evidence_unresolved"
+            or check.get("wall_evidence_mode") == "coarse_parallel_edges_warn_only"):
+        for radius in (4, 3):
+            narrow = precheck_wall_centering(frames, walls, radius=radius, max_auto_shift_px=3.)
+            if narrow["status"] == "centered":
+                return dict(narrow, search_radius_px=radius)
+        alternate = precheck_wall_centering([255 - frame for frame in frames], walls)
+        if alternate["status"] == "centered":
+            return dict(alternate, contrast_polarity="reversed")
+    return check
+
+
 def verify_reused_walls(
     frame: np.ndarray,
     wall_lines: list[dict[str, float]],

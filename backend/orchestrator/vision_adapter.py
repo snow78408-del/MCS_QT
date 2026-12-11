@@ -1183,7 +1183,7 @@ class PipelineVisionService:
                            physical_diameter_validated=metrology.physical_diameter_validated)
 
     def _check_generation_walls(self, frame, walls, frame_id, captured):
-        from ..vision.rectified_measurement import precheck_wall_centering
+        from ..vision.rectified_measurement import check_generation_wall_frames, normalize_generation_wall_frame
 
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) if frame.ndim == 3 else frame
         key = (gray.shape, self._session_id, self._run_generation,
@@ -1195,22 +1195,9 @@ class PipelineVisionService:
                 self._generation_wall_key = key
             # A short, same-view median suppresses droplets while retaining wall edges.
             if not history or (frame_id != history[-1][0] and captured - history[-1][1] >= .075):
-                gain = min(3., 123. / max(1., float(gray.mean())))
-                normalized = np.clip(gray.astype(np.float32) * gain, 0, 255)
-                history.append((frame_id, captured, normalized.astype(np.uint8)))
+                history.append((frame_id, captured, normalize_generation_wall_frame(gray)))
             frames = [image for _, stamp, image in history if captured - stamp <= 3.]
-        frames = frames or [gray]
-        check = precheck_wall_centering(frames, walls)
-        if (check["status"] == "wall_evidence_unresolved"
-                or check.get("wall_evidence_mode") == "coarse_parallel_edges_warn_only"):
-            for radius in (4, 3):
-                narrow = precheck_wall_centering(frames, walls, radius=radius, max_auto_shift_px=3.)
-                if narrow["status"] == "centered":
-                    return dict(narrow, search_radius_px=radius)
-            alternate = precheck_wall_centering([255 - raw for raw in frames], walls)
-            if alternate["status"] == "centered":
-                return dict(alternate, contrast_polarity="reversed")
-        return check
+        return check_generation_wall_frames(frames or [gray], walls)
 
     def _reset_channel_calibration(self) -> None:
         self._channel_width_px = None
