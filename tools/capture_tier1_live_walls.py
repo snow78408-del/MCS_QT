@@ -47,6 +47,7 @@ def qualify_and_write_live_walls(
     width_tol_um: float = 3.0,
     registered_walls_path: Path | None = None,
     measurement_x_range_px: tuple[int, int] | None = None,
+    registered_wall_shift_px: float = 0.0,
 ) -> dict:
     """Qualify unbiased inner walls from captured frames and write preflight artifacts."""
     if len(images) < 6:
@@ -54,6 +55,8 @@ def qualify_and_write_live_walls(
     optical = read(optical_calibration)
     factor = float(optical["pixel_to_micron"])
     grays = [cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) if img.ndim == 3 else img for img in images]
+    if not np.isfinite(registered_wall_shift_px) or (registered_wall_shift_px and registered_walls_path is None):
+        raise ValueError("A finite vertical seed shift requires registered walls")
 
     normalized = [normalize_generation_wall_frame(frame) for frame in grays]
     if registered_walls_path is None:
@@ -71,6 +74,8 @@ def qualify_and_write_live_walls(
         walls = registered.get("effective_walls", [])
         if registered.get("status") != "centered" or registered.get("width_check_passed") is not True or len(walls) != 2:
             raise ValueError("Registered geometry must have qualified wall and width evidence")
+        dy = registered_wall_shift_px / grays[0].shape[0]
+        walls = [dict(line, y1=line["y1"] + dy, y2=line["y2"] + dy) for line in walls]
         mode = "registered_same_view_split_frame_recheck"
 
     if measurement_x_range_px is not None:
@@ -146,6 +151,7 @@ def qualify_and_write_live_walls(
     )
     if registered_walls_path is not None:
         walls_payload["registered_walls_sha256"] = digest(registered_walls_path)
+        walls_payload["registered_wall_seed_shift_px"] = registered_wall_shift_px
     if registered_walls_path is not None or measurement_x_range_px is not None:
         walls_payload["independent_half_checks"] = halves
     if measurement_x_range_px is not None:
@@ -245,6 +251,8 @@ def main() -> int:
     parser.add_argument("--fps", type=float, default=float(HIKROBOT_TIER1_GENERATION_PARAMETERS["frame_rate"]))
     parser.add_argument("--from-frames-dir", type=Path, help="Offline PNG directory for zero-hardware testing")
     parser.add_argument("--registered-walls", type=Path, help="Recheck already qualified geometry in the same view")
+    parser.add_argument("--registered-wall-shift-px", type=float, default=0.0,
+                        help="Vertical translation to seed a new independent check of registered walls")
     parser.add_argument("--measurement-x-range-px", type=int, nargs=2,
                         help="Verify the full requested axial measurement extent on both frame halves")
     args = parser.parse_args()
@@ -273,6 +281,7 @@ def main() -> int:
         optical_calibration=args.optical_calibration,
         registered_walls_path=args.registered_walls,
         measurement_x_range_px=tuple(args.measurement_x_range_px) if args.measurement_x_range_px is not None else None,
+        registered_wall_shift_px=args.registered_wall_shift_px,
         camera_meta=meta,
     )
     print(json.dumps(summary, indent=2, ensure_ascii=False))
