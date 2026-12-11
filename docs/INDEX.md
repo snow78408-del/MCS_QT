@@ -13,6 +13,7 @@
 | [codex_task_tier1_live_closeout_20261210.md](codex_task_tier1_live_closeout_20261210.md) | 2026-12-10 真机全分母、原图审计、稿件主图和现场补丁的验收约定。 |
 | [codex_task_pre_chip3_hardening_and_theory_20261211.md](codex_task_pre_chip3_hardening_and_theory_20261211.md) | Chip 3 上机前离线锁版任务，覆盖故障回执、等时长控时、3 s 理论及时序复核。 |
 | [codex_task_measurement_continuity_fix_20261211.md](codex_task_measurement_continuity_fix_20261211.md) | 生成区测量连续性修复，覆盖入口捏断空间隔离、双级覆盖率、台阶目标防误配和原图离线回放。 |
+| [codex_task_paper_final_bundle_20261212.md](codex_task_paper_final_bundle_20261212.md) | 论文终版总包任务书。三片物理芯片、11 份轨迹、Fig. 1–5 和 Tables I–IV、S1 的完成口径见[终版登记](control_tier1_paper_and_experiment_plan_20261206.md#2026-12-12-论文终版总包)。 |
 | [codex_task_control_tier1_alignment_20261206.md](codex_task_control_tier1_alignment_20261206.md) | **Codex 控制一区对齐任务指令书（2026-12-06，Phase 0/1/C 已验收）**：先提交上传既有 Git 基线（`55bd7d6`），再完成一区审评、三支柱代码重构、理论证明与首轮全场景仿真 |
 | [codex_task_pancake_geometry_and_chip2_calibration_20261208.md](codex_task_pancake_geometry_and_chip2_calibration_20261208.md) | 双几何、洁净片 2 与三曝光标定（2026-12-08，工程已验收）。G1 圆角扁饼与 G2 扁椭球换算、三片盲测与 70/20 真实射流门控验证。G1 M2 为待审标定推荐。 |
 | [codex_task_batch1_metrology_and_live_readiness_20261207.md](codex_task_batch1_metrology_and_live_readiness_20261207.md) | **Codex 批次一 5 档配对标定与批次二真机闭环就绪指令书（2026-12-07，工程基线已验收提交 `3bcf1b4`）**：片 1 五档生成区全时程审计、观察区合并双峰解耦与补齐 `LiveOrchestratorGateway` 门控与去拖影物理计量断点 |

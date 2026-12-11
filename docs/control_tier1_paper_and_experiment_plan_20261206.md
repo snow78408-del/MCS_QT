@@ -140,3 +140,30 @@ flowchart LR
 - **批次一数据交回后由软件侧立刻完成**：
   1. 用 [measure_observation_free_spheres.py](file:///e:/MCS_QT/tools/measure_observation_free_spheres.py) 与去拖影标定脚本拟合、留出/跨片盲测并锁死 `physical_diameter_validated = true` 的等效换算参数；
   2. 将已验证的等效换算参数、路线一防连丝视觉、P0 壁线门禁、历史先验初始化与停启恢复残差 MPC 接入统一真机闭环入口，供批次二一键上机跑实验 2–4。
+
+## 2026-12-12 论文终版总包
+
+总包位于 [tier1_paper_final_bundle_20261212](E:/MCS_QT_Data/analysis/tier1_paper_final_bundle_20261212/)。
+[三片主汇总](E:/MCS_QT_Data/analysis/tier1_paper_final_bundle_20261212/live_three_chip_master_summary.md)
+列出 11 次正式闭环的完整窗口和事务口径。固定流、闭环未入场、早期换片前试跑及无回执记录均保留。
+[Tables I–IV / S1](E:/MCS_QT_Data/analysis/tier1_paper_final_bundle_20261212/tables/tables_for_manuscript.md)
+与 IEEE LaTeX 源使用同一份表数据生成。
+
+| 物理芯片 | 档案标签 | 实验和顺序 |
+| --- | --- | --- |
+| Physical Chip 1 | 12-10 Chip 1 | 固定流基线、双台阶 Proposed、20 s 遮挡及 90 µm 域外拒接 |
+| Physical Chip 2 | 12-10 Chip 2 | 离散 PI → Proposed → 标准 MPC，目标 63.1 → 59.1 µm |
+| Physical Chip 3, Session 1 | 12-11 chip4 | 标准 MPC → 离散 PI → Proposed，目标 66.7 → 62.2 µm |
+| Physical Chip 3, Session 2 | 12-11 chip5_session_01 | 标准 MPC → Proposed → 离散 PI，目标 65.9 → 61.9 µm，三臂间零补油 |
+
+两轮 Physical Chip 3 是同片会话。Physical Chip 2 与 Physical Chip 3 Session 2 构成跨片 AB/BA 顺序对照，目标值和基线准入口径有差异。
+实机反馈为去拖影体积等效球径估计（Estimated equivalent diameter, µm）。
+计量为 in-chip bias-observed，physical_diameter_validated 为 False。12-04 自动壁线跨片盲测的 G1 M2 偏差为 +4.64 µm。
+
+| 图 | 最终映射 |
+| --- | --- |
+| Fig. 1 | [三支柱系统框图](E:/MCS_QT_Data/analysis/tier1_paper_final_bundle_20261212/figures/fig1_system_architecture_and_control_loop.svg) |
+| Fig. 2 | [双几何与曝光标定](E:/MCS_QT_Data/analysis/chip2_pancake_exposure_metrology_20261208/chip2_pancake_metrology_figure.svg)，自动壁线盲测复核见图集索引与 Table I |
+| Fig. 3 | [场景 A](E:/MCS_QT_Data/analysis/tier1_cleanup_and_live_bridge_20261208/control_tier1_sim_benchmark_v3_fixed/scenario_A.svg)、[场景 B](E:/MCS_QT_Data/analysis/tier1_cleanup_and_live_bridge_20261208/control_tier1_sim_benchmark_v3_fixed/scenario_B.svg)、[场景 D](E:/MCS_QT_Data/analysis/tier1_cleanup_and_live_bridge_20261208/control_tier1_sim_benchmark_v3_fixed/scenario_D.svg) |
+| Fig. 4 | [Physical Chip 1 实机自纠偏与故障恢复](E:/MCS_QT_Data/analysis/tier1_live_closeout_20261210/figures/fig4_chip1_live_adaptation_and_faults.svg) |
+| Fig. 5 | [跨片 AB/BA 三臂对照终版](E:/MCS_QT_Data/analysis/tier1_paper_final_bundle_20261212/figures/fig5_cross_chip_abba_live_comparison.svg) |
