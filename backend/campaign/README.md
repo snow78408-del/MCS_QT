@@ -34,6 +34,7 @@
 - `tier1_control.py` 通过 `CampaignController` 提供五臂及 `set_target()`。`tier1_runtime.py::run_tier1_campaign` 按 `ReferenceSchedule` 运行、验证请求及编码和回读、检查油量并记录确认停启。注入实机网关须提供已验证计量、完整监督元数据和五项事务时标。
 - `--max-elapsed-s` 以基线锚定窗末为原点，在窗口采完后按窗起点决定是否结束；截止窗不提交控制动作，结束后继续核验停泵。live 结果 JSON 记录生命周期、截止原因、原始异常、验停状态及原图归档。开泵前失败通过视觉适配器释放相机。
 - 初始化后、启动输注前重新核验实时内壁与实际曝光。首个相机样本证据不足时，最多等待 5 秒收集新帧，仍需通过相同门槛才能启动。
+- Tier 1 实时内壁优先用同一采集会话中、测量帧之前 3 秒内的原始相机样本验证。液滴尺寸继续使用对应识别帧，壁线和尺寸门槛沿用原规则。
 - 壁线静态预检可沿用生成区在线校验的对比度和极性处理。`capture_tier1_live_walls.py --registered-walls` 用当前同视野的奇偶两组帧重新核验已合格壁线，并保留能够单帧核验的原图。`--measurement-x-range-px` 指定直道测量范围，扩展后的壁线须由两组新帧重新核验。
 - `tools/run_control_tier1_experiment.py --output NEW_JSON` 离线演练多台阶、遮挡与域外拒接。可用 `--capture`、`--phase` 和 `--bundle` 指定保存好的录制做回放。显式 `--mode live` 使用 3 s fast-live 配置，默认新鲜帧门槛为 5 帧、跨度 1.5 s、最大间隔 0.8 s、有效比例 0.9。基线默认在 180 s 内等待至少 5 个合格连续窗和 15 s 稳态，以中位数锚定。上游液丝伸入不足 0.5 或位置未决的疑似液丝帧丢弃尺寸。可用 `--help` 查覆盖、基线和液丝伸入参数。完整压力场景通过 `tools/benchmark_control_tier1_sim.py` 在新目录封存。[模型与理论假设](../../docs/control_tier1_theory_and_stability_20261206.md)
 - 批次一录制演练同时传入 `--calibration` 和 `--generation-audit`，输出到新的结果目录。该路径以真实归档帧驱动生产网关接口，并通过模拟泵获得所有事务回执。

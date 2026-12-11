@@ -45,6 +45,8 @@ GENERATION_RATE_WINDOW_S = 1.0
 # between two five-frame batches.
 ANALYSIS_BATCH_INTERVAL_S = 0.05
 ANALYSIS_BUSY_RETRY_S = 0.02
+TIER1_WALL_SAMPLE_INTERVAL_S = 0.12
+GENERATION_WALL_HISTORY_S = 3.0
 
 
 def _include_fitted_wall_candidates(
@@ -267,6 +269,7 @@ class PipelineVisionService:
         self._applied_exposure_us: float | None = None
         self._generation_wall_frames = deque(maxlen=21)
         self._generation_wall_key = None
+        self._tier1_wall_acquisition_frames: deque[tuple[int, float, np.ndarray]] = deque(maxlen=40)
         self._local_frame_interval_s = 0.0
         self._next_local_frame_time = 0.0
         self._capture_times: deque[float] = deque(maxlen=240)
@@ -525,6 +528,7 @@ class PipelineVisionService:
             self.cancel_control_batch()
             self._session_id = str(session_id or "")
             self._run_generation = int(generation)
+            self._tier1_wall_acquisition_frames.clear()
             self._capture_batch.clear()
             self._last_motion_frame_id = 0
             self._motion_observations.clear()
@@ -1182,6 +1186,17 @@ class PipelineVisionService:
                            deblurred_equivalent_diameters_um=diameters, deblurred_flow_readback=flow.to_dict(),
                            physical_diameter_validated=metrology.physical_diameter_validated)
 
+    def _remember_tier1_wall_frame(self, frame, frame_id: int, captured: float) -> None:
+        from ..vision.rectified_measurement import normalize_generation_wall_frame
+
+        history = self._tier1_wall_acquisition_frames
+        if history and (frame_id < history[-1][0] or captured < history[-1][1]):
+            history.clear()
+        if history and (frame_id == history[-1][0] or captured - history[-1][1] < TIER1_WALL_SAMPLE_INTERVAL_S):
+            return
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) if frame.ndim == 3 else frame
+        history.append((frame_id, captured, normalize_generation_wall_frame(gray)))
+
     def _check_generation_walls(self, frame, walls, frame_id, captured):
         from ..vision.rectified_measurement import check_generation_wall_frames, normalize_generation_wall_frame
 
@@ -1196,7 +1211,19 @@ class PipelineVisionService:
             # A short, same-view median suppresses droplets while retaining wall edges.
             if not history or (frame_id != history[-1][0] and captured - history[-1][1] >= .075):
                 history.append((frame_id, captured, normalize_generation_wall_frame(gray)))
-            frames = [image for _, stamp, image in history if captured - stamp <= 3.]
+            frames = [image for _, stamp, image in history if captured - stamp <= GENERATION_WALL_HISTORY_S]
+            raw_evidence = [
+                (source_id, image) for source_id, stamp, image in self._tier1_wall_acquisition_frames
+                if source_id <= frame_id and 0.0 <= captured - stamp <= GENERATION_WALL_HISTORY_S
+                and image.shape == gray.shape
+            ] if self._tier1_metrology is not None else []
+        if len(raw_evidence) >= 6:
+            # Use the capture stream so droplets sampled at nearly the same phase
+            # by the slower recognizer cannot dominate the wall estimate.
+            wall_frames = [image for _, image in raw_evidence]
+            if raw_evidence[-1][0] != frame_id:
+                wall_frames.append(normalize_generation_wall_frame(gray))
+            return dict(check_generation_wall_frames(wall_frames, walls), frame_basis="raw_camera")
         return check_generation_wall_frames(frames or [gray], walls)
 
     def _reset_channel_calibration(self) -> None:
@@ -1654,6 +1681,7 @@ class PipelineVisionService:
             self._last_processed_frame_id = 0
             self._last_processed_frame_timestamp = 0.0
             self._capture_frame_id = 0
+            self._tier1_wall_acquisition_frames.clear()
             self._last_preview_publish_time = 0.0
             self._last_processing_submit_time = 0.0
             self._analysis_batch_started_at = 0.0
@@ -2547,6 +2575,8 @@ class PipelineVisionService:
                     }
                     while len(self._frame_metadata) > 512:
                         self._frame_metadata.pop(next(iter(self._frame_metadata)))
+                    if self._tier1_metrology is not None and packet is not None:
+                        self._remember_tier1_wall_frame(frame, frame_id, capture_monotonic)
                 if self._should_publish_preview(capture_monotonic):
                     self._submit_preview_frame(frame_id, timestamp, frame)
                 self._submit_sampling_frame(frame_id, timestamp, frame)

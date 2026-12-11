@@ -18,6 +18,7 @@ from backend.campaign.tier1_supervision import Tier1Metrology
 from backend.orchestrator import service
 from backend.orchestrator.service import OrchestratorService
 from backend.orchestrator.state import SystemState
+from backend.orchestrator.vision_adapter import PipelineVisionService
 from backend.vision import rectified_measurement
 from tools import run_control_tier1_experiment as runner
 
@@ -172,6 +173,23 @@ def test_external_tier1_rechecks_camera_after_pump_initialization(monkeypatch, f
             orch.start_external_tier1(metrology, Mock())
         pump.start_infusion_and_verify.assert_not_called()
     assert vision.tier1_camera_preflight.call_count == 2
+
+
+def test_tier1_wall_evidence_uses_only_recent_causal_camera_samples(monkeypatch):
+    vision = PipelineVisionService()
+    vision.set_tier1_metrology(Tier1Metrology())
+    checks = Mock(return_value={"status": "wall_evidence_unresolved"})
+    monkeypatch.setattr(rectified_measurement, "check_generation_wall_frames", checks)
+    monkeypatch.setattr(rectified_measurement, "normalize_generation_wall_frame", lambda image: image)
+    image = lambda value: np.full((20, 20), value, dtype=np.uint8)
+    for frame_id, timestamp in [(1, 1.0), (2, 4.0), (3, 4.2), (4, 4.4), (5, 4.6),
+                                (6, 4.8), (7, 5.0), (9, 5.2)]:
+        vision._remember_tier1_wall_frame(image(frame_id), frame_id, timestamp)
+
+    verdict = vision._check_generation_walls(image(8), [], 8, 5.1)
+
+    assert verdict == {"status": "wall_evidence_unresolved", "frame_basis": "raw_camera"}
+    assert [int(frame[0, 0]) for frame in checks.call_args.args[0]] == [2, 3, 4, 5, 6, 7, 8]
 
 
 class TimedMockBench:
