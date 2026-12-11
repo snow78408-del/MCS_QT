@@ -536,7 +536,7 @@ class DirectHikrobotDllCamera:
 
 def _default_capabilities() -> CameraCapabilities:
     return CameraCapabilities(
-        exposure=CameraFeatureCapability(True, False, True),
+        exposure=CameraFeatureCapability(supported=True, readable=True, writable=True),
         exposure_auto=CameraFeatureCapability(True, False, True, "Off", available_values=["Off"]),
         gain=CameraFeatureCapability(True, False, True),
         gain_auto=CameraFeatureCapability(True, False, True, "Off", available_values=["Off"]),
