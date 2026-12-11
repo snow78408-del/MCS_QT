@@ -38,6 +38,7 @@ def run_tier1_campaign(gateway: BenchGateway, controller: PriorGuidedRestartMPCC
                        steady_baseline_max_duration_s: float | None = None,
                        max_elapsed_s: float | None = None,
                        settle_after_start: bool = False,
+                       shared_baseline_um: float | None = None,
                        allow_in_chip_bias_observed: bool = False) -> dict:
     """Check all observations before updates and verify every confirmed actuation.
 
@@ -49,6 +50,8 @@ def run_tier1_campaign(gateway: BenchGateway, controller: PriorGuidedRestartMPCC
         raise ValueError("Valid mode and positive finite window budgets required")
     if max_elapsed_s is not None and (not math.isfinite(max_elapsed_s) or max_elapsed_s <= 0):
         raise ValueError("Maximum elapsed time must be finite and positive")
+    if shared_baseline_um is not None and (not math.isfinite(shared_baseline_um) or shared_baseline_um <= 0):
+        raise ValueError("Shared baseline must be finite and positive")
     if (type(steady_baseline_windows) is not int or steady_baseline_windows < 1
             or not math.isfinite(steady_baseline_min_duration_s) or steady_baseline_min_duration_s < 0
             or (steady_baseline_max_duration_s is not None
@@ -117,8 +120,8 @@ def run_tier1_campaign(gateway: BenchGateway, controller: PriorGuidedRestartMPCC
         start_oil, _ = gateway.remaining_volume_ul()
         anchor = None
         previous_end = -math.inf
-        multi_window = steady_baseline_windows > 1
-        baseline_max_s = steady_baseline_max_duration_s if multi_window else None
+        multi_window = steady_baseline_windows > 1 and shared_baseline_um is None
+        baseline_max_s = steady_baseline_max_duration_s if multi_window or shared_baseline_um is not None else None
         attempt_limit = baseline_attempts
         if multi_window:
             attempt_limit = max(attempt_limit, steady_baseline_windows, math.ceil(steady_baseline_min_duration_s / s.period_s))
@@ -169,7 +172,8 @@ def run_tier1_campaign(gateway: BenchGateway, controller: PriorGuidedRestartMPCC
             if status == "completed":
                 status = "baseline_rejected"
         else:
-            controller.reset(dict(protocol=protocol.to_dict(), baseline_um=anchor.center_um,
+            controller.reset(dict(protocol=protocol.to_dict(),
+                                  baseline_um=anchor.center_um if shared_baseline_um is None else shared_baseline_um,
                                   baseline_flow=initial.to_dict()))
             origin = anchor.source_end_s
             active_step = -1
@@ -251,6 +255,7 @@ def run_tier1_campaign(gateway: BenchGateway, controller: PriorGuidedRestartMPCC
                 physical_diameter_validated=mode == "live" and controller.metrology.physical_diameter_validated,
                 mode=mode, metrology=controller.metrology.evidence(wall_status="per_window"),
                 planned_windows=windows, completed_windows=len(trace), baseline=baseline, reference=targets,
+                shared_baseline_um=shared_baseline_um,
                 max_elapsed_s=max_elapsed_s, elapsed_at_limit_s=elapsed_at_limit_s,
                 stop_reason=completion_reason if status == "completed" else status,
                 schedule=schedule.steps, transitions=[transaction_evidence(t, d) for t, d in zip(transactions, dispatches, strict=True)],

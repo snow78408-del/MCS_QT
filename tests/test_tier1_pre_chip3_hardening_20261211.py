@@ -22,6 +22,7 @@ from backend.orchestrator.state import SystemState
 from backend.orchestrator.vision_adapter import PipelineVisionService
 from backend.vision import rectified_measurement
 from backend.vision.fixed_view import FixedDropletView
+from tools.offline_sprint_io import digest
 from tools import run_control_tier1_experiment as runner
 
 
@@ -169,6 +170,29 @@ def test_fixed_view_rejects_a_patch_that_touches_the_measurement_band():
         FixedDropletView(reference, walls, [[10, 23, 24, 24], [70, 65, 24, 24]])
 
 
+@pytest.mark.parametrize("same_chip", [True, False])
+def test_live_shared_baseline_accepts_only_same_chip_and_sources(live_mock, monkeypatch, tmp_path, same_chip):
+    source_names = ("calibration", "optical-calibration", "wall-geometry", "wall-frame", "wall-metadata")
+    sources = {str(tmp_path / f"{name}.json"): digest(tmp_path / f"{name}.json") for name in source_names}
+    baseline_receipt = tmp_path / "open_loop.json"
+    baseline_receipt.write_text(json.dumps({
+        "mode": "live", "arm": "open_loop", "status": "completed", "stop_verified": True, "confirmed_restarts": 0,
+        "chip": "test-chip" if same_chip else "other-chip", "sources": sources,
+        "baseline": [{"gate": "accepted", "window": {"flow_readback": {"q1_ul_min": 50.0, "q2_ul_min": 20.0}},
+                      "steady_anchor_audit": {"steady": True, "valid_windows": 5, "duration_s": 15.0, "median_um": 63.0}}],
+    }), encoding="utf-8")
+    monkeypatch.setattr(sys, "argv", [*sys.argv, "--shared-baseline-receipt", str(baseline_receipt)])
+
+    code, result = live_mock.invoke()
+
+    if same_chip:
+        assert code == 0 and result["shared_baseline_receipt"]["median_um"] == 63.0
+        assert live_mock.campaign.call_args.kwargs["shared_baseline_um"] == 63.0
+    else:
+        assert code == 2 and result["failed_stage"] == "preflight"
+        service.OrchestratorService.assert_not_called()
+
+
 def test_invalid_cli_elapsed_limit_gets_a_receipt_before_video(live_mock, monkeypatch):
     argv = list(sys.argv)
     argv[argv.index("--max-elapsed-s") + 1] = "nan"
@@ -292,6 +316,15 @@ def test_default_elapsed_limit_uses_the_window_budget():
     assert result["completed_windows"] == result["planned_windows"] == 90
     assert result["max_elapsed_s"] is None and result["stop_reason"] == "window_budget_completed"
     assert bench.pump.stopped and result["stop"]["verified"]
+
+
+def test_shared_baseline_checks_one_current_window_and_initializes_from_common_size():
+    result, _, controller = run_timed_mock(shared_baseline_um=64.0, steady_baseline_windows=5,
+                                           steady_baseline_min_duration_s=15.0, max_elapsed_s=3.0)
+    assert result["status"] == "completed"
+    assert len(result["baseline"]) == 1
+    assert result["baseline"][0]["window"]["median_um"] == 60.0
+    assert controller.reset.call_args.args[0]["baseline_um"] == 64.0
 
 
 @pytest.mark.parametrize(("filament_windows", "expected"), [(2, "completed"), (8, "safe_stop_required")])

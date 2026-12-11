@@ -154,6 +154,27 @@ def _error_details(exc: BaseException) -> dict[str, str]:
     return {"type": type(exc).__name__, "message": str(exc)}
 
 
+def _shared_baseline(path: Path, chip: str, initial: FlowPair, sources: dict[str, str]) -> float:
+    baseline = read(path)
+    if (baseline.get("mode") != "live" or baseline.get("arm") != "open_loop"
+            or baseline.get("chip") != chip or baseline.get("status") != "completed"
+            or baseline.get("stop_verified") is not True or baseline.get("confirmed_restarts") != 0
+            or any(baseline.get("sources", {}).get(name) != sha for name, sha in sources.items())):
+        raise ValueError("Shared baseline must be a completed fixed-flow live run from this chip and these inputs")
+    for row in reversed(baseline.get("baseline", [])):
+        audit = row.get("steady_anchor_audit") or {}
+        if (row.get("gate") != "accepted" or audit.get("steady") is not True
+                or audit.get("valid_windows", 0) < 5 or audit.get("duration_s", 0) < 15):
+            continue
+        readback = row.get("window", {}).get("flow_readback") or {}
+        if readback.get("q1_ul_min") != initial.q1_ul_min or readback.get("q2_ul_min") != initial.q2_ul_min:
+            continue
+        diameter = audit.get("median_um")
+        if type(diameter) in (int, float) and math.isfinite(diameter) and diameter > 0:
+            return diameter
+    raise ValueError("Shared baseline lacks an admitted five-window steady anchor at the starting flow")
+
+
 def _close_live_orchestrator(orchestrator, *, stop_pump: bool, campaign_stop_verified: bool) -> dict:
     cleanup_errors = {}
     if not stop_pump:
@@ -275,6 +296,12 @@ def _live_entry(args) -> int:
             receipt["fixed_view_patches_px"] = patches
         initial = FlowPair(args.q1, args.q2)
         encoded = encoded_flow(initial)
+        shared_baseline_um = None
+        if args.shared_baseline_receipt is not None:
+            shared_path = args.shared_baseline_receipt
+            shared_baseline_um = _shared_baseline(shared_path, args.chip_id, encoded, receipt["sources"])
+            receipt["shared_baseline_receipt"] = dict(path=str(shared_path), sha256=digest(shared_path),
+                                                       median_um=shared_baseline_um)
         settings = Tier1Settings.fast_live(period_s=args.period_s, response_wait_s=args.response_wait_s,
                                            tolerance_um=args.tolerance_um, immediate_nominal=not args.no_fast_nominal)
         hardware_and_reserve = (math.isfinite(args.oil_ul) and math.isfinite(args.water_ul)
@@ -368,7 +395,8 @@ def _live_entry(args) -> int:
         campaign = run_tier1_campaign(gateway, controller, schedule, chip_id=args.chip_id, windows=args.windows,
                                       mode="live", baseline_attempts=args.baseline_attempts,
                                       allow_in_chip_bias_observed=allow_in_chip,
-                                      max_elapsed_s=args.max_elapsed_s, **baseline_options)
+                                      max_elapsed_s=args.max_elapsed_s, shared_baseline_um=shared_baseline_um,
+                                      **baseline_options)
         receipt["lifecycle_stage"] = "completed"
     except (Exception, KeyboardInterrupt) as exc:
         receipt.update(failed_stage=next_stage, startup_error=_error_details(exc))
@@ -457,6 +485,8 @@ def main() -> int:
     parser.add_argument("--steady-baseline-max-duration-s", type=float, default=180.0)
     parser.add_argument("--settle-after-start", action="store_true",
                         help="Apply --response-wait-s to the first infusion before qualifying the live baseline")
+    parser.add_argument("--shared-baseline-receipt", type=Path,
+                        help="Reuse the five-window anchor from this chip's completed live open-loop run")
     ribbon = parser.add_mutually_exclusive_group()
     ribbon.add_argument("--min-upstream-ribbon-reach", type=float, default=0.5)
     ribbon.add_argument("--no-upstream-ribbon-reach", dest="min_upstream_ribbon_reach",
@@ -472,6 +502,8 @@ def main() -> int:
         raise ValueError("The default registry is protected")
     if args.mode == "live" or args.preflight_only:
         return _live_entry(args)
+    if args.shared_baseline_receipt is not None:
+        parser.error("--shared-baseline-receipt requires --mode live")
     if args.max_elapsed_s is not None and (not math.isfinite(args.max_elapsed_s) or args.max_elapsed_s <= 0):
         parser.error("--max-elapsed-s must be finite and positive")
     if ((args.mode == "recorded" and args.capture is None)

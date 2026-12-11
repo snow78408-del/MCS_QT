@@ -37,6 +37,7 @@
 - Tier 1 实时内壁优先用同一采集会话中、测量帧之前 3 秒内的原始相机样本验证。液滴尺寸继续使用对应识别帧，壁线和尺寸门槛沿用原规则。
 - 固定视野可传入 `--fixed-view-patches x1 y1 w1 h1 x2 y2 w2 h2`。坐标来自已通过壁线预检的原图，两块静态参照均须在测量带外。运行时逐测量帧确认视野，沿用已登记的壁线及标尺和同帧完整滴测量。
 - `--settle-after-start` 把已设置的 `--response-wait-s` 同样用于首次输注后的过渡期。过渡窗仍记录并占用原有基线时间预算，过渡结束后按原规则核验完整成滴和稳态。
+- 使用同一芯片、成像输入和起始流量对照时，先运行一次固定流量 `open_loop` 取得连续 5 窗、至少 15 秒的稳态回执。三个闭环臂均传入该回执 `--shared-baseline-receipt`，使用同一锚定直径。每臂等待一个当前有效成滴窗确认实时反馈可用，并核对泵回读。可用 `--steady-baseline-max-duration-s` 限定该等待。
 - 壁线静态预检可沿用生成区在线校验的对比度和极性处理。`capture_tier1_live_walls.py --registered-walls` 用当前同视野的奇偶两组帧重新核验已合格壁线，并保留能够单帧核验的原图。`--measurement-x-range-px` 指定直道测量范围，扩展后的壁线须由两组新帧重新核验。
 - `tools/run_control_tier1_experiment.py --output NEW_JSON` 离线演练多台阶、遮挡与域外拒接。可用 `--capture`、`--phase` 和 `--bundle` 指定保存好的录制做回放。显式 `--mode live` 使用 3 s fast-live 配置，默认新鲜帧门槛为 5 帧、跨度 1.5 s、最大间隔 0.8 s、有效比例 0.9。基线默认在 180 s 内等待至少 5 个合格连续窗和 15 s 稳态，以中位数锚定。上游液丝伸入不足 0.5 或位置未决的疑似液丝帧丢弃尺寸。可用 `--help` 查覆盖、基线和液丝伸入参数。完整压力场景通过 `tools/benchmark_control_tier1_sim.py` 在新目录封存。[模型与理论假设](../../docs/control_tier1_theory_and_stability_20261206.md)
 - 批次一录制演练同时传入 `--calibration` 和 `--generation-audit`，输出到新的结果目录。该路径以真实归档帧驱动生产网关接口，并通过模拟泵获得所有事务回执。
