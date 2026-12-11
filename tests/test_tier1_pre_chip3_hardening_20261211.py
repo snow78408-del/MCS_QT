@@ -20,6 +20,7 @@ from backend.orchestrator.service import OrchestratorService
 from backend.orchestrator.state import SystemState
 from backend.orchestrator.vision_adapter import PipelineVisionService
 from backend.vision import rectified_measurement
+from backend.vision.fixed_view import FixedDropletView
 from tools import run_control_tier1_experiment as runner
 
 
@@ -136,6 +137,35 @@ def test_preflight_only_records_cutoff_before_constructing_orchestrator(live_moc
     code, result = live_mock.invoke()
     assert code == 0 and result["ready_for_hardware"] and result["max_elapsed_s"] == 240.
     service.OrchestratorService.assert_not_called()
+
+
+def test_live_fixed_view_uses_original_reference_and_enables_camera_guard(live_mock, monkeypatch):
+    walls = [dict(y1=.45, y2=.46), dict(y1=.54, y2=.55)]
+    reference = np.random.default_rng(43).integers(0, 255, size=(100, 120), dtype=np.uint8)
+    path = sys.argv[sys.argv.index("--wall-geometry") + 1]
+    with open(path, "w", encoding="utf-8") as stream:
+        json.dump(walls, stream)
+    monkeypatch.setattr(runner, "grayscale", lambda _: reference)
+    monkeypatch.setattr(sys, "argv", [*sys.argv, "--fixed-view-patches", "10", "8", "24", "24", "70", "65", "24", "24"])
+
+    code, result = live_mock.invoke()
+
+    assert code == 0 and result["fixed_view_patches_px"] == [[10, 8, 24, 24], [70, 65, 24, 24]]
+    sample_guard = live_mock.orchestrator.vision_service.set_tier1_fixed_view.call_args.args[0]
+    assert sample_guard.check(reference)["status"] == "centered"
+    changed = reference.copy()
+    changed[45:55, :] = 0
+    assert sample_guard.check(changed)["status"] == "centered"
+    assert sample_guard.check(np.roll(reference, 3, axis=0))["status"] == "fixed_view_unverified"
+    changed[65:89, 70:94] = 0
+    assert sample_guard.check(changed)["status"] == "fixed_view_unverified"
+
+
+def test_fixed_view_rejects_a_patch_that_touches_the_measurement_band():
+    walls = [dict(y1=.45, y2=.46), dict(y1=.54, y2=.55)]
+    reference = np.random.default_rng(49).integers(0, 255, size=(100, 120), dtype=np.uint8)
+    with pytest.raises(ValueError, match="outside the measurement band"):
+        FixedDropletView(reference, walls, [[10, 23, 24, 24], [70, 65, 24, 24]])
 
 
 def test_invalid_cli_elapsed_limit_gets_a_receipt_before_video(live_mock, monkeypatch):

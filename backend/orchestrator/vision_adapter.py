@@ -200,6 +200,7 @@ class PipelineVisionService:
         self._channel_width_um = 50.0
         self._generation_measurement_enabled = False
         self._tier1_metrology = None
+        self._tier1_fixed_view = None
         self._tier1_flow_reader = None
         self._scale_validated = False
         self._scale_declared = False
@@ -554,6 +555,12 @@ class PipelineVisionService:
         """Bind confirmed flow readback without performing pump I/O from vision."""
         self._tier1_metrology = metrology
         self._tier1_flow_reader = flow_reader
+
+    def set_tier1_fixed_view(self, reference) -> None:
+        """Use static image references to verify the optically calibrated field."""
+        if self._tier1_metrology is None:
+            raise ValueError("Configure Tier 1 metrology before the fixed view")
+        self._tier1_fixed_view = reference
 
     def _file_scale(self):
         return self._valid_exposure(self._calibration_metadata.get("pixel_to_micron"))
@@ -1084,8 +1091,10 @@ class PipelineVisionService:
         depth_um = self._chip_depth_um if duct_depth_um is None else float(duct_depth_um)
         depth_source = self._chip_depth_source if duct_depth_source is None else str(duct_depth_source)
 
-        centered = self._check_generation_walls(frame, selected_walls, resolved_frame_id, capture_monotonic
-                                                ) if verify_walls_on_this_frame else {"status": "not_checked"}
+        centered = {"status": "not_checked"}
+        if verify_walls_on_this_frame:
+            centered = (self._tier1_fixed_view.check(frame) if self._tier1_fixed_view is not None
+                        else self._check_generation_walls(frame, selected_walls, resolved_frame_id, capture_monotonic))
         consistency = wall_consistency
         if localization is None and consistency is None and wall_source == "reused" and verify_walls_on_this_frame:
             passed = centered["status"] == "centered"
@@ -1651,7 +1660,8 @@ class PipelineVisionService:
         walls = self._counting_wall_lines
         if packet is None or packet.image is None or len(walls) != 2:
             return dict(wall_status="wall_evidence_unresolved", exposure_us=None)
-        checked = self._check_generation_walls(packet.image, walls, packet.frame_id, packet.host_monotonic_timestamp)
+        checked = (self._tier1_fixed_view.check(packet.image) if self._tier1_fixed_view is not None
+                   else self._check_generation_walls(packet.image, walls, packet.frame_id, packet.host_monotonic_timestamp))
         exposure = self._valid_exposure(packet.exposure_time_us) or self._applied_exposure_us
         return dict(wall_status=checked["status"], wall_centering=checked, exposure_us=exposure)
 
@@ -2575,7 +2585,7 @@ class PipelineVisionService:
                     }
                     while len(self._frame_metadata) > 512:
                         self._frame_metadata.pop(next(iter(self._frame_metadata)))
-                    if self._tier1_metrology is not None and packet is not None:
+                    if self._tier1_metrology is not None and self._tier1_fixed_view is None and packet is not None:
                         self._remember_tier1_wall_frame(frame, frame_id, capture_monotonic)
                 if self._should_publish_preview(capture_monotonic):
                     self._submit_preview_frame(frame_id, timestamp, frame)

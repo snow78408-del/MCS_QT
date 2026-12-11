@@ -17,6 +17,7 @@ import cv2
 import numpy as np
 
 from .config import default_config
+from .fixed_view import match_static_patch
 from .pipeline import VisionPipeline
 from .cycle_monitor import CycleCandidateMonitor
 from ..orchestrator.cycle_timing import ControlCycleTiming
@@ -318,13 +319,8 @@ class OnlineDropletObserver:
         self.check()
 
     def _geometry(self, image):
-        x, y = self.anchor
-        h, w = self.template.shape
-        x0 = max(0, x - 4)
-        y0 = max(0, y - 4)
-        region = image[y0 : min(image.shape[0], y + h + 4), x0 : min(image.shape[1], x + w + 4)]
-        _, score, _, (mx, my) = cv2.minMaxLoc(cv2.matchTemplate(region, self.template, cv2.TM_CCOEFF_NORMED))
-        return bool(score >= 0.85 and abs(mx + x0 - x) <= 2 and abs(my + y0 - y) <= 2), float(score)
+        score, dx, dy = match_static_patch(image, self.template, self.anchor)
+        return bool(score >= 0.85 and abs(dx) <= 2 and abs(dy) <= 2), score
 
     def _process(self, stamp, hid, image):
         if self.reviewed_model is not None:

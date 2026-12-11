@@ -195,6 +195,7 @@ def _close_live_orchestrator(orchestrator, *, stop_pump: bool, campaign_stop_ver
 
 def _live_entry(args) -> int:
     from backend.vision.camera_profiles import HIKROBOT_TIER1_GENERATION_PARAMETERS
+    from backend.vision.fixed_view import FixedDropletView
     from backend.vision.rectified_measurement import (
         check_generation_wall_frames, normalize_generation_wall_frame, precheck_wall_centering,
     )
@@ -258,12 +259,19 @@ def _live_entry(args) -> int:
         meta = read(args.wall_metadata)
         exposure = meta.get("camera", meta).get("exposure_us")
         raw = grayscale(args.wall_frame)
+        fixed_view = None
         walls_check = (precheck_wall_centering([raw], walls) if raw.ndim == 2
                        else {"status": "wall_evidence_unresolved"})
         if raw.ndim == 2 and walls_check["status"] == "wall_evidence_unresolved":
             live_check = check_generation_wall_frames([normalize_generation_wall_frame(raw)], walls)
             if live_check["status"] == "centered":
                 walls_check = dict(live_check, verification_source="live_generation_wall_check")
+        if args.fixed_view_patches is not None:
+            if walls_check["status"] != "centered":
+                raise ValueError("Fixed view requires a qualified reference frame")
+            patches = [args.fixed_view_patches[:4], args.fixed_view_patches[4:]]
+            fixed_view = FixedDropletView(raw, walls, patches)
+            receipt["fixed_view_patches_px"] = patches
         initial = FlowPair(args.q1, args.q2)
         encoded = encoded_flow(initial)
         settings = Tier1Settings.fast_live(period_s=args.period_s, response_wait_s=args.response_wait_s,
@@ -313,6 +321,8 @@ def _live_entry(args) -> int:
         gates = Tier1LivePreflight(True, True, True, True, True)
         orchestrator = OrchestratorService()
         orchestrator.configure_tier1_metrology(candidate)
+        if fixed_view is not None:
+            orchestrator.vision_service.set_tier1_fixed_view(fixed_view)
         configuration = SystemConfig(target_diameter=schedule.steps[0][1], pixel_to_micron=factor,
                                      video_source_type="camera", video_source=args.camera,
                                      pump_port=args.pump_port, pump_address=args.pump_address, camera_backend=args.camera_backend,
@@ -409,6 +419,8 @@ def main() -> int:
                         help="Authorize live runs with an explicitly signed in-chip bias-observed calibration archive")
     for name in ("optical-calibration","wall-geometry","wall-frame","wall-metadata","raw-frames-dir"):
         parser.add_argument("--"+name,type=Path)
+    parser.add_argument("--fixed-view-patches", type=int, nargs=8, metavar="PX",
+                        help="Two x y width height static patches outside the measurement band in --wall-frame")
     for name in ("pump-port","camera","camera-backend","chip-id"):
         parser.add_argument("--"+name)
     parser.add_argument("--pump-address",type=int,default=1)
